@@ -118,9 +118,13 @@ async function clipPath(ppro, item) {
 async function findInBin(ppro, folder, target) {
   const items = await folder.getItems();
   const basename = target.split('/').at(-1);
-  for (const item of items) {
-    if (item.name && ![basename, basename.slice(0, -4)].includes(item.name.toLowerCase())) continue;
-    if (await clipPath(ppro, item) === target) return item;
+  // 优先查同名素材，扩展名长度可变。素材被改名时以媒体路径为准。
+  const stem = basename.replace(/\.[^.]+$/, '');
+  const preferred = (item) => !item.name || [basename, stem].includes(item.name.toLowerCase());
+  for (const sameName of [true, false]) {
+    for (const item of items) {
+      if (preferred(item) === sameName && await clipPath(ppro, item) === target) return item;
+    }
   }
   return null;
 }
@@ -233,9 +237,16 @@ async function placeSegments(ppro, index, placements, expected) {
     .filter((item) => item && typeof item.path === 'string' && Number.isFinite(item.seconds) && item.seconds >= 0)
     .sort((a, b) => a.seconds - b.seconds);
   if (!sorted.length) throw new Error('匹配结果里没有可用的曲目。');
+  if (sorted.length !== placements.length) throw new Error('匹配结果含无效路径或时间，请重新匹配。');
   const current = await readSequence(ppro);
   if (!Number.isInteger(index) || index < 0 || index >= await current.sequence.getAudioTrackCount()) throw new Error('请选择一条存在的音轨。');
   if (expected && (current.id !== expected.id || Math.abs(current.duration - expected.duration) > 0.005)) throw new Error('当前序列已变化，请刷新后重新匹配。');
+  // 写入首段前验证整个计划，不能因为一首长音乐拉长了序列就改变原定边界。
+  const plan = sorted.map((item, i) => {
+    const end = Math.min(item.end ?? current.duration, sorted[i + 1]?.seconds ?? current.duration, current.duration);
+    if (!item.path.trim() || !Number.isFinite(end) || end <= item.seconds) throw new Error('配乐时间超出序列或重复，请重新匹配。');
+    return { ...item, end };
+  });
   const requireEmpty = async (sequence) => {
     const track = await sequence.getAudioTrack(index);
     if ((await trackItems(ppro, track)).occupied) throw new Error('目标音轨已有素材或转场，请刷新后选择空轨。');
@@ -249,7 +260,7 @@ async function placeSegments(ppro, index, placements, expected) {
   await requireEmpty(ready.sequence);
   const done = [];
   const failed = [];
-  for (const item of sorted) {
+  for (const item of plan) {
     try {
       const latest = await readSequence(ppro);
       if (latest.id !== current.id || Math.abs(latest.duration - current.duration) > 0.005) throw new Error('当前序列已变化');
@@ -261,7 +272,29 @@ async function placeSegments(ppro, index, placements, expected) {
         transaction.addAction(editor.createOverwriteItemAction(projectItem, ppro.TickTime.createWithSeconds(item.seconds), -1, index));
       }, `放置本地配乐 ${item.seconds.toFixed(1)}s`);
       if (!ok) throw new Error('Premiere 没完成覆盖编辑（音轨可能被锁定）');
-      done.push({ path: item.path, seconds: item.seconds });
+      // 覆盖编辑默认放入整首歌。重新取轨道对象，只裁短本次放入且落点正确的片段。
+      const readPlaced = async () => {
+        const fresh = await readSequence(ppro);
+        if (fresh.id !== current.id) throw new Error('当前序列已变化，请检查已写入的配乐。');
+        const track = await fresh.sequence.getAudioTrack(index);
+        const clip = await placedClip(ppro, (await trackItems(ppro, track)).clips, mediaPath(item.path));
+        if (!clip || Math.abs((await clip.getStartTime()).seconds - item.seconds) > 0.05) {
+          throw new Error('未在目标时间找到配乐，请检查时间线。');
+        }
+        return { project: fresh.project, clip, end: (await clip.getEndTime()).seconds };
+      };
+      let placed = await readPlaced();
+      if (placed.end > item.end + 0.005) {
+        const trimmed = placed.project.executeTransaction((transaction) => {
+          transaction.addAction(placed.clip.createSetEndAction(ppro.TickTime.createWithSeconds(item.end)));
+        }, '裁短本段本地配乐');
+        if (!trimmed) throw new Error('音乐已写入但裁短失败，请检查时间线。');
+        placed = await readPlaced();
+      }
+      if (!Number.isFinite(placed.end) || placed.end <= item.seconds || placed.end > item.end + 0.05) {
+        throw new Error('音乐已写入但结束时间异常，请检查时间线。');
+      }
+      done.push({ path: item.path, seconds: item.seconds, end: placed.end, short: placed.end < item.end - 0.05 });
     } catch (error) {
       failed.push({ path: item.path, seconds: item.seconds, message: error.message });
     }

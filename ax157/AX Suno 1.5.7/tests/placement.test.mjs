@@ -3,26 +3,39 @@ import assert from 'node:assert/strict';
 import premiere from '../lib/premiere.js';
 
 const plan = [{path:'b.wav', seconds:10}, {path:'a.wav', seconds:0}];
-function fixture(occupied = '', afterImport = false) {
+function fixture(occupied = '', afterImport = false, length = 90) {
   const writes = [], files = [];
   const bin = {name:'EP', getItems:()=>files};
   const root = {getItems:()=>[{name:'04 音乐', getItems:()=>[bin]}]};
-  const track = {getTrackItems:type=>type === occupied && (!afterImport || files.length) ? [{}] : []};
-  const sequence = {guid:'s', name:'EP', getEndTime:()=>({seconds:30}), getAudioTrackCount:()=>1, getAudioTrack:()=>track};
+  const clips = [];
+  const track = {getTrackItems:type=>type === occupied && (!afterImport || files.length) ? [{}] : type === 'clip' ? clips : []};
+  const sequence = {guid:'s', name:'EP', getEndTime:()=>({seconds:Math.max(30,...clips.map(c=>c.end))}), getAudioTrackCount:()=>1, getAudioTrack:()=>track};
   const project = {
     guid:'p', getActiveSequence:()=>sequence, getRootItem:()=>root,
     importFiles(paths) {
       for (const name of paths) files.push({name, getMediaFilePath:()=>name});
       return true;
     },
-    executeTransaction(cb) { cb({addAction:a=>writes.push(a)}); return true; },
+    executeTransaction(cb) {
+      cb({addAction:a=>{
+        if (typeof a === 'function') return a();
+        writes.push(a);
+        const [name,start] = a;
+        clips.push({
+          end:start+length, getProjectItem:()=>files.find(f=>f.name===name),
+          getStartTime:()=>({seconds:start}), getEndTime(){return {seconds:this.end};},
+          createSetEndAction(end){return ()=>{this.end=end;};},
+        });
+      }});
+      return true;
+    },
   };
   const ppro = {
     Project:{getActiveProject:()=>project}, Constants:{TrackItemType:{CLIP:'clip',TRANSITION:'transition'}},
     ClipProjectItem:{cast:item=>item}, TickTime:{createWithSeconds:t=>t},
     SequenceEditor:{getEditor:()=>({createOverwriteItemAction:(item,t,v,a)=>[item.name,t,a]})},
   };
-  return {ppro, writes, files};
+  return {ppro, writes, files, clips};
 }
 for (const type of ['clip','transition']) test('已有素材或转场时不导入、不铺轨 '+type, async()=>{
   const {ppro, files, writes} = fixture(type);
@@ -44,5 +57,82 @@ test('空轨按拐点升序写入', async()=>{
   const {ppro, writes} = fixture();
   const result = await premiere.placeSegments(ppro,0,plan,{id:'p/s',duration:30});
   assert.equal(result.placed,2);
+  assert.deepEqual(result.done.map(item=>item.end),[10,30]);
   assert.deepEqual(writes,[['a.wav',0,0],['b.wav',10,0]]);
+});
+
+import local from '../lib/localLibrary.js';
+import client from '../lib/libraryClient.js';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+
+test('模型时间码保留实际开场，忽略无效、重复和超界段落',()=>{
+  const segments = local.parseScriptResponse(JSON.stringify({segments:[
+    {time:'00:05',summary:'开场'},{time:'5.6'},{time:6.2},{time:'无效'},{time:31},{time:null},
+  ]}),30);
+  assert.deepEqual(segments.map(s=>s.time),[5,6.2]);
+});
+
+test('短音乐不拉伸，超界计划不写入',async()=>{
+  const {ppro,clips} = fixture('',false,4);
+  await assert.rejects(premiere.placeSegments(ppro,0,[...plan,{path:'bad.wav',seconds:30}]),/超出/);
+  assert.equal(clips.length,0);
+  const result = await premiere.placeSegments(ppro,0,plan);
+  assert.deepEqual(result.done.map(x=>x.short),[true,true]);
+  assert.deepEqual(clips.map(x=>x.end),[4,14]);
+});
+
+test('禁用的标签不再额外注入打分词',()=>{
+  const cue=local.segmentCue({tags:['hope','hero'],text:'开场'},new Set(['hero']));
+  assert.deepEqual(cue.tags,['hero']);
+  assert.ok(!cue.text.includes('温暖'));
+});
+
+// 从 panel.js 提取本地库事件，真实运行拆段、匹配、换曲、二次确认和铺轨。
+async function workflow(server, tracks) {
+  const src=readFileSync(new URL('../panel.js',import.meta.url),'utf8');
+  const part=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
+  const {ppro,clips,writes}=fixture();
+  const nodes={}, handlers={};
+  const node=()=>({style:{},addEventListener(){},appendChild(){}});
+  const byId=id=>nodes[id]??=node();
+  byId('local-source').value='script';
+  byId('local-track').value='0';
+  byId('local-script').value='00:00 温暖\n00:08 留白\n00:13 反击英雄\n00:37 悲伤';
+  const ctx={...local, ...premiere, ppro, byId, document:{createElement:node}, setTimeout,clearTimeout,
+    on:(id,fn)=>{handlers[id]=fn;}, currentEpisode:()=>premiere.readSequence(ppro),
+    llmProvider:()=>'', store:{get:async()=>null}, notice(){}, clock:String, trackLabels:new Map(),
+    backend:{online:Boolean(server),tracks:tracks.length}, backendDuration:0, libraryServer:server,
+    showTracks:async()=>{}, checkBackend:async()=>ctx.backend, initial:tracks,
+  };
+  runInNewContext([
+    part('const placeText =','const readBackendUrl'),
+    part('function syncLocalButtons()', '// 递归扫描'),
+    part('async function buildSegments(', '// ---------- 导航'),
+    'library.tracks=initial; globalThis.results=()=>localMatches;',
+  ].join('\n'),ctx);
+  await handlers['local-analyze']();
+  await handlers['local-match']();
+  assert.deepEqual(Array.from(ctx.results(),m=>m.seconds),[0,13]);
+  const [first,second]=ctx.results();
+  assert.ok(first.tags.includes('hope'));
+  assert.ok(second.tags.includes('hero'));
+  await ctx.swapMusic(first);
+  assert.notEqual(ctx.results()[0].path,first.path);
+  assert.equal(ctx.results()[1],second);
+  await assert.rejects(ctx.swapMusic(ctx.results()[0]),/保留原曲/);
+  await handlers['local-place']();
+  assert.equal(writes.length,0);
+  await handlers['local-place']();
+  assert.deepEqual(clips.map(c=>c.end),[8,30]);
+  assert.deepEqual(writes.map(w=>w[1]),[0,13]);
+}
+test('面板离线全流程，长音乐裁短、留白、换曲和二次确认',async()=>{
+  await workflow(null,['温暖.wav','反击英雄.wav','温暖2.wav'].map(path=>local.makeTrack({path,root:''})));
+});
+if (process.env.AX_TEST_LIBRARY_PORT) test('面板与隔离 Rust 后台全流程',async()=>{
+  const server=new client.LibraryClient({base:'http://127.0.0.1:'+Number(process.env.AX_TEST_LIBRARY_PORT)});
+  const health=await server.health();
+  assert.equal(health.tracks,3);
+  await workflow(server,[]);
 });

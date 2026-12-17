@@ -17,7 +17,7 @@ const { readSequence, tracks, playScore, putScore, importToEpisode, placeOnTrack
 const {
   MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
   parseCues, cueFromPlan, matchCues, tagTracks, serialize, deserialize, libraryStats,
-  tag: tagText, KIND_LABEL, scriptSegments, analyzeScript, segmentCue, tagCounts,
+  tag: tagText, KIND_LABEL, scriptSegments, analyzeScript, musicCues, tagCounts,
 } = require('./lib/localLibrary.js');
 const { LibraryClient, DEFAULT_BASE } = require('./lib/libraryClient.js');
 const Hot = require('./lib/hot.js');
@@ -363,6 +363,7 @@ on('srt', async () => {
   const text = await file.read({ format: storage.formats.utf8 });
   dialogue = srtTimes(text, current.duration);
   srtText = text;
+  if (['srt', 'auto'].includes(byId('local-source').value)) resetLocalAnalysis();
   byId('subtitles').textContent = `已读 ${file.name}：${dialogue.length} 段对白`;
 });
 
@@ -1352,6 +1353,7 @@ on('local-backend-connect', async () => {
     throw new Error('后台只在本机运行，地址应形如 http://127.0.0.1:17881。');
   }
   try { localStorage.setItem(backendUrlKey, url); } catch { /* 只影响下次默认 */ }
+  if (url !== libraryServer.base) resetLocalAnalysis();
   libraryServer = new LibraryClient({ fetch: (...args) => fetch(...args), base: url });
   byId('local-backend-url').value = url;
   if ((await checkBackend()).online) {
@@ -1416,7 +1418,7 @@ function renderLibrary() {
 
 // 后台在线时曲目在后台库里，按钮不能只看本机索引
 function syncLocalButtons() {
-  const total = library.tracks.length || (backend.online ? backend.tracks : 0);
+  const total = backend.online ? backend.tracks : library.tracks.length;
   byId('local-tag').disabled = !total;
   byId('local-match').disabled = !total;
   byId('local-place').disabled = !localMatches.length;
@@ -1462,7 +1464,7 @@ async function rescan(folder) {
   library.tracks = tracks;
   library.folder = root;
   library.scannedAt = Date.now();
-  localExclude.clear();
+  resetLocalAnalysis();
   const stats = renderLibrary();
   const saved = await saveLibrary();
   const judged = stats.total >= MAX_TRACKS ? `（已到 ${MAX_TRACKS} 首上限，子文件夹更深的部分没扫）` : '';
@@ -1473,14 +1475,16 @@ async function rescan(folder) {
 async function scanWithBackend(root) {
   byId('local-stats').textContent = '后台正在扫描并分类（大库要几十秒）…';
   const result = await libraryServer.scan(root, { llm: false });
+  resetLocalAnalysis();
+  const warning = [result.scanWarning, result.warning].filter(Boolean).join('；');
   library.tracks = [];
   library.folder = result.root;
   renderLibrary();
   byId('local-path').textContent = `音乐库（后台）：${result.root}`;
-  byId('local-stats').textContent = `${result.total} 首 · 本次新增 ${result.added} · 更新 ${result.updated}${result.warning ? ` · ${result.warning}` : ''}`;
+  byId('local-stats').textContent = `${result.total} 首 · 本次新增 ${result.added} · 更新 ${result.updated}${warning ? ` · ${warning}` : ''}`;
   await checkBackend();
-  const hint = result.warning ? `；${result.warning}` : '';
-  notice(`后台分类完成：${result.total} 首（新增 ${result.added}）${hint}。要更准就点「用 DeepSeek / GPT 给文件名打标签」。`, Boolean(result.warning));
+  const hint = warning ? `；${warning}` : '';
+  notice(`后台分类完成：${result.total} 首（新增 ${result.added}）${hint}。要更准就点「用 DeepSeek / GPT 给文件名打标签」。`, Boolean(warning));
   return result;
 }
 
@@ -1639,7 +1643,11 @@ function renderSegments() {
 
 // ---------- ② 按标签筛选 ----------
 async function libraryTracksForFilter() {
-  if ((await checkBackend()).online) return (await libraryServer.exportAll())?.tracks ?? [];
+  if ((await checkBackend()).online) {
+    const data = await libraryServer.exportAll();
+    if (!Array.isArray(data?.tracks)) throw new Error('无法读取后台曲库标签，请检查连接后重新分析。');
+    return data.tracks;
+  }
   return library.tracks;
 }
 
@@ -1704,6 +1712,9 @@ function resetLocalAnalysis() {
 
 byId('local-track').addEventListener('change', cancelLocalConfirm);
 byId('local-script').addEventListener('input', resetLocalAnalysis);
+byId('cues').addEventListener('input', () => {
+  if (byId('local-source').value === 'cues') resetLocalAnalysis();
+});
 byId('local-span').addEventListener('input', resetLocalAnalysis);
 byId('local-source').addEventListener('change', () => {
   resetLocalAnalysis();
@@ -1744,33 +1755,60 @@ function toMatch({ seconds, text, path, stem, labels, tags, score, reasons, weak
   };
 }
 
-function runLocalMatch() {
-  const picked = matchCues(localCues, library.tracks, {
-    minScore: 7,
-    ban: (cue, track) => localExclude.has(track.path),
+// 一次匹配固定曲库来源，避免后台断线后把手改标签写进另一套索引。
+let matchServer = null;
+async function pickMusic(cues, exclude) {
+  const active = localCues;
+  if (!matchServer) {
+    return matchCues(cues, library.tracks, {
+      minScore: 7, ban: (cue, track) => exclude.has(track.path),
+    }).map(({ cue, track, score, reasons, weak }) => toMatch({
+      ...track, seconds: cue.time, text: cue.text, score, reasons, weak,
+    }));
+  }
+  const data = await matchServer.match({ cues, duration: backendDuration, reuse: false, exclude: [...exclude] });
+  if (active !== localCues) throw new Error('匹配条件已变化，请重新匹配。');
+  if (!Array.isArray(data.picks)) throw new Error('后台未返回有效的匹配列表。');
+  return data.picks.map((pick) => {
+    const cue = cues.find((item) => Math.abs(item.time - pick.time) < 0.001);
+    if (!cue || !pick.path || exclude.has(pick.path)) throw new Error('后台匹配结果与当前段落不一致。');
+    return toMatch({ ...pick, seconds: cue.time });
   });
-  localMatches = picked.map((item) => toMatch({
-    seconds: item.cue.time, text: item.cue.text, path: item.track.path, stem: item.track.stem,
-    labels: item.track.labels, tags: item.track.tags, score: item.score, reasons: item.reasons, weak: item.weak,
-  }));
-  renderMatches();
-}
-
-async function runBackendMatch(duration) {
-  const cues = localCues;
-  const data = await libraryServer.match({ cues, duration, reuse: false, exclude: [...localExclude] });
-  if (cues !== localCues) throw new Error('匹配条件已变化，请重新匹配。');
-  localMatches = (data.picks ?? []).map((pick) => toMatch({
-    seconds: pick.time, text: pick.text, path: pick.path, stem: pick.stem,
-    labels: pick.labels, tags: pick.tags, score: pick.score, reasons: pick.reasons, weak: pick.weak,
-  }));
-  renderMatches();
 }
 
 async function rematch() {
   if (!localCues.length) return;
-  if ((await checkBackend()).online) { await runBackendMatch(backendDuration); return; }
-  runLocalMatch();
+  const active = localCues;
+  localMatches = [];
+  renderMatches();
+  byId('local-match-status').textContent = '正在匹配歌曲…';
+  try {
+    const matches = await pickMusic(active, localExclude);
+    if (active !== localCues) throw new Error('匹配条件已变化，请重新匹配。');
+    localMatches = matches;
+    renderMatches();
+  } catch (error) {
+    if (active === localCues) byId('local-match-status').textContent = '匹配失败，请检查曲库后重试。';
+    throw error;
+  }
+}
+
+async function swapMusic(match) {
+  const previous = localMatches;
+  const cue = localCues.find((item) => item.time === match.seconds);
+  if (!cue) throw new Error('段落已变化，请重新匹配。');
+  const exclude = new Set([...localExclude, ...previous.map((item) => item.path)]);
+  const [replacement] = await pickMusic([cue], exclude);
+  if (previous !== localMatches) throw new Error('段落已变化，请重新匹配。');
+  if (!replacement) throw new Error('没有其他可用歌曲，已保留原曲。');
+  localExclude.add(match.path);
+  if (localEditPath === match.path) {
+    localEditPath = undefined;
+    byId('local-edit-name').textContent = '未选择曲目';
+    byId('local-tags-value').value = '';
+  }
+  localMatches = previous.map((item) => item === match ? replacement : item);
+  renderMatches();
 }
 
 function renderMatches() {
@@ -1809,6 +1847,7 @@ function renderMatches() {
     edit.className = 'quiet';
     edit.textContent = '改标签';
     edit.addEventListener('click', () => {
+      if (busy || !localMatches.includes(match)) return;
       localEditPath = match.path;
       byId('local-edit-name').textContent = match.stem;
       byId('local-tags-value').value = (match.tags ?? []).join(', ');
@@ -1818,11 +1857,15 @@ function renderMatches() {
     swap.className = 'quiet download';
     swap.textContent = '换一首';
     swap.addEventListener('click', async () => {
-      localExclude.add(match.path);
+      if (busy || !localMatches.includes(match)) return;
+      busy = true;
+      cancelLocalConfirm();
       try {
-        await rematch();
+        await swapMusic(match);
         notice(`已排除「${match.stem}」，${clock(match.seconds)} 这段重新匹配。`);
-      } catch (error) { notice(friendly(error), true); }
+      } catch (error) {
+        notice(friendly(error), true);
+      } finally { busy = false; }
     });
     row.appendChild(info);
     row.appendChild(edit);
@@ -1832,14 +1875,18 @@ function renderMatches() {
 }
 
 on('local-match', async () => {
+  cancelLocalConfirm();
   const online = (await checkBackend()).online;
   if (!online && !library.tracks.length) throw new Error('请先在「音乐库」选择并扫描文件夹，或在「设置」连接分类后台。');
   // 还没分析剧本就先分析一次
   const current = localSegments.length ? await currentEpisode() : await analyzeForLocal();
-  localCues = localSegments.map((segment) => segmentCue(segment, pickedTags));
-  localExclude.clear();
+  if (backend.online !== online) throw new Error('曲库连接已变化，请重新匹配。');
+  clearLocalMatches();
+  localCues = musicCues(localSegments, pickedTags, current.duration);
+  if (!localCues.length) throw new Error('没有可配乐的段落，请检查留白和序列时长范围内的时间码。');
   backendDuration = current.duration;
-  if (online) await runBackendMatch(current.duration); else runLocalMatch();
+  matchServer = online ? libraryServer : null;
+  await rematch();
   if (!localMatches.length) {
     throw new Error(online ? '后台库里没有可匹配的曲目：先让后台扫描音乐文件夹并打标签。' : '本机库里没有可匹配的曲目：先扫描，或点「打标签」。');
   }
@@ -1853,12 +1900,15 @@ on('local-tags-save', async () => {
   const ids = [...new Set(byId('local-tags-value').value.split(/[\s,，、]+/).map((id) => id.trim().toLowerCase()).filter(Boolean))];
   const unknown = ids.filter((id) => !MOOD_BY_ID.has(id));
   if (unknown.length) throw new Error(`不认识的标签：${unknown.join('、')}。可用：${MOODS.map((mood) => mood.id).join(', ')}`);
-  if ((await checkBackend()).online) {
-    await libraryServer.setTags(localEditPath, ids);
+  const path = localEditPath;
+  cancelLocalConfirm();
+  if (matchServer) {
+    const saved = await matchServer.setTags(path, ids);
+    if (path !== localEditPath) return;
     byId('local-edit-hint').textContent = '已写回后台库（SQLite），面板以后直接读这里的标签。';
     localExclude.clear();
     if (localCues.length) await rematch();
-    notice(`后台标签已保存：${baseName(localEditPath)} → ${ids.join('、') || '（空）'}${localCues.length ? '，匹配已重算' : ''}。`);
+    notice(`后台标签已保存：${baseName(path)} → ${(saved.tags ?? ids).join('、') || '（空）'}${localCues.length ? '，匹配已重算' : ''}。`);
     return;
   }
   const at = library.tracks.findIndex((track) => track.path === localEditPath);
@@ -1870,7 +1920,7 @@ on('local-tags-save', async () => {
   await saveLibrary();
   renderLibrary();
   localExclude.clear();
-  if (localCues.length) runLocalMatch();
+  if (localCues.length) await rematch();
   notice(`标签已保存：${library.tracks[at].stem} → ${ids.join('、') || '（空）'}${localCues.length ? '，匹配已重算' : ''}。`);
 });
 
@@ -1892,13 +1942,17 @@ on('local-place', async () => {
   if (confirmed !== localMatches || byId('local-track').value !== value) throw new Error('曲目或音轨已变化，请重新确认。');
   const label = trackLabels.get(value) ?? '所选轨';
   const placements = localMatches
-    .map((match) => ({ path: match.path, seconds: match.seconds }))
-    .filter((item) => item.seconds < current.duration - 0.1);
+    .map((match) => {
+      const cue = localCues.find((item) => Math.abs(item.time - match.seconds) < 0.001);
+      if (!cue) throw new Error('匹配时间与剧本不一致，请重新匹配。');
+      return { path: match.path, seconds: cue.time, end: cue.end };
+    });
   notice(`正在把 ${placements.length} 段本地音乐铺到 ${label}…`);
   const result = await placeSegments(ppro, Number(value), placements, current);
   await showTracks().catch(() => {});
-  const failed = result.failed.length ? `；${result.failed.length} 段没放上（${result.failed[0].message}）` : '';
-  notice(`已铺 ${result.placed} 段到 ${label}，素材在「04 音乐 / ${result.bin}」${failed}。`, result.failed.length > 0);
+  const failed = result.failed.length ? `；${result.failed.length} 段未确认完成（${result.failed[0].message}）` : '';
+  const short = result.done.filter((item) => item.short).length;
+  notice(`已核实 ${result.placed} 段到 ${label}，素材在「04 音乐 / ${result.bin}」${short ? `；${short} 段音乐短于段落，尾部留空` : ''}${failed}。`, result.failed.length > 0 || short > 0);
 });
 
 // ---------- 导航与启动 ----------

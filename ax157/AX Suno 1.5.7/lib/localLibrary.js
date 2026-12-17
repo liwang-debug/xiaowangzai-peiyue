@@ -328,6 +328,14 @@ async function tagTracks({ fetch: fetcher, provider, key, model, url, tracks, on
 
 const KINDS = ['underlay', 'build', 'accent', 'silence', 'release'];
 
+// 留白参与划分边界，但不占用曲目。后台和离线匹配共用相同的段落范围。
+function musicCues(segments, allowed, duration) {
+  const valid = segments.filter((seg) => Number.isFinite(seg.time) && seg.time >= 0 && seg.time < duration - 0.1)
+    .sort((a, b) => a.time - b.time);
+  return valid.map((seg, i) => ({ ...segmentCue(seg, allowed), end: valid[i + 1]?.time ?? duration }))
+    .filter((cue) => cue.kind !== 'silence' && cue.end - cue.time >= 0.1);
+}
+
 // 按能量粗猜段落类型（没有模型时用）
 function kindOfEnergy(energy) {
   if (energy >= 0.8) return 'accent';
@@ -375,14 +383,23 @@ function parseScriptResponse(content, duration) {
   try { data = JSON.parse(start >= 0 && end > start ? text.slice(start, end + 1) : text); } catch { data = null; }
   const rows = Array.isArray(data?.segments) ? data.segments : [];
   const limit = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
-  const segments = rows.map((row) => ({
-    time: Math.max(0, Math.min(Number(row?.time) || 0, limit - 1)),
+  // 模型有时返回分:秒，不能把无法解析的时间全部挤到开头。
+  const segments = rows.map((row) => {
+    const raw = row?.time;
+    const time = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim()
+      ? (raw.includes(':') ? parseCues(raw)[0]?.time : Number(raw)) : NaN;
+    return { ...row, time };
+  }).filter((row) => Number.isFinite(row.time) && row.time >= 0 && row.time < limit).map((row) => ({
+    time: row.time,
     text: String(row?.summary ?? row?.text ?? '').trim().slice(0, 120),
     kind: KINDS.includes(row?.kind) ? row.kind : 'underlay',
     tags: [...new Set((Array.isArray(row?.tags) ? row.tags : []).map((id) => String(id).trim().toLowerCase()).filter((id) => MOOD_BY_ID.has(id)))].slice(0, 3),
   })).sort((a, b) => a.time - b.time);
-  const unique = segments.filter((seg, i) => i === 0 || seg.time - segments[i - 1].time >= 1).slice(0, 12);
-  if (unique.length && unique[0].time > 0.5) unique[0].time = 0;
+  const unique = [];
+  for (const seg of segments) {
+    if (!unique.length || seg.time - unique[unique.length - 1].time >= 1) unique.push(seg);
+    if (unique.length === 12) break;
+  }
   return unique;
 }
 
@@ -413,9 +430,9 @@ async function analyzeScript({ fetch: fetcher, url, key, model, script, duration
 // 段落 → 匹配用的拐点：把标签的名字和关键词并进文本，打分时就会命中这些情绪
 // allowed：「按标签筛选」里亮着的标签；这段只在这些标签（且是这段自己的标签）里挑歌
 function segmentCue(segment, allowed) {
-  const words = (segment.tags ?? []).map((id) => MOOD_BY_ID.get(id)).filter(Boolean)
-    .map((mood) => `${mood.label} ${mood.words.slice(0, 2).join(' ')}`);
   const tags = (segment.tags ?? []).filter((id) => !allowed || allowed.has(id));
+  const words = (allowed?.size ? tags : segment.tags ?? []).map((id) => MOOD_BY_ID.get(id)).filter(Boolean)
+    .map((mood) => `${mood.label} ${mood.words.slice(0, 2).join(' ')}`);
   return { time: segment.time, kind: segment.kind, tags, text: [segment.text, ...words].filter(Boolean).join(' ') };
 }
 
@@ -469,5 +486,5 @@ module.exports = {
   parseCues, cueFromPlan, cueText, scoreTrack, matchCues,
   tagMessages, parseTagResponse, tagTracks,
   serialize, deserialize, libraryStats, INDEX_VERSION,
-  scriptSegments, parseScriptResponse, analyzeScript, segmentCue, tagCounts,
+  scriptSegments, parseScriptResponse, analyzeScript, segmentCue, musicCues, tagCounts,
 };

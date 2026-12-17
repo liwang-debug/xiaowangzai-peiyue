@@ -3,7 +3,7 @@
       <div class="brand brand-row">
         <div class="logo" aria-hidden="true">AX</div>
         <div class="brand">
-          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.8</span></h1>
+          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.9</span></h1>
           <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
         </div>
       </div>
@@ -197,13 +197,13 @@
         <div class="card">
           <h2>③ 匹配并铺轨</h2>
           <button id="local-match" class="primary full">按剧本匹配歌曲</button>
-          <p id="local-match-status" class="description note" role="status">每个段落会配一首曲库里的歌，可以「换一首」。</p>
+          <p id="local-match-status" class="description note" role="status">每个配乐段落选一首歌，留白段不选歌。「换一首」只影响当前段。</p>
           <div id="local-list" class="song-list"></div>
           <label class="field">目标音轨
             <select id="local-track"><option value="">请先刷新序列</option></select>
           </label>
           <button id="local-place" class="primary full">按拐点时间全部铺到所选轨</button>
-          <p class="description note">按时间顺序做覆盖编辑：后一段音乐进来时，前一段自动裁到该拐点。可在 PR 里撤销。</p>
+          <p class="description note">铺到空轨，长音乐裁到下一段或片尾，短音乐尾部留空。写入和裁短可在 PR 中分步撤销。</p>
         </div>
         <div class="card">
           <div class="line">
