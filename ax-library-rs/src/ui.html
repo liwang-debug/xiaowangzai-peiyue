@@ -636,7 +636,7 @@ async function pickFolder() {
 }
 async function scan(root) {
   const r = await api('/scan', root ? { root } : {});
-  toast(`扫描完成：新增 ${r.added}，更新 ${r.updated}，共 ${r.total} 首`);
+  toast([`扫描完成：新增 ${r.added}，更新 ${r.updated}，共 ${r.total} 首`, r.scanWarning, r.warning && "模型打标失败，请检查后台设置"].filter(Boolean).join("。"));
   state.tag = ''; state.checked.clear(); await reloadAll();
 }
 const pickAndScan = (btn) => busy(btn, '等待选择…', async () => { const p = await pickFolder(); if (p) { btn.textContent = '扫描中…'; await scan(p); } });

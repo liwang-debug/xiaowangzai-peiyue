@@ -33,6 +33,14 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
+// Windows 规范化网络路径后会得到 \\?\UNC\主机\共享，需还原为标准 UNC。
+fn panel_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+}
+
 pub struct Store {
     db_path: PathBuf,
     config_path: PathBuf,
@@ -181,7 +189,7 @@ impl Store {
             return bad(format!("路径不存在或不是文件夹：{root}"));
         }
         // canonicalize 在 Windows 上会带 \\?\ 前缀，去掉后与面板传来的路径一致
-        let root_text = root_path.display().to_string().trim_start_matches(r"\\?\").to_string();
+        let root_text = panel_path(&root_path.to_string_lossy());
         let root_clean = PathBuf::from(&root_text);
         let mut found: Vec<(String, String, String)> = Vec::new();
         let walker = walkdir::WalkDir::new(&root_clean).max_depth(MAX_DEPTH + 1).into_iter().filter_entry(|e| {
@@ -189,11 +197,22 @@ impl Store {
             let name = e.file_name().to_string_lossy().to_lowercase();
             !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str())
         });
-        for entry in walker.flatten() {
+        let mut skipped = 0;
+        let mut capped = false;
+        for item in walker {
+            let entry = match item {
+                Ok(entry) => entry,
+                Err(e) => {
+                    if e.depth() == 0 { return bad(format!("无法读取曲库目录：{e}")); }
+                    skipped += 1;
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() { continue; }
             let path = entry.path();
             let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             if !AUDIO_EXT.contains(&ext.as_str()) { continue; }
+            if found.len() >= MAX_TRACKS { capped = true; break; }
             let name = entry.file_name().to_string_lossy().to_string();
             let rel: Vec<String> = path.strip_prefix(&root_clean).ok()
                 .and_then(|p| p.parent())
@@ -201,8 +220,13 @@ impl Store {
                 .unwrap_or_default();
             let dirs = rel[rel.len().saturating_sub(3)..].join("/");
             found.push((path.display().to_string(), name, dirs));
-            if found.len() >= MAX_TRACKS { break; }
         }
+        let mut warnings = Vec::new();
+        if skipped > 0 { warnings.push(format!("有 {skipped} 项无法读取")); }
+        if capped { warnings.push(format!("超过 {MAX_TRACKS} 首，仅扫描前 {MAX_TRACKS} 首")); }
+        if found.is_empty() && skipped > 0 { return bad("未找到音频且部分路径无法读取，请检查目录权限。"); }
+        let scan_warning = warnings.join("，");
+        if !scan_warning.is_empty() { self.log(&scan_warning); }
         self.log(format!("扫描 {root_text}：找到 {} 首", found.len()));
 
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,7 +274,7 @@ impl Store {
         Self::meta_set(&tx, "scanned_at", &stamp.to_string())?;
         let total: i64 = tx.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
         tx.commit()?;
-        Ok(json!({"ok": true, "root": root_text, "added": added, "updated": updated, "total": total, "tagged": 0}))
+        Ok(json!({"ok": true, "root": root_text, "scanWarning": scan_warning, "added": added, "updated": updated, "total": total, "tagged": 0}))
     }
 
     /// 路径是否在库里（试听、定位文件前校验，不让网页读库外文件）
@@ -371,5 +395,45 @@ impl Store {
             self.log(format!("LLM 打标 {}/{}", (batch_index * 50 + chunk.len()).min(targets.len()), targets.len()));
         }
         Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn windows_paths() {
+        assert_eq!(panel_path(r"\\?\UNC\server\share\音乐"), r"\\server\share\音乐");
+        assert_eq!(panel_path(r"\\?\D:\音乐"), r"D:\音乐");
+        assert_eq!(panel_path(r"\\server\share"), r"\\server\share");
+    }
+
+    #[test]
+    fn scan_and_rescan() {
+        // 只用 target 里的独立测试库，不访问用户配置。
+        let dir = PathBuf::from("target").join(format!("scan-{}-{}", std::process::id(), now()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("温暖 warm.wav"), []).unwrap();
+        std::fs::write(dir.join("忽略.txt"), []).unwrap();
+        let store = Store {
+            db_path: dir.join("test.db"), config_path: dir.join("test.json"),
+            lock: Mutex::new(()), log: Mutex::new(Vec::new()),
+        };
+        let root = dir.to_str().unwrap();
+        let first = store.scan(root).ok().unwrap();
+        assert_eq!(first["added"], 1);
+        assert_eq!(first["scanWarning"], "");
+        let rows = store.all_tracks().ok().unwrap();
+        let path = rows[0]["path"].as_str().unwrap();
+        assert!(rows[0]["tags"].as_array().unwrap().contains(&json!("hope")));
+        store.set_tags(path, &["rain".into()], None).ok().unwrap();
+        let again = store.scan(root).ok().unwrap();
+        assert_eq!(again["updated"], 1);
+        assert_eq!(again["total"], 1);
+        assert_eq!(store.all_tracks().ok().unwrap()[0]["tags"], json!(["rain"]));
+        assert!(store.match_tracks(&[path.to_string()]).ok().unwrap().is_empty());
+        assert!(store.scan("target/no-such-ax-library-folder").is_err());
+        assert_eq!(store.count().ok(), Some(1));
     }
 }

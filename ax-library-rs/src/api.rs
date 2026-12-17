@@ -8,7 +8,7 @@ use std::time::Instant;
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const PAGE: &str = include_str!("ui.html");
-pub const VERSION: &str = "2.0-rust";
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-rust");
 
 pub struct App {
     pub store: Store,
