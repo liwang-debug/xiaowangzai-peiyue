@@ -227,7 +227,7 @@ async function placeOnTrack(ppro, index, path, seconds = 0) {
 
 // 按拐点铺多段本地配乐：placements = [{ path, seconds }]。
 // 同一条音轨上顺序做覆盖编辑，后一段进来时前一段会被裁到后一段的起点——这是配乐铺法的正常结果。
-async function placeSegments(ppro, index, placements) {
+async function placeSegments(ppro, index, placements, expected) {
   if (!Array.isArray(placements) || !placements.length) throw new Error('没有要放到时间线的音乐。');
   const sorted = [...placements]
     .filter((item) => item && typeof item.path === 'string' && Number.isFinite(item.seconds) && item.seconds >= 0)
@@ -235,8 +235,18 @@ async function placeSegments(ppro, index, placements) {
   if (!sorted.length) throw new Error('匹配结果里没有可用的曲目。');
   const current = await readSequence(ppro);
   if (!Number.isInteger(index) || index < 0 || index >= await current.sequence.getAudioTrackCount()) throw new Error('请选择一条存在的音轨。');
+  if (expected && (current.id !== expected.id || Math.abs(current.duration - expected.duration) > 0.005)) throw new Error('当前序列已变化，请刷新后重新匹配。');
+  const requireEmpty = async (sequence) => {
+    const track = await sequence.getAudioTrack(index);
+    if ((await trackItems(ppro, track)).occupied) throw new Error('目标音轨已有素材或转场，请刷新后选择空轨。');
+  };
+  await requireEmpty(current.sequence);
   const names = await ensureBins(ppro, [musicBin, binName(current.name)]);
   const imported = await importToEpisode(ppro, sorted.map((item) => item.path), current.name);
+  // 导入期间用户可能在时间线上添加素材，首次写入前再检查一次。
+  const ready = await readSequence(ppro);
+  if (ready.id !== current.id || Math.abs(ready.duration - current.duration) > 0.005) throw new Error('导入期间序列已变化，请刷新。');
+  await requireEmpty(ready.sequence);
   const done = [];
   const failed = [];
   for (const item of sorted) {

@@ -288,6 +288,7 @@ async function showTracks() {
 async function syncSequence() {
   const current = await readSequence(ppro);
   if (!episode || current.id !== episode.id || Math.abs(current.duration - episode.duration) > 0.005) {
+    if (episode) resetLocalAnalysis();
     dialogue = [];
     srtText = '';
     byId('subtitles').textContent = '载入对白 SRT 后，落轨时对白处自动压低配乐。';
@@ -1654,6 +1655,7 @@ function renderFilter() {
     chip.title = count ? '点一下切换：亮着的标签才参与匹配' : '曲库里没有这类歌，这段建议用 Suno 现生成';
     chip.addEventListener('click', () => {
       if (pickedTags.has(id)) pickedTags.delete(id); else pickedTags.add(id);
+      clearLocalMatches();
       renderFilter();
     });
     box.appendChild(chip);
@@ -1669,21 +1671,55 @@ function renderFilter() {
   ].filter(Boolean).join('。') + '。';
 }
 
+// 剧本、序列或筛选条件变化后，旧结果不能继续铺轨。
+let analysisRevision = 0;
+let confirmedTrack;
+function cancelLocalConfirm() {
+  clearTimeout(localConfirm);
+  localConfirm = undefined;
+  confirmedTrack = undefined;
+  byId('local-place').textContent = placeText;
+}
+
+function clearLocalMatches() {
+  localCues = [];
+  localMatches = [];
+  localExclude.clear();
+  localEditPath = undefined;
+  byId('local-edit-name').textContent = '未选择曲目';
+  byId('local-tags-value').value = '';
+  renderMatches();
+  byId('local-match-status').textContent = '请重新匹配歌曲。';
+}
+
+function resetLocalAnalysis() {
+  analysisRevision++;
+  localSegments = [];
+  pickedTags.clear();
+  clearLocalMatches();
+  renderSegments();
+  renderFilter();
+  byId('local-script-status').textContent = '请重新分析当前序列的剧本。';
+}
+
+byId('local-track').addEventListener('change', cancelLocalConfirm);
+byId('local-script').addEventListener('input', resetLocalAnalysis);
+byId('local-span').addEventListener('input', resetLocalAnalysis);
 byId('local-source').addEventListener('change', () => {
+  resetLocalAnalysis();
   byId('local-span-field').style.display = byId('local-source').value === 'srt' ? 'block' : 'none';
 });
 
 async function analyzeForLocal() {
   const current = await currentEpisode();
+  const revision = analysisRevision;
   const { segments, how } = await buildSegments(current);
   if (!segments.length) throw new Error('没分出段落：剧本太短，或时间格式认不出来。');
+  const counts = tagCounts(await libraryTracksForFilter());
+  if (revision !== analysisRevision) throw new Error('分析内容已变化，请重新分析。');
+  clearLocalMatches();
   localSegments = segments;
-  localMatches = [];
-  const old = byId('local-list');
-  while (old.firstChild) old.removeChild(old.firstChild);
-  byId('local-match-status').textContent = '剧本已更新，点「按剧本匹配歌曲」重新配歌。';
-  syncLocalButtons();
-  filterCounts = tagCounts(await libraryTracksForFilter());
+  filterCounts = counts;
   pickedTags.clear();
   // 默认只亮曲库里有歌的标签
   for (const id of new Set(segments.flatMap((segment) => segment.tags))) if (filterCounts.get(id)) pickedTags.add(id);
@@ -1721,7 +1757,9 @@ function runLocalMatch() {
 }
 
 async function runBackendMatch(duration) {
-  const data = await libraryServer.match({ cues: localCues, duration, reuse: false, exclude: [...localExclude] });
+  const cues = localCues;
+  const data = await libraryServer.match({ cues, duration, reuse: false, exclude: [...localExclude] });
+  if (cues !== localCues) throw new Error('匹配条件已变化，请重新匹配。');
   localMatches = (data.picks ?? []).map((pick) => toMatch({
     seconds: pick.time, text: pick.text, path: pick.path, stem: pick.stem,
     labels: pick.labels, tags: pick.tags, score: pick.score, reasons: pick.reasons, weak: pick.weak,
@@ -1736,6 +1774,8 @@ async function rematch() {
 }
 
 function renderMatches() {
+  cancelLocalConfirm();
+  syncLocalButtons();
   const list = byId('local-list');
   while (list.firstChild) list.removeChild(list.firstChild);
   if (!localMatches.length) {
@@ -1838,22 +1878,24 @@ on('local-place', async () => {
   if (!localMatches.length) throw new Error('请先点「匹配本地音乐库」。');
   const value = byId('local-track').value;
   if (!value) throw new Error('没有空音轨。请在 PR 加一条空音轨后点右上「刷新」。');
-  if (!localConfirm) {
-    localConfirm = setTimeout(() => { localConfirm = undefined; byId('local-place').textContent = placeText; }, 6000);
-    byId('local-place').textContent = '再点一次确认（会覆盖该轨对应时段）';
-    notice('确认后会按拐点时间把音乐覆盖到所选音轨，该轨这段时间原有的素材会被替换。6 秒内再点一次。');
+  if (!localConfirm || confirmedTrack !== value) {
+    cancelLocalConfirm();
+    confirmedTrack = value;
+    localConfirm = setTimeout(cancelLocalConfirm, 6000);
+    byId('local-place').textContent = '再点一次确认铺到所选空轨';
+    notice('确认后按拐点时间铺到所选空轨。6 秒内再点一次。');
     return;
   }
-  clearTimeout(localConfirm);
-  localConfirm = undefined;
-  byId('local-place').textContent = placeText;
+  cancelLocalConfirm();
+  const confirmed = localMatches;
   const current = await currentEpisode();
+  if (confirmed !== localMatches || byId('local-track').value !== value) throw new Error('曲目或音轨已变化，请重新确认。');
   const label = trackLabels.get(value) ?? '所选轨';
   const placements = localMatches
     .map((match) => ({ path: match.path, seconds: match.seconds }))
     .filter((item) => item.seconds < current.duration - 0.1);
   notice(`正在把 ${placements.length} 段本地音乐铺到 ${label}…`);
-  const result = await placeSegments(ppro, Number(value), placements);
+  const result = await placeSegments(ppro, Number(value), placements, current);
   await showTracks().catch(() => {});
   const failed = result.failed.length ? `；${result.failed.length} 段没放上（${result.failed[0].message}）` : '';
   notice(`已铺 ${result.placed} 段到 ${label}，素材在「04 音乐 / ${result.bin}」${failed}。`, result.failed.length > 0);
