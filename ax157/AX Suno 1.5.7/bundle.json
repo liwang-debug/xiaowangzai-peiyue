@@ -1,0 +1,26 @@
+{
+  "name": "AX Suno 配乐",
+  "version": "1.5.7",
+  "shell": 1,
+  "html": "app.html",
+  "css": [
+    "style.css"
+  ],
+  "modules": [
+    "lib/util.js",
+    "lib/score.js",
+    "lib/analyze.js",
+    "lib/batch.js",
+    "lib/bridge.js",
+    "lib/estimate.js",
+    "lib/wav.js",
+    "lib/suno.js",
+    "lib/sunocn.js",
+    "lib/publicSong.js",
+    "lib/premiere.js",
+    "lib/localLibrary.js",
+    "lib/libraryClient.js",
+    "lib/hot.js"
+  ],
+  "main": "panel.js"
+}

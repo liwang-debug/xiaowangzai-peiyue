@@ -1,0 +1,262 @@
+const mediaPath = (path) => path.replaceAll('\\', '/').toLowerCase();
+
+async function readSequence(ppro) {
+  const project = await ppro.Project.getActiveProject();
+  const sequence = project && await project.getActiveSequence();
+  if (!sequence) throw new Error('请先打开需要配乐的 Premiere 序列。');
+  const duration = (await sequence.getEndTime()).seconds;
+  if (!Number.isFinite(duration) || duration <= 0) throw new Error('当前序列没有可配乐的时长。');
+  return { project, sequence, duration, id: `${project.guid.toString()}/${sequence.guid.toString()}`, name: sequence.name };
+}
+
+async function exportPreview(ppro, sequence, outputFile, presetFile) {
+  const manager = await ppro.EncoderManager.getManager();
+  if (!manager) throw new Error('当前 Premiere 未提供导出接口。可以选择已导出的 MP4。');
+  const extension = await ppro.EncoderManager.getExportFileExtension(sequence, presetFile);
+  if (!/^\.?mp4$/i.test(extension)) throw new Error('请选择输出 MP4 的 H.264 导出预设。');
+  const result = await manager.exportSequence(sequence, ppro.Constants.ExportType.IMMEDIATELY, outputFile, presetFile, true);
+  if (!result) throw new Error('Premiere 未能导出预览。可以选择已导出的 MP4。');
+}
+
+async function playScore(ppro, path) {
+  if (typeof path !== 'string' || !/\.(wav|mp3)$/i.test(path)) throw new Error('未找到可以试听的音频文件。');
+  if (!await ppro.SourceMonitor.openFilePath(path)) {
+    throw new Error('Premiere 没有打开候选音乐，请检查源监视器。');
+  }
+  if (!await ppro.SourceMonitor.play(1)) {
+    throw new Error('音乐已打开，请在 Premiere 源监视器中点播放。');
+  }
+}
+
+async function trackItems(ppro, track) {
+  const { CLIP, TRANSITION } = ppro.Constants.TrackItemType;
+  const clips = await track.getTrackItems(CLIP, false);
+  const transitions = await track.getTrackItems(TRANSITION, false);
+  return { clips, occupied: Boolean(clips.length || transitions.length) };
+}
+
+async function trackName(track) {
+  try {
+    const name = typeof track.getName === 'function' ? await track.getName() : await track.name;
+    return typeof name === 'string' ? name.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+// AX 模板：配乐放 MX 1 → MX 2 → MX 3 → MX，其余空轨排在后面备选
+const mxRank = (name) => ['MX 1', 'MX 2', 'MX 3', 'MX'].indexOf(name.toUpperCase());
+
+async function tracks(ppro, sequence) {
+  const result = [];
+  const count = await sequence.getAudioTrackCount();
+  for (let index = 0; index < count; index++) {
+    const track = await sequence.getAudioTrack(index);
+    const items = await trackItems(ppro, track);
+    if (items.occupied) continue;
+    const name = await trackName(track);
+    const rank = mxRank(name);
+    result.push({ index, name: name ? `${name}（A${index + 1}）` : `A${index + 1}`, music: rank >= 0, rank: rank >= 0 ? rank : 10 + index });
+  }
+  return result.sort((a, b) => a.rank - b.rank);
+}
+
+const musicBin = '04 音乐';
+
+async function folderNamed(ppro, parent, name) {
+  for (const item of await parent.getItems()) {
+    if (item.name !== name) continue;
+    const folder = ppro.FolderItem?.cast ? ppro.FolderItem.cast(item) : item;
+    if (folder && typeof folder.getItems === 'function') return folder;
+  }
+  return null;
+}
+
+// Premiere 的规矩：任何 executeTransaction / importFiles 之后，之前拿到的工程、素材箱、序列、轨道对象都可能失效
+// （报 "The script object is no longer valid"）。所以素材箱一律按名字从当前工程的根重新找，改动后不复用旧对象。
+async function resolveBin(ppro, names) {
+  const project = await ppro.Project.getActiveProject();
+  if (!project) throw new Error('请先打开 Premiere 工程。');
+  let folder = await project.getRootItem();
+  for (const name of names) {
+    folder = await folderNamed(ppro, folder, name);
+    if (!folder) return null;
+  }
+  return folder;
+}
+
+// 逐级确保素材箱存在，返回实际建好的那一段路径（建不了就停在上一级，最差是根目录 []）
+async function ensureBins(ppro, names) {
+  const made = [];
+  for (const name of names) {
+    const parent = await resolveBin(ppro, made);
+    if (!parent) break;
+    if (!await folderNamed(ppro, parent, name)) {
+      try {
+        const project = await ppro.Project.getActiveProject();
+        project.executeTransaction((transaction) => {
+          transaction.addAction(parent.createBinAction(name, true));
+        }, `新建素材箱 ${name}`);
+      } catch { break; /* 旧版 PR 没有 createBinAction */ }
+      if (!await resolveBin(ppro, [...made, name])) break;
+    }
+    made.push(name);
+  }
+  return made;
+}
+
+async function clipPath(ppro, item) {
+  try {
+    const clip = ppro.ClipProjectItem.cast(item);
+    const path = clip && await clip.getMediaFilePath();
+    return path ? mediaPath(path) : '';
+  } catch {
+    return '';
+  }
+}
+
+async function findInBin(ppro, folder, target) {
+  const items = await folder.getItems();
+  const basename = target.split('/').at(-1);
+  for (const item of items) {
+    if (item.name && ![basename, basename.slice(0, -4)].includes(item.name.toLowerCase())) continue;
+    if (await clipPath(ppro, item) === target) return item;
+  }
+  return null;
+}
+
+async function placedClip(ppro, clips, target) {
+  for (const item of clips) {
+    if (await clipPath(ppro, await item.getProjectItem()) === target) return item;
+  }
+  return null;
+}
+
+async function putScore(ppro, expected, index, path, fittedDuration) {
+  const current = await readSequence(ppro);
+  const { project, sequence } = current;
+  if (current.id !== expected.id || Math.abs(current.duration - expected.duration) > 0.005) {
+    throw new Error('当前序列或时长已变，请切回本次生成使用的序列。');
+  }
+  if (!Number.isInteger(index) || index < 0 || index >= await sequence.getAudioTrackCount()) {
+    throw new Error('请选择一条存在的空音轨。');
+  }
+  if (!/\.wav$/i.test(path) || !Number.isFinite(fittedDuration) ||
+      Math.abs(fittedDuration - current.duration) > 0.005) throw new Error('配乐文件或时长无法验证。');
+
+  const target = mediaPath(path);
+  const track = await sequence.getAudioTrack(index);
+  const prior = await trackItems(ppro, track);
+  if (await placedClip(ppro, prior.clips, target)) return { alreadyPlaced: true };
+  if (prior.occupied) throw new Error('目标音轨已有素材，请读取序列后选另一条空轨。');
+
+  const names = await ensureBins(ppro, [musicBin]);
+  let item = await findInBin(ppro, await resolveBin(ppro, names), target) ?? (names.length ? await findInBin(ppro, await resolveBin(ppro, []), target) : null);
+  if (!item) {
+    const fresh = await ppro.Project.getActiveProject();
+    if (!await fresh.importFiles([path], true, await resolveBin(ppro, names), false)) throw new Error('Premiere 拒绝导入 WAV。');
+    item = await findInBin(ppro, await resolveBin(ppro, names), target);
+    if (!item) throw new Error('WAV 可能已进入项目，请检查项目素材箱。');
+  }
+  const latest = await readSequence(ppro);
+  if (latest.id !== current.id || Math.abs(latest.duration - current.duration) > 0.005) {
+    throw new Error('下载期间当前序列已变化。WAV 已保存在项目素材中。');
+  }
+  const editor = await ppro.SequenceEditor.getEditor(latest.sequence);
+  const latestTrack = await latest.sequence.getAudioTrack(index);
+  const beforeWrite = await trackItems(ppro, latestTrack);
+  if (await placedClip(ppro, beforeWrite.clips, target)) return { alreadyPlaced: true };
+  if (beforeWrite.occupied) throw new Error('目标音轨已经有素材。WAV 已进入项目素材中。');
+  const time = ppro.TickTime.createWithSeconds(0);
+  // The source is audio-only. Use the existing empty track and an overwrite edit to avoid ripple edits.
+  const success = latest.project.executeTransaction((transaction) => {
+    transaction.addAction(editor.createOverwriteItemAction(item, time, -1, index));
+  }, '添加 Suno 剧集配乐');
+  if (!success) throw new Error('Premiere 没有把 WAV 放入目标轨。请检查音轨是否锁定。');
+  const after = await readSequence(ppro);
+  const inserted = await placedClip(ppro, (await trackItems(ppro, await after.sequence.getAudioTrack(index))).clips, target);
+  if (!inserted) throw new Error('Premiere 没有回报目标音轨上的配乐，请检查时间线。');
+  if (Math.abs((await inserted.getStartTime()).seconds) > 0.005 ||
+      Math.abs((await inserted.getEndTime()).seconds - fittedDuration) > 0.05) {
+    throw new Error('配乐已落轨，但起止时间与本集范围有差异，请检查时间线。');
+  }
+  return { alreadyPlaced: false };
+}
+
+// 「04 音乐 / <集名>」素材箱：没有就建，建不了就退回上一级
+const binName = (name) => String(name).replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 80) || '未命名集';
+
+// 导入到本集素材箱，返回 [{path, item}]；已导入过的不重复导入。导入后可以从素材箱手动拖到时间线。
+async function importToEpisode(ppro, paths, episodeName) {
+  const names = await ensureBins(ppro, [musicBin, binName(episodeName)]);
+  let bin = await resolveBin(ppro, names);
+  const fresh = [];
+  for (const path of paths) if (!await findInBin(ppro, bin, mediaPath(path))) fresh.push(path);
+  if (fresh.length) {
+    const project = await ppro.Project.getActiveProject();
+    if (!await project.importFiles(fresh, true, bin, false)) throw new Error('Premiere 拒绝导入音频。');
+    bin = await resolveBin(ppro, names); // 导入后旧素材箱对象可能失效
+  }
+  const result = [];
+  for (const path of paths) result.push({ path, item: await findInBin(ppro, bin, mediaPath(path)) });
+  return { bin: names.length ? names.join(' / ').replace(`${musicBin} / `, '') : '根目录', items: result, imported: fresh.length };
+}
+
+// 把已导入的音频从 seconds 秒放到一条空音轨（覆盖编辑，不推移其他素材）
+async function placeOnTrack(ppro, index, path, seconds = 0) {
+  const current = await readSequence(ppro);
+  const { sequence } = current;
+  if (!Number.isInteger(index) || index < 0 || index >= await sequence.getAudioTrackCount()) throw new Error('请选择一条存在的音轨。');
+  const track = await sequence.getAudioTrack(index);
+  const target = mediaPath(path);
+  const prior = await trackItems(ppro, track);
+  if (await placedClip(ppro, prior.clips, target)) return { alreadyPlaced: true };
+  if (prior.occupied) throw new Error('目标音轨已有素材，请选另一条空轨，或从素材箱手动拖。');
+  const { items } = await importToEpisode(ppro, [path], current.name);
+  const item = items[0]?.item;
+  if (!item) throw new Error('音频已导入但没找到，请在「04 音乐」素材箱里手动拖。');
+  const latest = await readSequence(ppro); // 导入后重新取序列和工程，旧对象可能失效
+  if (latest.id !== current.id) throw new Error('当前序列已变化，音频已在「04 音乐」素材箱，可手动拖到时间线。');
+  const editor = await ppro.SequenceEditor.getEditor(latest.sequence);
+  const ok = latest.project.executeTransaction((transaction) => {
+    transaction.addAction(editor.createOverwriteItemAction(item, ppro.TickTime.createWithSeconds(seconds), -1, index));
+  }, '放置 Suno 音乐');
+  if (!ok) throw new Error('Premiere 没有把音频放入目标轨，请检查音轨是否锁定。');
+  return { alreadyPlaced: false };
+}
+
+// 按拐点铺多段本地配乐：placements = [{ path, seconds }]。
+// 同一条音轨上顺序做覆盖编辑，后一段进来时前一段会被裁到后一段的起点——这是配乐铺法的正常结果。
+async function placeSegments(ppro, index, placements) {
+  if (!Array.isArray(placements) || !placements.length) throw new Error('没有要放到时间线的音乐。');
+  const sorted = [...placements]
+    .filter((item) => item && typeof item.path === 'string' && Number.isFinite(item.seconds) && item.seconds >= 0)
+    .sort((a, b) => a.seconds - b.seconds);
+  if (!sorted.length) throw new Error('匹配结果里没有可用的曲目。');
+  const current = await readSequence(ppro);
+  if (!Number.isInteger(index) || index < 0 || index >= await current.sequence.getAudioTrackCount()) throw new Error('请选择一条存在的音轨。');
+  const names = await ensureBins(ppro, [musicBin, binName(current.name)]);
+  const imported = await importToEpisode(ppro, sorted.map((item) => item.path), current.name);
+  const done = [];
+  const failed = [];
+  for (const item of sorted) {
+    try {
+      const latest = await readSequence(ppro);
+      if (latest.id !== current.id || Math.abs(latest.duration - current.duration) > 0.005) throw new Error('当前序列已变化');
+      const bin = await resolveBin(ppro, names);
+      const projectItem = await findInBin(ppro, bin, mediaPath(item.path));
+      if (!projectItem) throw new Error('素材没进「04 音乐」素材箱');
+      const editor = await ppro.SequenceEditor.getEditor(latest.sequence);
+      const ok = latest.project.executeTransaction((transaction) => {
+        transaction.addAction(editor.createOverwriteItemAction(projectItem, ppro.TickTime.createWithSeconds(item.seconds), -1, index));
+      }, `放置本地配乐 ${item.seconds.toFixed(1)}s`);
+      if (!ok) throw new Error('Premiere 没完成覆盖编辑（音轨可能被锁定）');
+      done.push({ path: item.path, seconds: item.seconds });
+    } catch (error) {
+      failed.push({ path: item.path, seconds: item.seconds, message: error.message });
+    }
+  }
+  return { bin: imported.bin, placed: done.length, done, failed, items: imported.items };
+}
+
+module.exports = { readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, binName };

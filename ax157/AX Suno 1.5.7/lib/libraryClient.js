@@ -1,0 +1,84 @@
+// 本地音乐库后台客户端：Premiere 面板通过它读 library_server.py 的分类结果和剧情匹配。
+// 纯逻辑 + 注入 fetch；后台没启动时返回 null，由面板回退到本机扫描。
+'use strict';
+
+const DEFAULT_BASE = 'http://127.0.0.1:17881';
+// 探测后台的超时：端口没被拒绝却一直不回（防火墙、代理）时，不让面板卡住
+const HEALTH_TIMEOUT_MS = 1500;
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('后台响应超时')), ms); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+class LibraryClient {
+  constructor({ fetch: fetcher, base } = {}) {
+    this.fetch = fetcher || ((...args) => fetch(...args));
+    this.base = (base || DEFAULT_BASE).replace(/\/+$/, '');
+  }
+
+  async _get(path, timeoutMs = 0) {
+    const request = this.fetch(this.base + path);
+    const response = await (timeoutMs ? withTimeout(request, timeoutMs) : request);
+    if (!response || !response.ok) return null;
+    try { return JSON.parse(await response.text()); } catch { return null; }
+  }
+
+  async _post(path, body) {
+    const response = await this.fetch(this.base + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    });
+    let data = null;
+    try { data = JSON.parse(await response.text()); } catch { data = null; }
+    if (!response || !response.ok || (data && data.ok === false)) {
+      throw new Error(data?.error ? String(data.error) : `后台返回 HTTP ${response?.status ?? '无响应'}`);
+    }
+    return data ?? {};
+  }
+
+  // 在线返回 { tracks, root, port }，离线返回 null（不抛错）
+  async health() {
+    try {
+      const data = await this._get('/health', HEALTH_TIMEOUT_MS);
+      return data && data.ok ? data : null;
+    } catch { return null; }
+  }
+
+  async stats() {
+    try { return await this._get('/stats'); } catch { return null; }
+  }
+
+  async scan(root, { llm = false } = {}) {
+    return this._post('/scan', { root, llm });
+  }
+
+  async tracks({ q = '', tag = '', limit = 2000 } = {}) {
+    const query = new URLSearchParams({ q, tag, limit: String(limit) });
+    const data = await this._get(`/tracks?${query.toString()}`);
+    return data?.tracks ?? [];
+  }
+
+  async setTags(path, tags) {
+    return this._post('/track', { path, tags });
+  }
+
+  async tagAll() {
+    return this._post('/tag', {});
+  }
+
+  // cues: [{ time, text, kind }] → [{ time, path, name, stem, labels, score, reasons, weak }]
+  // exclude: 已被「换一首」排除的曲目路径
+  // tags: 只在带这些标签的曲目里挑，空数组 = 不限
+  async match({ cues, duration, reuse = false, exclude = [], tags = [] }) {
+    return this._post('/match', { cues, duration, reuse, exclude, tags });
+  }
+
+  async exportAll() {
+    try { return await this._get('/export'); } catch { return null; }
+  }
+}
+
+module.exports = { LibraryClient, DEFAULT_BASE, HEALTH_TIMEOUT_MS };

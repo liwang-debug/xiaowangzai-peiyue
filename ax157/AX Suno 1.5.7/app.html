@@ -1,0 +1,303 @@
+  <div class="panel">
+    <div class="header">
+      <div class="brand brand-row">
+        <div class="logo" aria-hidden="true">AX</div>
+        <div class="brand">
+          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.7</span></h1>
+          <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
+        </div>
+      </div>
+      <button id="view-settings" class="quiet">设置</button>
+    </div>
+
+    <div class="sequence-bar">
+      <div class="sequence-summary">
+        <p class="eyebrow">当前序列</p>
+        <p id="sequence">请在 Premiere 中打开序列</p>
+      </div>
+      <button id="read-sequence" class="quiet">刷新</button>
+    </div>
+
+    <div class="navigation">
+      <button id="view-score" class="tab active">配乐方案</button>
+      <button id="view-song" class="tab">写歌</button>
+      <button id="view-results" class="tab">候选落轨</button>
+      <button id="view-batch" class="tab">歌曲库</button>
+      <button id="view-local" class="tab">本地库</button>
+    </div>
+
+    <div id="workspace" class="workspace">
+      <div id="page-score" class="page">
+        <div class="card">
+          <h2>自动分析本集</h2>
+          <p class="description note">读对白 SRT 和剧本 / 梗概，交给 DeepSeek 或 GPT 写剧情方向和配乐拐点。拐点一律按时间线时间（从序列开头算）。</p>
+          <p id="subtitles" class="description note">载入对白 SRT 后，落轨时对白处自动压低配乐。</p>
+          <button id="srt" class="full">载入对白 SRT</button>
+          <label class="field">剧本 / 梗概（选填，和 SRT 至少有一个）
+            <textarea id="synopsis" placeholder="粘贴本集剧本、分场或几句梗概"></textarea>
+          </label>
+          <button id="analyze" class="primary full">分析本集，自动写方案</button>
+        </div>
+        <div class="card">
+          <h2>配乐方案</h2>
+          <label class="field">剧情与音乐方向
+            <textarea id="brief" placeholder="剧情概况、情绪变化和配器方向（可由 Claude / Codex 等 Agent 写好贴进来）"></textarea>
+          </label>
+          <label class="field">配乐拐点
+            <textarea id="cues" placeholder="00:31 真相揭露，音乐抬起"></textarea>
+          </label>
+          <button id="write-prompt" class="full">用方案编写提示词</button>
+        </div>
+        <div class="card">
+          <label class="field field-first">发送给 Suno 的提示词
+            <textarea id="prompt" class="prompt" maxlength="3000" placeholder="可以直接粘贴写好的英文提示词"></textarea>
+          </label>
+          <button id="generate" class="primary full">生成整集配乐（扣积分，出 2 版）</button>
+        </div>
+      </div>
+
+      <div id="page-song" class="page" style="display: none">
+        <div class="card song-card">
+          <p class="eyebrow accent">一句心情、一段故事，都可以是开始</p>
+          <h2 class="big">想写一首什么歌？</h2>
+          <textarea id="song-idea" class="prompt" maxlength="1000" placeholder="例如：女主被当众羞辱后反击，鼓点和弦乐层层推高，副歌爆发，燃、爽、解气"></textarea>
+          <p class="eyebrow">灵感（按曲库分类，点一下填入，会顺带设好要不要人声）：</p>
+          <div id="idea-chips" class="chips"></div>
+          <label class="check"><input id="song-instrumental" type="checkbox"> 纯音乐（不要人声）</label>
+          <button id="song-lyrics-btn" class="full">帮我写歌词（免费）</button>
+          <label class="field">歌名
+            <input id="song-title" type="text" maxlength="80" placeholder="写词后自动填，也可以自己改">
+          </label>
+          <label class="field">歌词（留空就由 AI 按灵感自由发挥）
+            <textarea id="song-lyrics" class="prompt" maxlength="5000" placeholder="[Verse]&#10;…&#10;[Chorus]&#10;…"></textarea>
+          </label>
+          <button id="song-make" class="primary full">让灵感成歌（先报价，不扣费）</button>
+          <p id="song-status" class="description note" role="status">出歌后会出现在「歌曲库」最上面，可试听、下载或导入本集素材箱。</p>
+        </div>
+        <div class="card buddy-card">
+          <div class="line">
+            <h2>用 MusicBuddy 创作</h2>
+            <span class="tag">腾讯音乐人</span>
+          </div>
+          <p class="description note">在浏览器里用对话写词、作曲、编曲。网页下载的歌存进保存位置后，面板会在 30 分钟内自动导入本集素材箱。需要你自己的 MusicBuddy 账号（平台内测中）。</p>
+          <button id="buddy-open" class="primary full">打开 MusicBuddy，等待下载</button>
+          <p id="buddy-folder" class="description note">还没选保存位置，点上面按钮时会先让你选。建议选浏览器的下载文件夹。</p>
+          <button id="buddy-folder-pick" class="quiet full">更换保存位置</button>
+          <p id="buddy-status" class="description note" role="status"></p>
+        </div>
+      </div>
+
+      <div id="page-results" class="page" style="display: none">
+        <div class="card">
+          <div class="line">
+            <h2>候选音乐</h2>
+            <button id="restore" class="quiet">查找本集任务</button>
+          </div>
+          <p id="job-status" class="description" role="status">暂无生成任务</p>
+          <label class="field">音乐版本
+            <select id="clip"><option value="">暂无候选音乐</option></select>
+          </label>
+          <button id="preview" class="full" disabled>下载并在源监视器试听</button>
+        </div>
+        <div class="card">
+          <h2>写入时间线</h2>
+          <label class="field">目标空音轨（优先 MX 1）
+            <select id="track"><option value="">请先刷新序列</option></select>
+          </label>
+          <button id="import" class="primary full" disabled>处理并添加到时间线</button>
+          <p class="description note">裁到序列长度、首尾渐变、对白处压低，导入「04 音乐」素材箱，从 0 秒放到所选轨。可在 PR 里撤销。</p>
+        </div>
+      </div>
+
+      <div id="page-batch" class="page" style="display: none">
+        <div class="card">
+          <div class="line">
+            <h2>Suno 歌曲库</h2>
+            <button id="lib-refresh" class="quiet">刷新列表</button>
+          </div>
+          <label class="field">显示
+            <select id="batch-source">
+              <option value="recent">最近生成的</option>
+              <option value="search">按标题或风格搜索</option>
+              <option value="ids">粘贴歌曲链接或 ID</option>
+            </select>
+          </label>
+          <label id="batch-query-field" class="field" style="display: none">搜索词
+            <input id="batch-query" type="text" maxlength="200" placeholder="例如 Silent 或 cinematic">
+          </label>
+          <label id="batch-ids-field" class="field" style="display: none">歌曲链接或 ID（每行一个，最多 100）
+            <textarea id="batch-ids" placeholder="https://suno.com/song/…"></textarea>
+          </label>
+          <label id="batch-limit-field" class="field">数量（1–100）
+            <input id="batch-limit" type="text" inputmode="numeric" maxlength="3" value="30">
+          </label>
+          <div class="line list-tools">
+            <p id="lib-count" class="description note">点「刷新列表」读取 Suno 上的歌。</p>
+            <button id="lib-all" class="quiet small">全选</button>
+            <button id="lib-none" class="quiet small">全不选</button>
+          </div>
+          <div id="lib-list" class="song-list"></div>
+        </div>
+        <div class="card">
+          <h2>下载勾选的歌到本集</h2>
+          <label class="field">格式
+            <select id="batch-format"><option value="mp3">MP3（约 4 MB/首）</option><option value="wav">WAV 无损（约 35 MB/首）</option></select>
+          </label>
+          <button id="batch-folder" class="full">选择保存位置</button>
+          <p id="batch-folder-name" class="description note">还没选保存位置。建议选浏览器的下载文件夹，这样网页上下载的歌也能自动导入。</p>
+          <button id="batch-start" class="primary full">下载并导入本集素材箱</button>
+          <button id="batch-cancel" class="full" style="display: none">取消剩余</button>
+          <div class="button-row">
+            <button id="lib-import-local" class="half">导入已下载文件</button>
+            <button id="lib-place" class="half half-last" title="把勾选的第一首放到「候选落轨」里所选的空轨，从 0 秒开始">第一首放到空轨</button>
+          </div>
+          <p class="description note">试听、下载和候选落轨共用上面的保存位置。导入后的歌曲在项目面板「04 音乐 / 当前序列名」，从那里拖到时间线。Premiere 27.0 起也可从插件面板直接拖。</p>
+          <p id="batch-status" class="status" role="status"></p>
+          <p id="batch-list" class="description note batch-list"></p>
+          <p id="watch-status" class="description note"></p>
+        </div>
+        <div class="card">
+          <h2>公开歌链接下载</h2>
+          <p class="description note">粘贴公开的 Suno 歌曲链接（每行一个），插件会自己抓取音频并导入本集素材箱——不用开网页、不用手动点下载、不占下载额度。仅支持公开歌，私有/未发布的歌请用上面的额度下载。</p>
+          <label class="field">公开歌链接（每行一个）
+            <textarea id="public-links" placeholder="https://suno.com/song/…"></textarea>
+          </label>
+          <button id="public-open" class="full">下载公开歌并导入</button>
+        </div>
+      </div>
+
+      <div id="page-local" class="page" style="display: none">
+        <div class="card">
+          <h2>① 粘贴剧本</h2>
+          <p class="description note">把本集剧本或分场梗概贴进来。带时间（如 00:31 被追）就按时间走；不带时间会按序列长度自动排。</p>
+          <label class="field field-first">剧本
+            <textarea id="local-script" class="script-box" placeholder="例：&#10;林晚在公司被同事冷嘲热讽，委屈又压抑。&#10;&#10;深夜她一个人回到出租屋，下着雨，想起母亲。&#10;&#10;第二天董事会上她当众反击，全场震惊。"></textarea>
+          </label>
+          <label class="field">剧情来源
+            <select id="local-source">
+              <option value="script">上面粘贴的剧本</option>
+              <option value="auto">没剧本：自动分析本集（字幕 + 设置里的模型）</option>
+              <option value="cues">没剧本：用「配乐方案」页的拐点</option>
+              <option value="srt">没剧本：按对白密度均分</option>
+            </select>
+          </label>
+          <label id="local-span-field" class="field" style="display: none">每段时长（秒，8–120）
+            <input id="local-span" type="text" inputmode="numeric" maxlength="3" value="25">
+          </label>
+          <button id="local-analyze" class="primary full">分析剧本，找出需要的情绪</button>
+          <p id="local-script-status" class="description note" role="status">填了「设置 → 剧情分析模型」的 Key 会用模型分段打标签，没填就按关键词粗分。</p>
+          <div id="local-segments" class="song-list"></div>
+        </div>
+        <div class="card">
+          <h2>② 按标签筛选曲目</h2>
+          <p class="description note">下面是剧本用到的情绪，后面的数字是曲库里有几首。点掉不想要的；每段只在自己亮着的标签里挑歌，挑不到才去整个曲库找。</p>
+          <div id="local-filter" class="chips"></div>
+          <p id="local-pool" class="description note">先在上一步分析剧本。</p>
+        </div>
+        <div class="card">
+          <h2>③ 匹配并铺轨</h2>
+          <button id="local-match" class="primary full">按剧本匹配歌曲</button>
+          <p id="local-match-status" class="description note" role="status">每个段落会配一首曲库里的歌，可以「换一首」。</p>
+          <div id="local-list" class="song-list"></div>
+          <label class="field">目标音轨
+            <select id="local-track"><option value="">请先刷新序列</option></select>
+          </label>
+          <button id="local-place" class="primary full">按拐点时间全部铺到所选轨</button>
+          <p class="description note">按时间顺序做覆盖编辑：后一段音乐进来时，前一段自动裁到该拐点。可在 PR 里撤销。</p>
+        </div>
+        <div class="card">
+          <div class="line">
+            <h2>音乐库</h2>
+            <button id="local-rescan" class="quiet">重新扫描</button>
+          </div>
+          <p id="local-backend-mini" class="description note">正在检查后台…</p>
+          <button id="local-folder" class="full">选择音乐库文件夹</button>
+          <p id="local-path" class="description note">还没选音乐库。</p>
+          <p id="local-stats" class="description note">扫描后显示曲目数、已归类数量和主要分类。</p>
+          <button id="local-tag" class="full">用 DeepSeek / GPT 给文件名打标签</button>
+          <p id="local-tag-status" class="description note">文件名看不出情绪时再点这个：只发文件名，不发音频。</p>
+        </div>
+        <div class="card">
+          <h2>修正标签</h2>
+          <p id="local-edit-name" class="description note">在匹配结果里点「改标签」。</p>
+          <label class="field">标签（英文 id，逗号分隔）
+            <input id="local-tags-value" type="text" placeholder="hero, tension">
+          </label>
+          <button id="local-tags-save" class="full">保存标签并重算匹配</button>
+          <p id="local-edit-hint" class="description note"></p>
+        </div>
+      </div>
+
+      <div id="page-settings" class="page" style="display: none">
+        <div class="card">
+          <h2>生成平台</h2>
+          <label class="field">生成和歌曲库使用
+            <select id="provider">
+              <option value="suno">Suno 官方（suno.com）</option>
+              <option value="sunocn">苏诺之音（suno.cn）</option>
+            </select>
+          </label>
+          <p class="description note">两个平台的账号和积分互相独立。苏诺之音是第三方平台，生成前会先报价，你确认后才扣它的积分。</p>
+        </div>
+        <div class="card">
+          <h2>剧情分析模型</h2>
+          <label class="field field-first">用哪个分析
+            <select id="llm-provider">
+              <option value="deepseek">DeepSeek</option>
+              <option value="openai">GPT（OpenAI）</option>
+            </select>
+          </label>
+          <label class="field">API Key
+            <input id="llm-key" type="password" placeholder="sk-…（只存在本机 Premiere 加密存储里）">
+          </label>
+          <label class="field">模型名（留空用默认）
+            <input id="llm-model" type="text" placeholder="deepseek-chat / gpt-4.1-mini">
+          </label>
+          <button id="llm-save" class="full">保存</button>
+          <p id="llm-status" class="description note">DeepSeek Key 在 platform.deepseek.com 申请；GPT 用 platform.openai.com 的 API Key（ChatGPT 账号登录不对第三方插件开放）。</p>
+        </div>
+        <div class="card">
+          <div class="line">
+            <h2>本地音乐库后台</h2>
+            <button id="local-backend-open" class="quiet">打开后台页面</button>
+          </div>
+          <p id="local-backend" class="description note">正在检查后台…</p>
+          <label class="field">后台地址
+            <input id="local-backend-url" type="text" value="http://127.0.0.1:17881">
+          </label>
+          <button id="local-backend-connect" class="full">连接后台</button>
+          <p class="description note">双击插件目录里的 library\AX曲库后台.exe 打开后台窗口（没有 exe 时用 start-library-server.bat）。后台负责扫描、分类、改标签；「本地库」页优先用后台的标签。后台没开时本地库用面板自己的扫描。</p>
+        </div>
+        <div class="card">
+          <h2>连接苏诺之音（只需一次）</h2>
+          <p class="description note">点下面按钮，在浏览器登录苏诺之音并点「同意授权」，面板会自动完成连接，不用复制地址。</p>
+          <button id="cn-login" class="primary full">连接苏诺之音</button>
+          <p id="cn-account" class="description note"></p>
+          <button id="cn-logout" class="quiet full">断开苏诺之音</button>
+        </div>
+        <div class="card">
+          <h2>连接 Suno 官方（只需一次）</h2>
+          <p class="description note">1. 点下面按钮，在浏览器登录 Suno 并同意。<br>2. 浏览器会跳到 127.0.0.1 开头、显示「无法访问」的页面，这是正常的。<br>3. 复制地址栏的整段地址，粘贴到下面，点「完成连接」。</p>
+          <button id="login" class="primary full">打开 Suno 授权</button>
+          <label class="field">浏览器跳转后的地址
+            <textarea id="callback" placeholder="http://127.0.0.1:47399/suno-callback?code=…"></textarea>
+          </label>
+          <button id="finish-login" class="full">完成连接</button>
+          <p id="account" class="description note"></p>
+          <button id="logout" class="quiet full">断开 Suno</button>
+          <button id="suno-tools" class="quiet full">查看 Suno 全部工具（只读，不扣积分）</button>
+          <p id="suno-tools-list" class="description note batch-list"></p>
+        </div>
+        <div class="card">
+          <div class="line">
+            <h2>插件更新</h2>
+            <button id="hot-folder" class="quiet">换更新文件夹</button>
+          </div>
+          <p id="hot-status" class="description note">把 AX-Suno-Premiere-版本号-hot.zip 放进更新文件夹，点下面按钮就能升级，不用关 PR。</p>
+          <button id="hot-check" class="primary full">检查热更新</button>
+          <p id="hot-folder-name" class="description note">还没选更新文件夹</p>
+        </div>
+      </div>
+    </div>
+    <p id="notice" class="notice" role="status" aria-live="polite">打开一条序列开始配乐。</p>
+  </div>

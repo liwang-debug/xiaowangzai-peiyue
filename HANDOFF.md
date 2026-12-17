@@ -1,0 +1,70 @@
+# AX Suno 配乐 · 交接文档（1.5.7，2026-12-15）
+
+## 当前状态
+1.5.7 已出包，**还没有在真实 Premiere 里安装和使用过**。下一步：装上 1.5.7，按文末清单实测，修暴露的问题。
+
+## 这是什么
+Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6，纯 JS），配一个 Rust 写的 Windows 曲库后台。
+功能：Suno / 苏诺之音生成配乐、歌曲库下载导入、MusicBuddy 网页下载自动导入、按剧本从本地曲库匹配并铺轨。
+
+## 目录
+- `ax157/AX Suno 1.5.7/`：面板源码
+  - `index.html` + `boot.js`：外壳，启动时在自带版本和热更新版本里选新的
+  - `bundle.json`：热更新清单（html / css / modules / main / shell）
+  - `app.html`、`style.css`、`panel.js`（主逻辑，单文件）、`lib/*.js`
+  - `lib/localLibrary.js` 分类、剧本拆段、匹配；`lib/libraryClient.js` 后台客户端；`lib/premiere.js` 读序列和铺轨；`lib/hot.js` 热更新校验
+  - `library/`：后台成品 exe、Python 备用版、说明；`dist-win/`：安装脚本和安装说明；`tests/`
+- `ax-library-rs/`：曲库后台 Rust 源码，界面在 `src/ui.html`
+- `base/`：1.5.4 原包，打包时从里面取 `bridge/` 和对接说明
+- `release_ax.py`：发版脚本；`成品/`：1.5.7 安装包、热更新包，以及单独的曲库后台包
+
+## 主要链路
+- 本地库页：① 粘贴剧本拆段并打情绪标签（有 DeepSeek / GPT Key 用模型，没有用关键词）→ ② 按标签筛选 → ③ 每段只在自己的标签里选歌，选不到才放宽到全库 → 点两次铺轨。
+- 后台：`127.0.0.1:17881`，数据在 `%APPDATA%\AX-Suno-Bridge\library.db`。后台离线时面板自己扫描。连接入口在面板「设置」。
+- Suno 下载桥接：端口 17832，在 `bridge/`，与曲库后台无关。
+- 热更新：设置 → 插件更新 → 检查热更新，选共享文件夹，点两次安装并重载；坏包自动退回自带版本。
+
+## 用户已定的规则
+- 热更新和安装方式与「小旺仔导出」一致：`*-hot.zip` + `Install-Windows.cmd`（Adobe UPIA）。
+- 本地库流程是先贴剧本，再筛标签，再匹配；后台连接放设置里。
+- 用户自己在 Premiere 里测试，不要代测，除非用户要求。
+- 界面改版先去 Pinterest 找参考，只借布局和配色。
+- 不改 `bridge/` 里的既有脚本；改文件前先备份；中文注释；沿用 `byId` / `on` / `notice`。
+- 只报真实运行结果，没跑过的写「未执行」。
+
+## 容易踩的坑
+- 分类词表有三份，要同步改：`lib/localLibrary.js`、`library/library_server.py`、`ax-library-rs/src/moods.rs`。英文词按整词匹配（否则 warm 会命中 war）。
+- 新增 `lib/*.js` 必须写进 `bundle.json` 的 modules，测试会检查。
+- 改了 `manifest.json` 或 `boot.js`：`boot.js` 的 SHELL 和 `bundle.json` 的 shell 一起加一，这一版只能用安装包重装。
+- 热更新 zip 必须是仅存储，不能压缩，用脚本打。
+- 面板 CSS 不用 flex gap、伪元素、CSS 变量。
+- 改 Rust 后要把 `target/release/ax-library.exe` 复制成 `library/AX曲库后台.exe`，并把 `src` 同步到 `library/rust-src/src`。exe 正在运行时会被占用。
+- Rust 版和 Python 版后台共用 17881 端口，不要同时开。
+- 安装脚本先删旧版本再装新版本；如果安装这一步失败，机器上会暂时没有这个插件。
+- `README.md` 和 `base/` 里的对接说明有一部分是旧版内容，与本文冲突时以本文和代码为准。
+
+## 命令（在本目录运行）
+```powershell
+python release_ax.py 1.5.8 --no-share
+```
+同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
+```powershell
+cd ax-library-rs; cargo build --release
+```
+必须进到 `ax-library-rs` 里编译，才会用上 `.cargo/config.toml`（把 VC++ 运行库编进 exe）。在别处用 `--manifest-path` 编出来的 exe，在没装运行库的电脑上会打不开。
+需要：Python 3、Node.js；改后台另需 Rust。
+
+## 验证情况
+- 已过：面板测试 20/20；Rust 测试 4/4；浏览器模拟里热更新的安装、重载、已是最新、坏包回退；安装脚本的 CCX 校验。
+- 较早版本（1.5.5）在真实 Premiere 2026 里确认过：离线索引写入、重启后恢复文件夹授权。
+- **未执行**：`Install-Windows.cmd` 完整安装；PR 里的热更新重载；PR 里的新剧本匹配流程和一键铺轨；PR 面板连接 17881 后台；MusicBuddy 真实下载导入。
+
+## 待实测清单
+1. 退出 PR，运行 `Install-Windows.cmd`，是否出现 `INSTALL_VERIFIED`，菜单里是否只有一个入口。
+2. 面板能否正常打开，顶部是否显示 v1.5.7。
+3. 设置里能否连上曲库后台，「打开后台页面」是否正常。
+4. 粘贴剧本 → 筛标签 → 匹配 → 铺轨，各段是否落在对应时间。
+5. 出一个 1.5.8 热更新包，检查能否不关 PR 升级。
+
+## 搁置
+读取 MusicBuddy 曲库：没有公开接口，要用户登录后查看网页请求才能判断，尚未写代码。

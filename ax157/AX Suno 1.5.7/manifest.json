@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 5,
+  "id": "com.ax.premiere.suno-native",
+  "name": "AX Suno 配乐",
+  "version": "1.5.7",
+  "main": "index.html",
+  "host": {
+    "app": "premierepro",
+    "minVersion": "25.6.0"
+  },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "axSuno",
+      "label": {
+        "default": "AX Suno 配乐"
+      },
+      "minimumSize": {
+        "width": 340,
+        "height": 460
+      },
+      "preferredDockedSize": {
+        "width": 360,
+        "height": 620
+      },
+      "preferredFloatingSize": {
+        "width": 400,
+        "height": 680
+      }
+    }
+  ],
+  "requiredPermissions": {
+    "network": {
+      "domains": "all"
+    },
+    "localFileSystem": "request",
+    "launchProcess": {
+      "schemes": [
+        "https", "http"
+      ]
+    }
+  }
+}

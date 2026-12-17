@@ -1,0 +1,217 @@
+/* AX Suno 配乐 1.5.4 界面：石墨黑底 + 分层卡片 + 单一冷色强调（长春花蓝），状态用绿色胶囊。
+   UXP 限制：不用 flex gap、伪元素和 CSS 变量；间距一律用 margin。 */
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: #0f1013;
+  color: #e9ebf0;
+  font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  font-size: 13px;
+}
+.panel { display: flex; flex-direction: column; height: 100%; }
+.header, .sequence-bar, .line, .navigation, .brand-row { display: flex; align-items: center; }
+h1, h2, p { margin: 0; }
+
+/* 顶栏 */
+.header { justify-content: space-between; padding: 14px 14px 10px; }
+.brand { flex: 1; min-width: 0; margin-right: 10px; }
+.brand-row { min-width: 0; }
+.logo {
+  flex: 0 0 auto;
+  width: 30px; height: 30px; line-height: 30px;
+  margin-right: 10px;
+  border-radius: 9px;
+  background: #7b8cff;
+  color: #0d1024;
+  font-size: 12px; font-weight: 800; text-align: center; letter-spacing: 0.02em;
+}
+h1 { font-size: 15px; font-weight: 700; color: #f4f5f8; white-space: nowrap; }
+.ver {
+  display: inline-block;
+  margin-left: 6px; padding: 0 6px;
+  border: 1px solid #2c2f37; border-radius: 9px;
+  color: #8a90a0; font-size: 10px; font-weight: 400; line-height: 16px;
+}
+.connection {
+  display: inline-block;
+  margin-top: 5px; padding: 1px 9px;
+  border: 1px solid #3a2c2c; border-radius: 10px;
+  background: #1c1517;
+  color: #e7a3a0; font-size: 11px; line-height: 17px;
+}
+.connection.connected { border-color: #1f4a35; background: #112219; color: #6ee7a8; }
+
+/* 当前序列：凹陷读数条 */
+.sequence-bar {
+  margin: 0 12px 10px; padding: 9px 10px 9px 12px;
+  background: #0a0b0d;
+  border: 1px solid #22252b; border-radius: 10px;
+}
+.sequence-summary { flex: 1; min-width: 0; margin-right: 10px; }
+.eyebrow { color: #7d8394; font-size: 11px; margin-bottom: 3px; letter-spacing: 0.04em; }
+#sequence { color: #f1f3f7; font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace; font-size: 12px; }
+
+/* 分段式标签栏 */
+.navigation {
+  margin: 0 12px 2px; padding: 3px;
+  background: #0a0b0d;
+  border: 1px solid #22252b; border-radius: 10px;
+}
+
+/* 按钮 */
+button {
+  min-height: 32px;
+  padding: 5px 10px;
+  background: #1d2026;
+  border: 1px solid #2e323b;
+  border-radius: 8px;
+  color: #e6e9ef;
+  font: inherit;
+}
+button:hover { background: #252932; border-color: #3d4350; }
+button:focus { border-color: #7b8cff; }
+button:disabled { opacity: 0.4; }
+button.primary { background: #7b8cff; border-color: #7b8cff; color: #0d1024; font-weight: 700; }
+button.primary:hover { background: #909eff; border-color: #909eff; }
+button.quiet { background: #15171b; border-color: #262a31; color: #c9cdd6; }
+button.quiet:hover { background: #1d2026; color: #f1f3f7; }
+button.tab {
+  flex: 1 1 0; min-width: 0; min-height: 28px;
+  margin: 0; padding: 4px 2px;
+  border: 1px solid #0a0b0d; border-radius: 7px;
+  background: #0a0b0d;
+  color: #8a90a0; font-size: 12px;
+}
+button.tab:hover { background: #16181d; color: #d5d9e1; border-color: #16181d; }
+button.tab.active { background: #1f222a; border-color: #2e323b; color: #aab5ff; font-weight: 700; }
+button.full { width: 100%; margin-top: 8px; }
+
+/* 工作区与卡片 */
+.workspace { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.page { padding: 10px 12px 12px; }
+.card {
+  padding: 13px 13px 12px; margin-bottom: 10px;
+  background: #16181c;
+  border: 1px solid #24272e; border-radius: 12px;
+}
+h2 { font-size: 13px; font-weight: 700; color: #f1f3f7; padding-left: 8px; border-left: 3px solid #7b8cff; line-height: 15px; }
+.line { justify-content: space-between; }
+.line h2 { flex: 1; min-width: 0; }
+.description, .status { margin: 7px 0; color: #9ea4b3; line-height: 1.6; }
+.note { font-size: 12px; margin-bottom: 0; }
+.status { color: #d5d9e1; }
+.field { display: block; margin: 11px 0 4px; color: #b9bfcc; font-size: 12px; }
+.field-first { margin-top: 0; }
+
+input, select, textarea {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 7px 8px;
+  border: 1px solid #2a2e36;
+  border-radius: 8px;
+  background: #0d0e11;
+  color: #eef0f4;
+  font: inherit;
+}
+input:focus, select:focus, textarea:focus { border-color: #7b8cff; }
+select { min-height: 32px; }
+/* UXP 的单行输入框自带内层框，上下 padding 会把字裁掉一半：固定高度、只留左右 padding */
+input { min-height: 0; height: 32px; padding: 0 9px; line-height: normal; }
+textarea { height: 72px; line-height: 1.5; }
+textarea.prompt { height: 116px; }
+
+/* 底部状态条 */
+.notice {
+  padding: 8px 14px;
+  border-top: 1px solid #1f2228;
+  background: #0a0b0d;
+  color: #a9afbd;
+  font-size: 12px;
+  min-height: 34px;
+  line-height: 1.5;
+}
+.notice.error { color: #ffb4a3; background: #1a1012; border-top-color: #3a2226; }
+
+/* 写歌页 */
+.song-card { border-color: #2c3050; background: #15172a; }
+.song-card h2.big { font-size: 18px; margin: 4px 0 12px; padding-left: 0; border-left: 0; line-height: 1.3; }
+.eyebrow.accent { color: #aab5ff; }
+.chips { display: flex; flex-wrap: wrap; align-items: center; margin: 8px 0 2px; }
+.chips .eyebrow { margin: 0 6px 6px 0; }
+button.chip {
+  min-height: 24px; padding: 2px 10px; margin: 0 6px 6px 0;
+  border-radius: 12px; font-size: 12px;
+  background: #0d0e11; border-color: #2a2e36; color: #b9bfcc;
+}
+button.chip:hover { border-color: #4a5070; color: #e6e9ef; }
+button.chip.active { background: #1f2340; border-color: #7b8cff; color: #c3caff; }
+.check { display: flex; align-items: center; font-size: 12px; margin: 8px 0 4px; color: #c9cdd6; }
+
+.batch-list { white-space: pre-wrap; max-height: 220px; overflow-y: auto; }
+.warn { color: #f0b45c; }
+.ok { color: #6ee7a8; }
+
+/* 歌曲库列表：勾选框 | 标题+风格（占满剩余宽度）| 试听 / 下载 */
+.song-list {
+  margin-top: 8px; max-height: 360px; overflow-y: auto;
+  background: #0d0e11; border: 1px solid #22252b; border-radius: 10px;
+}
+.song { display: flex; flex-direction: row; align-items: flex-start; padding: 8px 8px; border-bottom: 1px solid #1d2026; }
+.song:hover { background: #15171b; }
+.song input.pick, .check input {
+  display: inline-block; flex: 0 0 auto; width: 16px; height: 16px; min-height: 0;
+  margin: 2px 8px 0 0; padding: 0; border: 0; background: none;
+}
+.song .info { flex: 1 1 auto; width: 0; min-width: 0; margin-right: 8px; }
+.song .title { color: #eef0f4; font-size: 12px; line-height: 1.4; }
+.song .meta { color: #7d8394; font-size: 11px; margin-top: 2px; line-height: 1.4; }
+.song .badge {
+  display: inline-block; margin-left: 5px; padding: 0 6px;
+  border-radius: 8px; font-size: 10px; line-height: 15px; white-space: nowrap;
+}
+.song .badge.free { color: #6ee7a8; background: #112219; }
+.song .badge.credit { color: #f0b45c; background: #241b0e; }
+.song .badge.drag { color: #aab5ff; background: #1a1d36; }
+.song.draggable { cursor: grab; }
+.song.draggable:hover { background: #181b26; }
+.song button { flex: 0 0 auto; min-height: 24px; margin: 0; padding: 2px 9px; font-size: 11px; border-radius: 6px; white-space: nowrap; }
+.song button.download { margin-left: 4px; }
+
+/* 1.5.4 交互细节 */
+.connection { cursor: pointer; }
+.connection:hover { border-color: #4a3434; }
+.connection.connected:hover { border-color: #2c6a4b; }
+button.quiet.active { background: #1f222a; border-color: #7b8cff; color: #c3caff; font-weight: 700; }
+/* 处理中：被点的按钮描蓝边，其它按钮变暗 */
+body.busy button { opacity: 0.55; }
+body.busy button.working { opacity: 1; border-color: #7b8cff; cursor: wait; }
+body.busy button.primary.working { background: #5d6bd6; border-color: #5d6bd6; }
+.button-row { display: flex; margin-top: 8px; }
+button.half { flex: 1 1 0; min-width: 0; margin-right: 6px; font-size: 12px; }
+button.half-last { margin-right: 0; }
+.list-tools { margin-top: 10px; }
+.list-tools .description { flex: 1; min-width: 0; margin: 0 8px 0 0; }
+button.small { min-height: 26px; padding: 2px 9px; font-size: 11px; margin-left: 6px; }
+
+/* MusicBuddy 卡片：绿色强调，和 Suno 区分 */
+.buddy-card { border-color: #1f3b30; background: #121a17; }
+.buddy-card h2 { border-left-color: #3ccf8e; }
+.buddy-card button.primary { background: #3ccf8e; border-color: #3ccf8e; color: #06140e; }
+.buddy-card button.primary:hover { background: #5ad9a1; border-color: #5ad9a1; }
+.tag { flex: 0 0 auto; padding: 0 7px; border-radius: 8px; background: #16281f; color: #7fe0b2; font-size: 10px; line-height: 17px; }
+#buddy-status { color: #9fe8c4; }
+
+/* 本地库：5 个标签页在 340–400px 宽的面板里也放得下 */
+button.tab { font-size: 12px; padding: 5px 2px; letter-spacing: -0.2px; }
+#local-backend.ok, #local-edit-hint.ok { color: #8fe4cd; }
+#local-backend.warn { color: #e0a030; }
+
+/* 本地库：剧本框与标签筛选 */
+textarea.script-box { min-height: 130px; }
+.chips { display: flex; flex-wrap: wrap; margin: 4px 0 2px; }
+button.chip { width: auto; min-height: 0; height: auto; padding: 4px 11px; margin: 0 6px 6px 0; border-radius: 14px; font-size: 11px; background: #15171b; border-color: #2c313b; color: #9aa1af; }
+button.chip.on { background: #262c52; border-color: #7b8cff; color: #e8ebff; }
+button.chip.none { opacity: 0.45; }
+.seg-tags { color: #aab4ff; }
