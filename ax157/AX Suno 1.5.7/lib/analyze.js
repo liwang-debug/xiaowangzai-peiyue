@@ -1,12 +1,14 @@
-// 本集剧情分析：对白 SRT（按时间线时间）+ 剧本/梗概 → 大模型 → 配乐方案（风格 + 时间线拐点）→ Suno 提示词。
+// 本集剧情分析：对白 SRT（按时间线时间）+ 剧本/梗概 → 大模型 → 配乐方案（风格 + 时间线剧情点）→ Suno 提示词。
 // 模型由曲库后台统一设置和调用（本机已登录的 GPT、OpenAI 或 DeepSeek），这里只管拼提问、校验结果。
 'use strict';
-const { compilePlan, clock } = require('./score.js');
+const { compilePlan, clock, beatLimit, keepBeats } = require('./score.js');
 const { scriptRows } = require('./tree.js');
 
 const KINDS = ['underlay', 'build', 'accent', 'silence', 'release'];
 const MAX_SRT_CHARS = 14000;
 const MAX_SCRIPT_CHARS = 16000;
+// 分段方法和剧情功能分类来自 SevenLcc 配乐与音效设计 skill v0.2.0
+const FUNCTIONS = '受辱压制、反击打脸、身份实力揭晓、英雄登场救援、反派施压操控、危险逼近、调查揭密、重逢修复、爱意亲密、亲情孩童、失去破裂、喜剧反差、日常陪伴、成长奋斗、计划准备、行动对抗、牺牲抉择、胜利庆祝、敬畏奇观';
 
 const stamp = (seconds) => { const tenths = Math.round(seconds * 10); return `${clock(tenths / 10)}.${tenths % 10}`; };
 
@@ -54,15 +56,25 @@ function numbered(script) {
 
 function messages({ duration, name, lines, synopsis }) {
   const system = [
-    '你是短剧配乐导演。根据本集对白和剧情，规划一条贯穿全集的纯音乐配乐。',
+    '你是短剧配乐导演。按下面的顺序想，最后只交结果：',
+    '1. 通读本集，弄清观众从头到尾经历了什么：每一阶段他们从什么感受走到什么感受、还不知道什么。',
+    '2. 按观众体验把本集划成几个连续的音乐段落。一段是一整段连续配乐（或明确的留白），不是一个镜头、一句台词或一个动作。',
+    '3. 给每段定剧情功能和表达变体，再推导音乐：音色、节奏、动态、给对白留的空间，以及在哪件事上进入、变化、退出。',
     '所有时间都用「时间线时间」：从序列开头算起的秒数，范围 0 到序列总长，和下面字幕方括号里的时间一致。',
     '只输出一个 JSON 对象，不要任何其他文字，格式：',
-    '{"brief":"中文 2–4 句：本集剧情走向和整体音乐方向",',
-    ' "style":"English, one sentence: genre, instrumentation, tempo/feel, overall arc",',
-    ' "cues":[{"time":秒数(数字),"line":剧本行号(整数),"kind":"underlay|build|accent|silence|release","event":"中文：这一刻发生了什么","emotion":"中文：情绪","music":"English: what the music does here","confidence":"sure|review"}]}',
-    '要求：cues 4–12 个，按时间排序，第一个 time 为 0；拐点放在剧情真正转折处（揭露、冲突、反转、情绪落点、结尾），对白密集处用 underlay 并保持克制；',
-    '剧本每行前面有行号，line 写这个拐点从哪一行开始，随时间递增；没有剧本就不写 line；',
-    '不确定的拐点 confidence 写 review；不要人声和歌词。',
+    '{"brief":"中文 2–4 句：本集剧情走向、观众的情绪路线和整体音乐方向",',
+    ' "style":"English, one sentence: era and genre, palette, pulse/tempo feel, overall arc",',
+    ' "avoid":"English, one short sentence: only the real risks of this episode (e.g. no victory fanfare before the reveal)",',
+    ' "cues":[{"time":秒数(数字),"line":剧本行号(整数),"kind":"underlay|build|accent|silence|release",',
+    '  "function":"剧情功能","variant":"表达变体，中文 8 字以内","event":"中文 16 字以内：这个剧情点发生了什么，也就是音乐进入的事件","emotion":"中文 10 字以内：观众此刻的感受",',
+    '  "path":"中文一句：观众从……到……，还不知道……","change":"中文 30 字以内：这段里音乐在哪件事上怎么变，没有就写延续","exit":"中文 24 字以内：在哪件事上怎么退出或接到下一段（延续、减薄、硬切、交叉淡化、留白）",',
+    '  "music":"English, under 200 characters: palette, pulse, dynamics and development of the whole passage","confidence":"sure|review"}]}',
+    `剧情功能从这里选，都不合适再自拟：${FUNCTIONS}。`,
+    `段落要求：整集最多 ${beatLimit(duration)} 段，宁少勿多，按时间排序，第一段 time 为 0。`,
+    '只有观众的认知、局面或情绪大方向变了才换段（来了威胁、答案揭晓、局势反转、做出决定、结尾悬念）。同一场冲突里你来我往、连续几个动作都在一段里；一次重音、短暂停顿写进 change，不另开一段。',
+    '全集最重要的反转或兑现必须单独一段。音乐服务观众感受，不是照着人物表面情绪走；不能提前泄露还没揭晓的答案；局部胜利不写成全剧胜利；对白重的地方减薄。',
+    '剧本每行前面有行号，line 写这一段从哪一行开始，随时间递增；没有剧本就不写 line。',
+    '看不懂剧情、拿不准该不该换段时 confidence 才写 review，只是时间靠估算不算。不要人声和歌词。',
   ].join('\n');
   const user = [
     `序列：${name || '本集'}，总长 ${duration.toFixed(1)} 秒（${clock(duration)}）。`,
@@ -86,6 +98,7 @@ const clean = (value, max) => (typeof value === 'string' ? value.replace(/\s+/g,
 function normalize(plan, duration) {
   const style = clean(plan?.style, 400);
   const brief = clean(plan?.brief, 600);
+  const avoid = clean(plan?.avoid, 200);
   const cues = [];
   for (const cue of Array.isArray(plan?.cues) ? plan.cues : []) {
     let time = typeof cue?.time === 'number' ? cue.time : Number(String(cue?.time ?? '').trim());
@@ -98,17 +111,18 @@ function normalize(plan, duration) {
     const music = clean(cue.music, 220);
     if (!music) continue;
     const line = Number.isInteger(cue.line) && cue.line > 0 ? cue.line - 1 : undefined;
-    cues.push({ time, line, kind: KINDS.includes(cue.kind) ? cue.kind : 'underlay', music, event: clean(cue.event, 80) || '—', emotion: clean(cue.emotion, 40) || '—',
+    cues.push({ time, line, kind: KINDS.includes(cue.kind) ? cue.kind : 'underlay', music, event: [[clean(cue.function, 12), clean(cue.variant, 12)].filter(Boolean).join('·'), clean(cue.event, 40)].filter(Boolean).join('：') || '开场',
+      path: clean(cue.path, 90), change: clean(cue.change, 60), exit: clean(cue.exit, 60), emotion: clean(cue.emotion, 40) || '—',
       confidence: cue.confidence === 'review' ? 'review' : 'sure' });
   }
   cues.sort((a, b) => a.time - b.time);
-  const unique = cues.filter((cue, i) => i === 0 || cue.time - cues[i - 1].time >= 1).slice(0, 12);
-  if (!style || !unique.length) throw new Error('分析结果缺少风格或拐点，请再点一次分析。');
+  const unique = keepBeats(cues, duration);
+  if (!style || !unique.length) throw new Error('分析结果缺少风格或剧情点，请再点一次分析。');
   if (unique[0].time > 0.5) unique.unshift({ ...unique[0], time: 0, kind: 'underlay', line: 0, event: '开场', confidence: 'review' });
-  return { style, brief, cues: unique };
+  return { style, brief, avoid, cues: unique };
 }
 
-// 返回 { brief, cues（给「配乐拐点」框的中文行）, prompt（给 Suno 的英文提示词）, plan }
+// 返回 { brief, cues（给「剧情点」框的中文行）, prompt（给 Suno 的英文提示词）, plan }
 // ask(messages, temperature) → 模型回复正文，由曲库后台去问
 async function analyzeEpisode({ ask, duration, name, srt, synopsis }) {
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('请先读取序列。');
@@ -118,7 +132,7 @@ async function analyzeEpisode({ ask, duration, name, srt, synopsis }) {
   const { prompt } = compilePlan(duration, plan);
   const label = (cue) => `${cue.event} · ${cue.emotion}${cue.confidence === 'review' ? '（待确认）' : ''} — ${cue.music}`;
   const cues = plan.cues.map((cue) => `${stamp(cue.time)} ${label(cue)}`).join('\n');
-  const marks = Object.fromEntries(plan.cues.map((cue) => [label(cue), { line: cue.line, kind: cue.kind }]));   // 左右对照图用
+  const marks = Object.fromEntries(plan.cues.map((cue) => [label(cue), { line: cue.line, kind: cue.kind, path: cue.path, change: cue.change, exit: cue.exit }]));   // 左右对照图用
   const brief = [plan.brief, `风格：${plan.style}`].filter(Boolean).join('\n');
   return { brief, cues, prompt, plan, marks, lines: lines.length };
 }

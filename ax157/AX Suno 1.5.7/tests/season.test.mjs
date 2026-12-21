@@ -16,6 +16,7 @@ test('整部剧本拆成每集', () => {
   const toc = splitSeason('第1集\n第2集\n\n第1集\n正文一\n第1集（续）\n续文\n第2集\n正文二');
   assert.deepEqual(toc.map((item) => item.text), ['正文一\n续文', '正文二']);
   assert.equal(keys('没有分集\n第一章'), '');
+  assert.deepEqual(splitSeason('37. 第三十七集\n第37集\n甲\n38. 第三十八集\n第38集\n乙').map((item) => item.text), ['甲', '乙']);
 });
 
 test('从时间线名字认集号', () => {
@@ -48,6 +49,16 @@ test('拐点挂到剧本行，按时间递增，可改可删', () => {
   assert.ok(Number.isNaN(tree.readTime('x')));
   const lines = [{ start: 1, text: 'a' }, { start: 19, text: 'b' }, { start: 30, text: 'c' }];
   assert.deepEqual(tree.placeCues(tree.cueRows(text), lines, {}, 60).map((cue) => cue.row), [0, 1, 2]);
+});
+
+test('拆得太碎时并成几个剧情点', async () => {
+  const cues = Array.from({ length: 12 }, (_, i) => ({ time: i * 18, line: i + 1, kind: 'build', function: '行动对抗', variant: '试探', event: `事${i}`, emotion: '紧', path: '观众从静到惊', music: 'm' }));
+  const result = await analyze.analyzeEpisode({ ask: async () => JSON.stringify({ style: 's', avoid: 'no choir', cues }), duration: 226, synopsis: script });
+  assert.equal(result.plan.cues.length, 6);
+  assert.equal(result.plan.cues[0].time, 0);
+  assert.match(result.prompt, /Avoid: no choir/);
+  assert.match(result.cues, /行动对抗·试探：事0 · 紧 — m/);
+  assert.equal(Object.values(result.marks)[0].path, '观众从静到惊');
 });
 
 test('分析时给剧本编号，回来的行号对得上', async () => {

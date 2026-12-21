@@ -1,6 +1,7 @@
 // 本地音乐库：文件名 / 目录 / ID3 标签 → 情绪标签；剧情拐点 → 库内曲目打分匹配。
 // 纯函数，不碰 UXP 文件系统，Node 里可直接测。
 'use strict';
+const { beatLimit, keepBeats } = require('./score.js');
 
 const AUDIO_EXT = ['mp3', 'wav', 'm4a', 'aac', 'aif', 'aiff', 'flac', 'ogg', 'wma'];
 const MAX_TRACKS = 4000;
@@ -357,8 +358,8 @@ function scriptSegments(script, duration) {
   let parts = source.split(/\n\s*\n/).map((part) => part.trim()).filter(Boolean);
   if (parts.length < 2) parts = source.split('\n').map((part) => part.trim()).filter(Boolean);
   if (parts.length < 2) parts = source.split(/(?<=[。！？!?])/).map((part) => part.trim()).filter(Boolean);
-  // 最多 10 段：多的按顺序合并
-  const count = Math.min(10, parts.length);
+  // 段数和模型分析一致，多的按顺序合并
+  const count = Math.min(beatLimit(duration > 0 ? duration : 180), parts.length);
   const chunks = Array.from({ length: count }, (_, i) => parts.slice(Math.floor(i * parts.length / count), Math.floor((i + 1) * parts.length / count)).join(' '));
   const total = Number.isFinite(duration) && duration > 0 ? duration : count * 20;
   return chunks.map((text, i) => {
@@ -368,10 +369,11 @@ function scriptSegments(script, duration) {
 }
 
 const SCRIPT_SYSTEM = (duration) => [
-  '你是短剧/影视配乐师。根据剧本，把本集分成需要换音乐的段落，给每段选情绪标签。',
+  '你是短剧/影视配乐师。先通读剧本看懂整集走向，再按观众的感受变化把本集分成几个连续的音乐段落，一段用一首音乐，按这段要给观众的感受选情绪标签（不是照着人物表面情绪选）。',
+  '只有观众的认知、局面或情绪大方向变了才换段；不要按句子、动作、镜头或说话人拆，同一场冲突合成一段。',
   `标签只能从这里选，每段 1–3 个：${MOODS.map((mood) => `${mood.id}（${mood.label}）`).join('、')}。`,
   'kind 从 underlay（铺底）/ build（推进）/ accent（爆发）/ silence（留白）/ release（收束）里选一个。',
-  `全片 ${Math.round(duration)} 秒。剧本里带时间就用剧本时间；没带就按剧情在全片里的位置估算。第一段从 0 秒开始，相邻两段至少隔 8 秒，最多 12 段。`,
+  `全片 ${Math.round(duration)} 秒。剧本里带时间就用剧本时间；没带就按剧情在全片里的位置估算。第一段从 0 秒开始，整集最多 ${beatLimit(duration)} 段，宁少勿多。`,
   '只输出 JSON：{"segments":[{"time":秒数,"summary":"20 字以内的剧情","tags":["tension"],"kind":"build"}]}。不要解释。',
 ].join('\n');
 
@@ -395,12 +397,7 @@ function parseScriptResponse(content, duration) {
     kind: KINDS.includes(row?.kind) ? row.kind : 'underlay',
     tags: [...new Set((Array.isArray(row?.tags) ? row.tags : []).map((id) => String(id).trim().toLowerCase()).filter((id) => MOOD_BY_ID.has(id)))].slice(0, 3),
   })).sort((a, b) => a.time - b.time);
-  const unique = [];
-  for (const seg of segments) {
-    if (!unique.length || seg.time - unique[unique.length - 1].time >= 1) unique.push(seg);
-    if (unique.length === 12) break;
-  }
-  return unique;
+  return Number.isFinite(limit) ? keepBeats(segments, limit) : segments;
 }
 
 // 大模型分析剧本：返回 [{ time, text, kind, tags }]

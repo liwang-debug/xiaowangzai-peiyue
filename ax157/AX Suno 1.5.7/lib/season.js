@@ -25,7 +25,8 @@ function zhNumber(text) {
   return total + digit;
 }
 
-const bare = (line) => line.trim().replace(/^[#*△\s]+|[*\s]+$/g, '');
+// 去掉 Markdown 符号和标题前的序号（38. 第三十八集）
+const bare = (line) => line.trim().replace(/^[#*△\s]+|[*\s]+$/g, '').replace(/^\d{1,3}\s*[.、．]\s*(?=第|EP)/i, '');
 
 // 这一行是分集标题就返回集号，否则 0
 function headNumber(line) {

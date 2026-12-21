@@ -68,9 +68,9 @@ import {runInNewContext} from 'node:vm';
 
 test('模型时间码保留实际开场，忽略无效、重复和超界段落',()=>{
   const segments = local.parseScriptResponse(JSON.stringify({segments:[
-    {time:'00:05',summary:'开场'},{time:'5.6'},{time:6.2},{time:'无效'},{time:31},{time:null},
+    {time:'00:05',summary:'开场'},{time:'5.6'},{time:16.2},{time:'无效'},{time:31},{time:null},
   ]}),30);
-  assert.deepEqual(segments.map(s=>s.time),[5,6.2]);
+  assert.deepEqual(segments.map(s=>s.time),[5,16.2]);
 });
 
 test('短音乐不拉伸，超界计划不写入',async()=>{

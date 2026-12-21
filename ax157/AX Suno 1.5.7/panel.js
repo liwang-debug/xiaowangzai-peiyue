@@ -527,9 +527,9 @@ setInterval(async () => {
   } catch { /* 没有打开序列 */ }
 }, 3000);
 
-// ---------- 左右对照图：左边剧本，右边配乐拐点 ----------
-let cueMarks = {};     // 拐点文字 → { line, kind }
-let pickedCue = null;  // 选中的拐点（「配乐拐点」文字的行号）
+// ---------- 左右对照图：左边剧本，右边剧情点 ----------
+let cueMarks = {};     // 剧情点文字 → { line, kind }
+let pickedCue = null;  // 选中的剧情点（「剧情点」文字的行号）
 let pickedRow = null;  // 选中的剧本行
 let editingScript = false;
 let treeSeen = '';
@@ -559,30 +559,38 @@ function renderTree() {
   byId('edit-script').style.display = rows.length ? 'block' : 'none';
   box.style.display = show ? 'block' : 'none';
   const cues = placeCues(cueRows(byId('cues').value), rows, cueMarks, episode?.duration);
-  byId('tree-hint').textContent = !show ? '' : !cues.length ? '点「分析本集」，右边会出现配乐拐点；也可以点一行剧本自己加。'
-    : `${cues.length} 个拐点。点拐点可以改；选中拐点后再点剧本行，就挪到那一行。${cues.some((cue) => cue.guess) ? '有的位置是按时间估的。' : ''}`;
+  byId('tree-hint').textContent = !show ? '' : !cues.length ? '点「分析本集」，右边会出现剧情点；也可以点一行剧本自己加。'
+    : `${cues.length} 个剧情点。点剧情点可以改；选中剧情点后再点剧本行，就挪到那一行。${cues.some((cue) => cue.guess) ? '有的位置是按时间估的。' : ''}`;
   if (!show) return;
   const top = box.scrollTop;
   box.textContent = '';
-  let rail = '';     // 当前竖线的样子，一直连到下一个拐点
+  // 一段戏一块：左边是这一段的剧本行，右边是挂在开头的剧情点，竖线贯穿整段
+  let left;
+  let list;
   rows.forEach((row, index) => {
+    const here = cues.filter((cue) => cue.row === index);
+    if (!left || here.length) {
+      left = part('div', 'tree-lines');
+      list = part('div', 'tree-cues');
+      for (const cue of here) drawCue(list, cue);
+      const side = part('div', 'tree-side');
+      side.append(part('div', `tree-rail${here.length ? ` live ${here[here.length - 1].kind}` : ''}`), list);
+      const block = part('div', 'tree-block');
+      block.append(left, side);
+      box.append(block);
+    }
     const line = part('div', `tree-row${pickedRow === index ? ' picked' : ''}`);
     const text = part('div', `tree-text ${row.type}`);
     if (row.who) text.append(part('span', 'tree-who', `${row.who}  `));
     text.append(part('span', '', row.text));
     text.addEventListener('click', () => pickRow(index, cues));
-    const here = cues.filter((cue) => cue.row === index);
-    const list = part('div', 'tree-cues');
-    for (const cue of here) { drawCue(list, cue); rail = ` live ${cue.kind}`; }
+    line.append(part('div', 'tree-no', String(index + 1)), text);
+    left.append(line);
     if (pickedRow === index) {
-      const add = part('button', '', '＋ 加拐点');
+      const add = part('button', '', `＋ 从第 ${index + 1} 行加剧情点`);
       add.addEventListener('click', () => addCue(index, cues));
       list.append(add);
     }
-    const side = part('div', 'tree-side');
-    side.append(part('div', `tree-rail${rail}`), list);
-    line.append(part('div', 'tree-no', String(index + 1)), text, side);
-    box.append(line);
   });
   box.scrollTop = top;
 }
@@ -592,7 +600,10 @@ function drawCue(list, cue) {
   const picked = pickedCue === cue.at;
   const node = part('div', `tree-cue${picked ? ' picked' : ''}`);
   const body = part('div', 'tree-body');
-  body.append(part('div', 'tree-time', `${stamp(cue.time)}  ${KIND_LABEL[cue.kind] ?? ''}`), part('div', '', what));
+  body.append(part('div', 'tree-time', `${stamp(cue.time)}  ${KIND_LABEL[cue.kind] ?? ''}`), part('div', 'tree-what', what));
+  for (const [name, value] of [['观众', cue.info.path?.replace(/^观众/, '')], ['变化', cue.info.change], ['退出', cue.info.exit]]) {
+    if (value) body.append(part('div', 'tree-note', `${name}：${value}`));
+  }
   if (music) body.append(part('div', 'tree-music', music));
   node.append(part('div', `tree-dot ${cue.kind}`), body);
   node.addEventListener('click', () => {
@@ -624,9 +635,9 @@ function drawCue(list, cue) {
 
 function changeCue(cue, time, text) {
   if (busy) return;
-  if (text) cueMarks = { ...cueMarks, [text]: { line: cue.row, kind: cue.kind } };
+  if (text) cueMarks = { ...cueMarks, [text]: { ...cue.info, line: cue.row, kind: cue.kind } };
   byId('cues').value = putCue(byId('cues').value, cue.at, time, text);
-  cuesChanged(text ? '拐点已改。' : '拐点已删。');
+  cuesChanged(text ? '剧情点已改。' : '剧情点已删。');
 }
 
 function addCue(index, cues) {
@@ -634,11 +645,11 @@ function addCue(index, cues) {
   const before = cues.filter((cue) => cue.row <= index).pop()?.time ?? 0;
   const after = cues.find((cue) => cue.row > index)?.time ?? episode?.duration ?? before + 20;
   let count = cues.length + 1;
-  while (cues.some((cue) => cue.text === `新拐点 ${count}`)) count++;
-  const text = `新拐点 ${count}`;
+  while (cues.some((cue) => cue.text === `新剧情点 ${count}`)) count++;
+  const text = `新剧情点 ${count}`;
   cueMarks = { ...cueMarks, [text]: { line: index, kind: '' } };
   byId('cues').value = putCue(byId('cues').value, undefined, cues.length ? Math.round((before + after) * 5) / 10 : 0, text);
-  cuesChanged('加了一个拐点，写上时间和音乐变化。', cueRows(byId('cues').value).find((cue) => cue.text === text)?.at);
+  cuesChanged('加了一个剧情点，写上时间和音乐变化。', cueRows(byId('cues').value).find((cue) => cue.text === text)?.at);
 }
 
 function pickRow(index, cues) {
@@ -650,8 +661,8 @@ function pickRow(index, cues) {
     return;
   }
   if (treeRows()[0]?.start !== undefined) { notice('只有字幕时按时间排，改时间就会移动。'); return; }
-  cueMarks = { ...cueMarks, [cue.text]: { line: index, kind: cue.kind } };
-  cuesChanged(`拐点已挪到第 ${index + 1} 行，时间没变。`);
+  cueMarks = { ...cueMarks, [cue.text]: { ...cue.info, line: index } };
+  cuesChanged(`剧情点已挪到第 ${index + 1} 行，时间没变。`);
 }
 
 function cuesChanged(message, next = null) {
@@ -667,7 +678,7 @@ on('edit-script', async () => { editingScript = !editingScript; });
 on('cues-text', async () => {
   const hidden = byId('cues-field').style.display === 'none';
   byId('cues-field').style.display = hidden ? 'block' : 'none';
-  byId('cues-text').textContent = hidden ? '收起拐点文字版' : '展开拐点文字版';
+  byId('cues-text').textContent = hidden ? '收起剧情点文字版' : '展开剧情点文字版';
 });
 byId('synopsis').addEventListener('input', () => {
   editingScript = true;   // 打字时别切走输入框
@@ -758,7 +769,7 @@ on('analyze', async () => {
   editingScript = false;
   if (chosen()) { chosen().stale = false; season.seqs[current.id] = season.current; }
   const review = result.plan.cues.filter((cue) => cue.confidence === 'review').length;
-  notice(`分析完成：${result.plan.cues.length} 个拐点（时间线时间）${review ? `，${review} 个待确认` : ''}。提示词已写好，看一眼再点生成。`);
+  notice(`分析完成：${result.plan.cues.length} 个剧情点（时间线时间）${review ? `，${review} 个待确认` : ''}。提示词已写好，看一眼再点生成。`);
 });
 
 // ---------- 候选与落轨 ----------
@@ -1019,7 +1030,7 @@ on('preset-use', async () => {
   let rest = byId('prompt').value;
   if (presetBlock && rest.startsWith(presetBlock)) rest = rest.slice(presetBlock.length);
   rest = rest.trim();
-  // 已有本集方案就放在最前面当风格要求，不覆盖拐点
+  // 已有本集方案就放在最前面当风格要求，不覆盖剧情点
   const block = rest ? `Style reference: ${note.prompt}\n\n` : note.prompt;
   if ((block + rest).length > 3000) throw new Error('加上这条会超过 3000 字符，请先压缩下面的提示词。');
   presetBlock = block;
@@ -1556,12 +1567,12 @@ on('buddy-open', async () => {
 });
 on('buddy-folder-pick', async () => { if (await selectMusicFolder()) notice('已更换保存位置，再点「打开 MusicBuddy」开始等待下载。'); });
 
-// ---------- 本地音乐库：扫描 → 标签分类 → 按剧情拐点匹配 → 按时间铺轨 ----------
+// ---------- 本地音乐库：扫描 → 标签分类 → 按剧情点匹配 → 按时间铺轨 ----------
 const localTokenKey = 'ax-local-library-token';
 const localCacheKey = 'ax-local-library';
 const localIndexFile = 'local-library.json';
 const backendUrlKey = 'ax-library-backend';
-const placeText = '按拐点时间全部铺到所选轨';
+const placeText = '按剧情点时间全部铺到所选轨';
 let library = { folder: '', token: '', scannedAt: 0, tracks: [] };
 let localCues = [];
 let localSegments = [];    // 剧本分出来的段落：{ time, text, kind, tags }
@@ -1791,7 +1802,7 @@ on('local-tag', async () => {
   throw new Error('AI 打标签要用曲库后台。先打开「AX曲库后台」，再点一次。');
 });
 
-// 没有剧情拐点时按每段时长均分，并用落在该段内的对白文本参与匹配
+// 没有剧情点时按每段时长均分，并用落在该段内的对白文本参与匹配
 function spanCues(duration, lines, span) {
   const cues = [];
   for (let time = 0; time < duration - 0.5; time += span) {
@@ -1804,11 +1815,11 @@ function spanCues(duration, lines, span) {
 async function cuesForLocal(source, current) {
   if (source === 'cues') {
     const cues = parseCues(byId('cues').value);
-    if (!cues.length) throw new Error('「配乐拐点」框里没有可识别的时间行（例如 00:31 真相揭露，音乐抬起）。');
+    if (!cues.length) throw new Error('「剧情点」框里没有可识别的时间行（例如 00:31 真相揭露，音乐抬起）。');
     return cues;
   }
   if (source === 'auto') {
-    const model = await requireLlm('也可以在「剧情来源」里改选「用配乐拐点框」或「按对白密度分段」。');
+    const model = await requireLlm('也可以在「剧情来源」里改选「用剧情点框」或「按对白密度分段」。');
     notice(`正在用 ${model} 分析本集剧情（约 10–60 秒）…`);
     const result = await analyzeEpisode({
       ask: askModel,
@@ -2051,7 +2062,7 @@ function renderMatches() {
     return;
   }
   const weak = localMatches.filter((match) => match.weak).length;
-  byId('local-match-status').textContent = `${localMatches.length} 段：按拐点时间顺序铺到所选轨${weak ? `；其中 ${weak} 段和剧情不太贴，建议这几段用 Suno 现生成` : ''}。`;
+  byId('local-match-status').textContent = `${localMatches.length} 段：按剧情点时间顺序铺到所选轨${weak ? `；其中 ${weak} 段和剧情不太贴，建议这几段用 Suno 现生成` : ''}。`;
   for (const match of localMatches) {
     const row = document.createElement('div');
     row.className = 'song';
@@ -2163,7 +2174,7 @@ on('local-place', async () => {
     confirmedTrack = value;
     localConfirm = setTimeout(cancelLocalConfirm, 6000);
     byId('local-place').textContent = '再点一次确认铺到所选空轨';
-    notice('确认后按拐点时间铺到所选空轨。6 秒内再点一次。');
+    notice('确认后按剧情点时间铺到所选空轨。6 秒内再点一次。');
     return;
   }
   cancelLocalConfirm();

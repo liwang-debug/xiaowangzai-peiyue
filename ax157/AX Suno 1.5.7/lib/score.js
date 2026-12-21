@@ -18,6 +18,24 @@ function makePrompt(duration, brief, cues) {
   return prompt;
 }
 
+// 一集最多几个剧情点：约 45 秒一个，短剧 3–6 个，长片放宽到 10 个
+function beatLimit(duration) {
+  return Math.min(duration > 600 ? 10 : 6, Math.max(3, Math.ceil(duration / 45)));
+}
+
+// 模型给多了或挨得太近时，把离上一个最近的并进上一段（开场不动），直到够少够开
+function keepBeats(cues, duration) {
+  const beats = cues.slice();
+  const gap = Math.min(8, duration / 8);
+  while (beats.length > 1) {
+    let at = 1;
+    for (let i = 2; i < beats.length; i++) if (beats[i].time - beats[i - 1].time < beats[at].time - beats[at - 1].time) at = i;
+    if (beats.length <= beatLimit(duration) && beats[at].time - beats[at - 1].time >= gap) break;
+    beats.splice(at, 1);
+  }
+  return beats;
+}
+
 function compilePlan(duration, plan) {
   const timing = (seconds) => {
     const ticks = Math.round(seconds * 10);
@@ -29,6 +47,7 @@ function compilePlan(duration, plan) {
     `Create a continuous ${duration.toFixed(1)}-second instrumental film score. ${plan.style}`,
     'Keep one recurring motif. Use no vocals, lyrics, or speech. Leave space for dialogue and meaningful sound effects.',
     ...lines,
+    ...(plan.avoid ? [`Avoid: ${plan.avoid}`] : []),
     'Finish at the final picture cut.',
   ].join('\n');
   if (prompt.length > 3000) throw new Error('自动生成的提示词超过 Suno 字数限制。');
@@ -51,4 +70,4 @@ function srtTimes(source, duration) {
   return result.sort((first, second) => first[0] - second[0]);
 }
 
-module.exports = { clock, makePrompt, compilePlan, srtTimes };
+module.exports = { beatLimit, keepBeats, clock, makePrompt, compilePlan, srtTimes };

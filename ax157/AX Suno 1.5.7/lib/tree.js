@@ -53,7 +53,7 @@ function placeCues(cues, rows, marks = {}, duration = 0) {
     if (timed) rows.forEach((line, i) => { if (line.start <= cue.time + 0.05) row = i; });
     else row = known ? mark.line : Math.floor((cue.time / span) * rows.length);
     last = Math.min(rows.length - 1, Math.max(last, row));   // 时间靠后的不能挂到前面去
-    return { ...cue, row: last, kind: mark?.kind ?? '', guess: !timed && !known };
+    return { ...cue, row: last, kind: mark?.kind ?? '', info: mark ?? {}, guess: !timed && !known };
   });
 }
 

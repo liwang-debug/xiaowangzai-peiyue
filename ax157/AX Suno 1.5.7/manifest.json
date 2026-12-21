@@ -2,7 +2,7 @@
   "manifestVersion": 5,
   "id": "com.ax.premiere.suno-native",
   "name": "AX Suno 配乐",
-  "version": "1.5.16",
+  "version": "1.5.17",
   "main": "index.html",
   "host": {
     "app": "premierepro",
