@@ -3,7 +3,7 @@
       <div class="brand brand-row">
         <div class="logo" aria-hidden="true">AX</div>
         <div class="brand">
-          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.18</span></h1>
+          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.19</span></h1>
           <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
         </div>
       </div>
@@ -78,10 +78,34 @@
           </div>
         </div>
         <div class="card">
-          <label class="field field-first">发送给 Suno 的提示词
-            <textarea id="prompt" class="prompt" maxlength="3000" placeholder="可以直接粘贴写好的英文提示词"></textarea>
+          <h2>发送给 Suno 的提示词</h2>
+          <label class="field">怎么生成
+            <select id="prompt-mode">
+              <option value="three">一集三首：三份提示词，同时生成</option>
+              <option value="whole">整集一首</option>
+            </select>
           </label>
-          <button id="generate" class="primary full">生成整集配乐（扣积分，出 2 版）</button>
+          <div id="whole-field" style="display: none">
+            <label class="field">整集提示词
+              <textarea id="prompt" class="prompt" maxlength="3000" placeholder="可以直接粘贴写好的英文提示词"></textarea>
+            </label>
+          </div>
+          <div id="pieces">
+            <p id="piece-hint" class="description note"></p>
+            <div id="piece-field-1" style="display: none">
+              <p id="piece-title-1" class="piece-title"></p>
+              <textarea id="piece-1" class="prompt" maxlength="3000"></textarea>
+            </div>
+            <div id="piece-field-2" style="display: none">
+              <p id="piece-title-2" class="piece-title"></p>
+              <textarea id="piece-2" class="prompt" maxlength="3000"></textarea>
+            </div>
+            <div id="piece-field-3" style="display: none">
+              <p id="piece-title-3" class="piece-title"></p>
+              <textarea id="piece-3" class="prompt" maxlength="3000"></textarea>
+            </div>
+          </div>
+          <button id="generate" class="primary full">同时生成 3 首（扣 3 次积分，每首出 2 版）</button>
         </div>
       </div>
 
@@ -95,6 +119,7 @@
           <label class="field">音乐版本
             <select id="clip"><option value="">暂无候选音乐</option></select>
           </label>
+          <p id="part-picks" class="description note"></p>
           <button id="preview" class="full" disabled>下载并在源监视器试听</button>
         </div>
         <div class="card">
@@ -103,7 +128,7 @@
             <select id="track"><option value="">请先刷新序列</option></select>
           </label>
           <button id="import" class="primary full" disabled>处理并添加到时间线</button>
-          <p class="description note">裁到序列长度、首尾渐变、对白处压低，导入「04 音乐」素材箱，从 0 秒放到所选轨。可在 PR 里撤销。</p>
+          <p class="description note">裁好长度、首尾渐变、对白处压低，导入「04 音乐」素材箱。整集一首从 0 秒放；一集三首按各自的时间放到同一条轨。可在 PR 里撤销。</p>
         </div>
       </div>
 

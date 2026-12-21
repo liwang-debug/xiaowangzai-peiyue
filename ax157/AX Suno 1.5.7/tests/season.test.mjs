@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import season from '../lib/season.js';
 import tree from '../lib/tree.js';
 import analyze from '../lib/analyze.js';
+import score from '../lib/score.js';
 
 const { splitSeason, episodeOfName, carryOver, sameShow } = season;
 const keys = (text) => splitSeason(text).map((item) => item.key).join();
@@ -49,6 +50,25 @@ test('拐点挂到剧本行，按时间递增，可改可删', () => {
   assert.ok(Number.isNaN(tree.readTime('x')));
   const lines = [{ start: 1, text: 'a' }, { start: 19, text: 'b' }, { start: 30, text: 'c' }];
   assert.deepEqual(tree.placeCues(tree.cueRows(text), lines, {}, 60).map((cue) => cue.row), [0, 1, 2]);
+});
+
+test('剧情点并成三首，各写一份提示词', () => {
+  const cues = [0, 49, 102, 143, 204].map((time, i) => ({ time, text: `事${i} — music ${i}` }));
+  const spans = (marks, list = cues, duration = 226) => score.splitPieces(list, marks, duration).map((piece) => [piece.start, piece.end, piece.cues.length]);
+  assert.deepEqual(spans({}), [[0, 49, 1], [49, 143, 2], [143, 226, 2]]);
+  const marks = Object.fromEntries(cues.map((cue, i) => [cue.text, { piece: [1, 1, 2, 3, 3][i], kind: 'build' }]));
+  assert.deepEqual(spans(marks), [[0, 102, 2], [102, 143, 1], [143, 226, 2]]);
+  marks['事1 — music 1'].piece = undefined;
+  assert.deepEqual(spans(marks), spans({}));
+  assert.deepEqual(spans({}, cues.slice(0, 2)), [[0, 49, 1], [49, 226, 1]]);
+  assert.deepEqual(spans({}, [{ time: 0, text: 'a' }, { time: 5, text: 'b' }, { time: 9, text: 'c' }], 20), [[0, 20, 3]]);
+  const made = score.piecePrompts(226, '剧情\n风格：dark strings\n避开：no choir', cues, {});
+  assert.equal(made.length, 3);
+  assert.match(made[1].prompt, /about 94 seconds.*part 2 of 3/);
+  assert.match(made[1].prompt, /00:00 music — music 1\n00:53 music — music 2/);
+  assert.match(made[2].prompt, /dark strings[\s\S]*Avoid: no choir\nFinish/);
+  assert.ok(!made[0].prompt.includes('剧情') && /End open/.test(made[0].prompt));
+  assert.throws(() => score.piecePrompts(226, '', cues, {}));
 });
 
 test('估算文字框行数', () => {

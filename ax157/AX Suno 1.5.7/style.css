@@ -268,3 +268,5 @@ button.episode.on { background: #1f2340; border-color: #7b8cff; color: #e8ebff; 
 .tree-edit textarea { min-height: 70px; }
 .tree-edit button, .tree-cues button { min-height: 24px; padding: 2px 9px; margin: 2px 6px 2px 0; font-size: 11px; }
 .tree-cues > button { margin-left: 8px; }
+
+.piece-title { margin: 12px 0 0; color: #c3caff; font-size: 12px; font-weight: 700; }

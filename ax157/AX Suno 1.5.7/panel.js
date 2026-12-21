@@ -9,7 +9,7 @@ const publicSong = new PublicSong({ fetch });
 const { Bridge } = require('./lib/bridge.js');
 const bridge = new Bridge({ fetch });
 const { Batch, MAX_BATCH, parseIds, fileName } = require('./lib/batch.js');
-const { clock, makePrompt, srtTimes } = require('./lib/score.js');
+const { clock, makePrompt, piecePrompts, srtTimes } = require('./lib/score.js');
 const { bridgeEstimate, bridgeEstimateText } = require('./lib/estimate.js');
 const { analyzeEpisode, srtLines } = require('./lib/analyze.js');
 const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
@@ -37,6 +37,7 @@ let srtText = '';   // 原始 SRT，给剧情分析用
 let busy = false;
 let view = 'score';
 let lastView = view;
+let confirmed = '';     // 上一次点「生成」时确认的内容
 let confirmTimer;
 let trackLabels = new Map();
 let pollTimer;
@@ -252,13 +253,19 @@ const saveJob = () => { try { if (job) localStorage.setItem(jobKey(job.sequence)
 function refresh() {
   const descriptions = { generating: `Suno 正在生成…`, ready: '候选音乐已完成', error: '任务出错' };
   const ready = (job?.clips ?? []).filter((clip) => clip.completed);
+  const picks = partPicks();
+  const version = (clip) => job.clips.filter((item) => item.part === clip.part).indexOf(clip) + 1;
   byId('job-status').textContent = job ? `${descriptions[job.status] ?? job.status}${job.message ? ` · ${job.message}` : ''}` : '暂无生成任务';
-  setOptions(byId('clip'), ready.map((clip, i) => ({ value: clip.id, label: `${i + 1}. ${clip.title || '纯音乐'}${Number.isFinite(clip.duration) ? ` · ${clock(clip.duration)}` : ''}` })), '暂无候选音乐');
+  setOptions(byId('clip'), ready.map((clip, i) => ({ value: clip.id, label: `${clip.part ? `第 ${clip.part} 首 · 版本 ${version(clip)}` : `${i + 1}. ${clip.title || '纯音乐'}`}${Number.isFinite(clip.duration) ? ` · ${clock(clip.duration)}` : ''}` })), '暂无候选音乐');
   byId('preview').disabled = busy || !ready.length;
-  byId('import').disabled = busy || !ready.length || !byId('track').value;
+  byId('import').disabled = busy || !ready.length || !byId('track').value || picks.some((pick) => !pick.clip);
+  byId('import').textContent = picks.length ? `${picks.length} 首按时间放到时间线` : '处理并添加到时间线';
+  byId('part-picks').textContent = picks.length
+    ? `将放入：${picks.map(({ part, version: at }) => `第 ${part.n} 首 ${at ? `版本 ${at}` : '生成中'}（${clock(part.start)} 起）`).join('，')}。在上面选哪个版本就用哪个。` : '';
   byId('generate').disabled = busy || job?.status === 'generating';
   // 标签上直接看到候选进度，不用切过去
   byId('view-results').textContent = job?.status === 'generating' ? '候选落轨 …' : ready.length ? `候选落轨 · ${ready.length}` : '候选落轨';
+  renderPieces();
   renderTree();
 }
 
@@ -305,9 +312,19 @@ function schedulePoll() {
   const active = job;
   pollTimer = setTimeout(async () => {
     try {
-      const clips = await suno.wait(active.clips.map((clip) => clip.id));
+      // 一集三首时分开等，先好的先进候选
+      const groups = active.parts ? active.parts.filter((part) => part.ids).map((part) => part.ids) : [active.clips.map((clip) => clip.id)];
+      const open = groups.filter((ids) => active.clips.some((clip) => ids.includes(clip.id) && !clip.completed && !clip.failed));
+      const waits = await Promise.allSettled(open.map(async (ids) => {
+        const clips = await suno.wait(ids);
+        if (job !== active) return;
+        active.clips = active.clips.map((clip) => ({ ...clip, ...(clips.find((item) => item.id === clip.id) ?? {}) }));
+        saveJob();
+        refresh();
+      }));
       if (job !== active) return;
-      active.clips = active.clips.map((clip) => ({ ...clip, ...(clips.find((item) => item.id === clip.id) ?? {}) }));
+      const broken = waits.find((item) => item.status === 'rejected');
+      if (broken) throw broken.reason;
       if (active.clips.every((clip) => clip.completed || clip.failed)) {
         active.status = active.clips.some((clip) => clip.completed) ? 'ready' : 'error';
         active.message = active.status === 'error' ? 'Suno 未生成可用版本。' : undefined;
@@ -353,7 +370,7 @@ function keepEpisode() {
   const item = chosen();
   if (!item) return;
   const text = byId('synopsis').value;
-  const next = { brief: byId('brief').value, cues: byId('cues').value, prompt: byId('prompt').value, marks: cueMarks };
+  const next = { brief: byId('brief').value, cues: byId('cues').value, prompt: byId('prompt').value, marks: cueMarks, pieces };
   if (text !== item.text) Object.assign(next, { source: item.source ?? item.text, text, stale: Boolean(item.cues || item.prompt) });
   if (Object.keys(next).every((key) => item[key] === next[key])) return;
   Object.assign(item, next);
@@ -364,6 +381,7 @@ function keepEpisode() {
 function clearPlan() {
   for (const id of ['brief', 'cues', 'prompt']) byId(id).value = '';
   cueMarks = {};
+  usePieces([]);
 }
 
 function renderSeason() {
@@ -411,6 +429,7 @@ function pickEpisode(key) {
   if (!first || item.cues || item.brief || item.prompt) {
     for (const id of ['brief', 'cues', 'prompt']) byId(id).value = item[id] ?? '';
     cueMarks = item.marks ?? {};
+    usePieces(item.pieces);
   }
   pickedCue = null;
   pickedRow = null;
@@ -548,7 +567,7 @@ function part(tag, className, text) {
 }
 
 // 文字框跟着内容变高，不把字藏在滚动条里。剧本太长，最高到 max
-const GROWING = [['brief', 72], ['cues', 72], ['prompt', 116], ['synopsis', 130, 520], ['local-script', 130, 520]];
+const GROWING = [['brief', 72], ['cues', 72], ['prompt', 116], ['piece-1', 100], ['piece-2', 100], ['piece-3', 100], ['synopsis', 130, 520], ['local-script', 130, 520]];
 const fitted = new Map();
 function fitText(node, min, max = Infinity) {
   const width = node.offsetWidth;
@@ -704,8 +723,161 @@ for (const id of ['brief', 'cues', 'prompt']) {
   byId(id).addEventListener('input', () => { pickedCue = null; keepEpisode(); renderTree(); });
 }
 
+// ---------- 一集三首：剧情点并成三段音乐，各写一份提示词，一次提交 ----------
+const PIECES = [1, 2, 3];
+const modeKey = 'ax-suno-prompt-mode';
+let pieces = [];       // [{ start, end, prompt }]，时间是时间线时间
+const sendKeys = new Map();   // 没确认成功的提交留着原来的标识，重试不会重复扣积分
+const threeMode = () => byId('prompt-mode').value === 'three';
+const pieceSpan = (piece) => `${clock(piece.start)}–${clock(piece.end)}`;
+
+function renderPieces() {
+  const three = threeMode();
+  byId('whole-field').style.display = three ? 'none' : 'block';
+  byId('pieces').style.display = three ? 'block' : 'none';
+  byId('piece-hint').textContent = !pieces.length ? '还没有分段提示词。先点「分析本集」，或写好剧情点后点「用方案编写提示词」。'
+    : `这一集分成 ${pieces.length} 首，按剧情走向在音乐该换气质的地方分开。可以直接改每一份。`;
+  for (const n of PIECES) {
+    const piece = pieces[n - 1];
+    byId(`piece-field-${n}`).style.display = piece ? 'block' : 'none';
+    if (!piece) continue;
+    byId(`piece-title-${n}`).textContent = `第 ${n} 首 · ${pieceSpan(piece)}（${Math.round(piece.end - piece.start)} 秒）`;
+    if (byId(`piece-${n}`).value !== piece.prompt) byId(`piece-${n}`).value = piece.prompt;
+  }
+  if (!confirmTimer) byId('generate').textContent = generateLabel();
+}
+
+function usePieces(next) {
+  pieces = next ?? [];
+  renderPieces();
+}
+
+// 剧情点 → 三份提示词。剧情点太少或太短时分不出三首，就少几首
+function writePieces(duration) {
+  usePieces(piecePrompts(duration, byId('brief').value, cueRows(byId('cues').value), cueMarks));
+}
+
+// 上次有没提交成功的，而且提示词没动过：只补那几首
+function unsentParts(current) {
+  if (!job?.parts || job.sequence !== current?.id || job.status === 'generating') return [];
+  const same = job.parts.length === pieces.length && job.parts.every((part, i) => part.prompt === pieces[i].prompt.trim() && part.start === pieces[i].start);
+  const missing = job.parts.filter((part) => !part.ids);
+  return same && missing.length < job.parts.length ? missing : [];
+}
+
+function generateLabel() {
+  if (!threeMode()) return '生成整集配乐（扣积分，出 2 版）';
+  const missing = unsentParts(episode);
+  if (missing.length) return `补交${missing.map((part) => `第 ${part.n} 首`).join('、')}（扣积分）`;
+  return `同时生成 ${pieces.length || 3} 首（扣 ${pieces.length || 3} 次积分，每首出 2 版）`;
+}
+
+async function sendPart(current, part) {
+  const id = `${current.id}|${part.n}|${part.start}|${part.end}|${part.prompt}`;
+  if (!sendKeys.has(id)) sendKeys.set(id, `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${part.n}`);
+  try {
+    const ids = await suno.generate({ prompt: part.prompt, duration: part.end - part.start, key: sendKeys.get(id) });
+    sendKeys.delete(id);
+    return { ...part, ids, error: undefined };
+  } catch (error) {
+    if (/拒绝/.test(error.message)) sendKeys.delete(id);   // 明确没收下，下次当新的提交
+    return { ...part, error: error.message };
+  }
+}
+
+// 检查能不能提交，返回这次要交的几首
+function partsToSend(current) {
+  if (!pieces.length) throw new Error('还没有分段提示词：先点「分析本集」或「用方案编写提示词」。');
+  if (Math.abs(pieces[pieces.length - 1].end - current.duration) > 0.5) throw new Error('序列长度和写提示词时不一样了，请点「用方案编写提示词」重新分段。');
+  const missing = unsentParts(current);
+  if (missing.length) return missing;
+  return pieces.map((piece, i) => {
+    const prompt = piece.prompt.trim();
+    if (!prompt || prompt.length > 3000) throw new Error(`第 ${i + 1} 首的提示词要在 1–3000 字符之间。`);
+    if (piece.end - piece.start > 360) throw new Error(`第 ${i + 1} 首超过 360 秒，请多加几个剧情点再分段。`);
+    return { n: i + 1, start: piece.start, end: piece.end, prompt };
+  });
+}
+
+async function generatePieces(current, sending) {
+  notice(`正在同时提交 ${sending.length} 首给 Suno…`);
+  const sent = await Promise.all(sending.map((part) => sendPart(current, part)));
+  const good = sent.filter((part) => part.ids);
+  const bad = sent.filter((part) => !part.ids);
+  if (!good.length) throw new Error(`没有提交成功：${bad[0].error}`);   // 原来的候选不动
+  const again = sending.length < pieces.length;
+  const old = again ? job : undefined;
+  const parts = again ? old.parts.map((part) => sent.find((item) => item.n === part.n) ?? part) : sent;
+  job = {
+    key: old?.key ?? `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration,
+    prompt: byId('prompt').value, parts, picks: old?.picks ?? {}, status: 'generating', created: Date.now(),
+    clips: [...(old?.clips ?? []), ...good.flatMap((part) => part.ids.map((id) => ({ id, part: part.n })))].sort((a, b) => a.part - b.part),
+  };
+  saveJob();
+  showView('results');
+  schedulePoll();
+  const lost = bad.map((part) => `第 ${part.n} 首没提交成功（${part.error}）`).join('；');
+  notice(`已提交 ${good.length} 首，一般 1–3 分钟出齐，每首 2 个版本。${lost ? `${lost}。出齐后回「配乐方案」点补交，只扣这几首。` : ''}`, Boolean(lost));
+}
+
+// 每首用哪个版本：选过的优先，没选过用第一个完成的
+function partPicks() {
+  return (job?.parts ?? []).filter((part) => part.ids).map((part) => {
+    const ready = job.clips.filter((clip) => clip.part === part.n && clip.completed);
+    const clip = ready.find((item) => item.id === job.picks?.[part.n]) ?? ready[0];
+    return { part, clip, version: clip ? job.clips.filter((item) => item.part === part.n).indexOf(clip) + 1 : 0 };
+  });
+}
+
+async function importPieces(current, trackValue) {
+  const picks = partPicks();
+  const waiting = picks.filter((pick) => !pick.clip);
+  if (waiting.length) throw new Error(`${waiting.map((pick) => `第 ${pick.part.n} 首`).join('、')}还没有可用的版本。`);
+  const placements = [];
+  const raw = [];
+  for (const { part, clip } of picks) {
+    const { folder, name, bytes, kind } = await sourceWav(clip.id);
+    if (kind === 'mp3') {   // MP3 不能压低对白，原样放，只裁到这一段结束
+      raw.push(part.n);
+      placements.push({ path: (await folder.getEntry(name)).nativePath, seconds: part.start, end: part.end });
+      continue;
+    }
+    notice(`正在处理第 ${part.n} 首的时长和对白压低…`);
+    const { frames, sampleRate } = inspectWav(bytes);
+    const talk = dialogue.map(([from, to]) => [Math.max(0, from - part.start), Math.min(part.end, to) - part.start]).filter(([from, to]) => to > from);
+    const { audio } = conformWav(bytes, Math.min(part.end - part.start, frames / sampleRate), talk);
+    const path = await writeBytes(folder, `MX-Suno-${job.key}-${part.n}-${clip.id}-${talk.length}.wav`, audio);
+    placements.push({ path, seconds: part.start, end: part.end });
+  }
+  const { done, failed } = await placeSegments(ppro, Number(trackValue), placements, current);
+  await showTracks();
+  if (failed.length) throw new Error(`放好 ${done.length} 首，${failed.length} 首没放上：${failed[0].message}`);
+  const short = done.filter((item) => item.short).length;
+  notice(`${done.length} 首已按时间放到 ${trackLabels.get(trackValue) ?? '所选轨'}，导入在「04 音乐」。${short ? `${short} 首比这一段短，尾部留空。` : ''}${raw.length ? `第 ${raw.join('、')} 首是 MP3，没压低对白。` : ''}`);
+}
+
+try { byId('prompt-mode').value = localStorage.getItem(modeKey) === 'whole' ? 'whole' : 'three'; } catch { /* 用默认的三首 */ }
+byId('prompt-mode').addEventListener('change', () => {
+  try { localStorage.setItem(modeKey, byId('prompt-mode').value); } catch { /* 下次用默认 */ }
+  if (threeMode() && !pieces.length && episode && cueRows(byId('cues').value).length) writePieces(episode.duration);
+  keepEpisode();
+  refresh();
+});
+for (const n of PIECES) {
+  byId(`piece-${n}`).addEventListener('input', () => {
+    pieces = pieces.map((piece, i) => (i === n - 1 ? { ...piece, prompt: byId(`piece-${n}`).value } : piece));
+    keepEpisode();
+    renderPieces();
+  });
+}
+
 on('write-prompt', async () => {
   const current = await currentEpisode();
+  if (threeMode()) {
+    writePieces(current.duration);
+    notice(`${pieces.length} 份提示词已写好，可修改后再生成。`);
+    return;
+  }
   byId('prompt').value = makePrompt(current.duration, byId('brief').value, byId('cues').value);
   notice('提示词已写好，可修改后再生成。');
 });
@@ -724,19 +896,26 @@ on('srt', async () => {
 
 on('generate', async () => {
   const current = await currentEpisode();
-  if (current.duration < 15 || current.duration > 360) throw new Error('Suno 整集配乐支持 15–360 秒的序列。');
+  const three = threeMode();
+  if (current.duration < 15 || (!three && current.duration > 360)) throw new Error('Suno 整集配乐支持 15–360 秒的序列。');
   if (!await showConnection()) { showView('settings'); throw new Error(connectHint()); }
   const prompt = byId('prompt').value.trim();
-  if (!prompt || prompt.length > 3000) throw new Error('请先写 1–3000 字符的提示词。');
+  if (!three && (!prompt || prompt.length > 3000)) throw new Error('请先写 1–3000 字符的提示词。');
+  const sending = three ? partsToSend(current) : [];
   // 扣积分：第一次点只提示，5 秒内再点才真的提交
-  if (!confirmTimer) {
-    byId('generate').textContent = '再点一次确认（会扣 Suno 积分）';
-    confirmTimer = setTimeout(() => { confirmTimer = undefined; byId('generate').textContent = '生成整集配乐（扣积分，出 2 版）'; }, 5000);
+  // 确认之后换了序列、方式、首数或提示词，要重新确认，不按旧的确认扣
+  const asking = JSON.stringify([current.id, three ? sending : prompt]);
+  if (!confirmTimer || confirmed !== asking) {
+    clearTimeout(confirmTimer);
+    confirmed = asking;
+    byId('generate').textContent = three ? `再点一次确认（提交 ${sending.length} 首，扣 ${sending.length} 次积分）` : '再点一次确认（会扣 Suno 积分）';
+    confirmTimer = setTimeout(() => { confirmTimer = undefined; byId('generate').textContent = generateLabel(); }, 5000);
     return;
   }
   clearTimeout(confirmTimer);
   confirmTimer = undefined;
-  byId('generate').textContent = '生成整集配乐（扣积分，出 2 版）';
+  byId('generate').textContent = generateLabel();
+  if (three) { await generatePieces(current, sending); return; }
   notice('正在提交给 Suno…');
   const key = `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const ids = await suno.generate({ prompt, duration: current.duration, key });
@@ -776,18 +955,19 @@ on('analyze', async () => {
   byId('cues').value = result.cues;
   byId('prompt').value = result.prompt;
   cueMarks = result.marks;
+  writePieces(current.duration);
   pickedCue = null;
   pickedRow = null;
   editingScript = false;
   if (chosen()) { chosen().stale = false; season.seqs[current.id] = season.current; }
   const review = result.plan.cues.filter((cue) => cue.confidence === 'review').length;
-  notice(`分析完成：${result.plan.cues.length} 个剧情点（时间线时间）${review ? `，${review} 个待确认` : ''}。提示词已写好，看一眼再点生成。`);
+  notice(`分析完成：${result.plan.cues.length} 个剧情点（时间线时间）${review ? `，${review} 个待确认` : ''}。${threeMode() ? `${pieces.length} 份` : ''}提示词已写好，看一眼再点生成。`);
 });
 
 // ---------- 候选与落轨 ----------
 on('restore', async () => {
   await syncSequence();
-  if (job) { byId('prompt').value = job.prompt; if (job.status === 'generating') schedulePoll(); }
+  if (job) { if (job.parts) usePieces(job.parts.map(({ start, end, prompt }) => ({ start, end, prompt }))); else byId('prompt').value = job.prompt; if (job.status === 'generating') schedulePoll(); }
   notice(job ? '已恢复本集最近一次任务。' : '本集还没有生成任务。');
 });
 
@@ -824,6 +1004,7 @@ on('import', async () => {
   const trackValue = byId('track').value;
   if (!job || !clipId || !trackValue) throw new Error('请选择候选音乐和一条空音轨。');
   if (job.sequence !== current.id || Math.abs(job.duration - current.duration) > 0.005) throw new Error('请切回本次任务的序列。');
+  if (job.parts) { await importPieces(current, trackValue); return; }
   const label = trackLabels.get(trackValue) ?? '所选轨';
   const { folder, name, bytes, kind } = await sourceWav(clipId);
   if (kind === 'mp3') {
@@ -1039,14 +1220,18 @@ byId('preset-song').addEventListener('change', showPreset);
 on('preset-use', async () => {
   const note = songNotes.get(byId('preset-song').value);
   if (!note?.prompt) throw new Error('先选一条提示词。');
-  let rest = byId('prompt').value;
-  if (presetBlock && rest.startsWith(presetBlock)) rest = rest.slice(presetBlock.length);
-  rest = rest.trim();
+  if (threeMode() && !pieces.length) throw new Error('还没有分段提示词：先点「分析本集」，再套用风格。');
   // 已有本集方案就放在最前面当风格要求，不覆盖剧情点
-  const block = rest ? `Style reference: ${note.prompt}\n\n` : note.prompt;
-  if ((block + rest).length > 3000) throw new Error('加上这条会超过 3000 字符，请先压缩下面的提示词。');
-  presetBlock = block;
-  byId('prompt').value = block + rest;
+  const add = (text) => {
+    const rest = (presetBlock && text.startsWith(presetBlock) ? text.slice(presetBlock.length) : text).trim();
+    const block = rest ? `Style reference: ${note.prompt}\n\n` : note.prompt;
+    if ((block + rest).length > 3000) throw new Error('加上这条会超过 3000 字符，请先压缩下面的提示词。');
+    return { block, text: block + rest };
+  };
+  const made = (threeMode() ? pieces.map((piece) => piece.prompt) : [byId('prompt').value]).map(add);
+  presetBlock = made[0].block;
+  if (threeMode()) usePieces(pieces.map((piece, i) => ({ ...piece, prompt: made[i].text })));
+  else byId('prompt').value = made[0].text;
   notice(`已套用「${note.title}」的风格，看一眼再点生成。`);
 });
 
@@ -1840,6 +2025,8 @@ async function cuesForLocal(source, current) {
     byId('brief').value = result.brief;
     byId('cues').value = result.cues;
     byId('prompt').value = result.prompt;
+    cueMarks = result.marks;
+    writePieces(current.duration);
     return result.plan.cues.map(cueFromPlan);
   }
   const span = Math.min(120, Math.max(8, Number(byId('local-span').value) || 25));
@@ -2212,7 +2399,11 @@ on('local-place', async () => {
 for (const name of ['score', 'results', 'batch', 'local']) byId('view-' + name).addEventListener('click', () => showView(name));
 byId('view-settings').addEventListener('click', () => { showView(view === 'settings' ? lastView : 'settings'); if (view === 'settings') void showAccount(); });
 byId('connection').addEventListener('click', () => { showView('settings'); void showAccount(); });
-byId('clip').addEventListener('change', refresh);
+byId('clip').addEventListener('change', () => {
+  const clip = job?.clips.find((item) => item.id === byId('clip').value);
+  if (clip?.part) { job.picks = { ...job.picks, [clip.part]: clip.id }; saveJob(); }
+  refresh();
+});
 byId('track').addEventListener('change', refresh);
 showBatchSource();
 showFormat();

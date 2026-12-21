@@ -55,6 +55,61 @@ function compilePlan(duration, plan) {
   return { prompt, notes };
 }
 
+const MIN_PIECE = 15;   // Suno 最短 15 秒
+
+// 剧情点 → 最多三首音乐 [{ start, end, cues }]。先用模型给的分法（marks[文字].piece），不合用就按时长分匀
+function splitPieces(cues, marks, duration) {
+  if (!cues.length || !(duration > 0)) return [];
+  const most = Math.min(3, cues.length, Math.max(1, Math.floor(duration / MIN_PIECE)));
+  const build = (starts) => starts.map((from, i) => ({
+    start: i ? cues[from].time : 0, end: i + 1 < starts.length ? cues[starts[i + 1]].time : duration, cues: cues.slice(from, starts[i + 1]),
+  }));
+  const usable = (list) => list.every((piece) => piece.end - piece.start >= Math.min(MIN_PIECE, duration));
+  const hint = cues.map((cue) => marks?.[cue.text]?.piece);
+  if (hint.every((n, i) => Number.isInteger(n) && (!i || n >= hint[i - 1]))) {
+    const list = build(cues.map((cue, i) => i).filter((i) => !i || hint[i] !== hint[i - 1]));
+    if (list.length === most && usable(list)) return list;
+  }
+  for (let count = most; count > 1; count--) {
+    let best;
+    const pick = (starts) => {
+      if (starts.length === count) {
+        const list = build(starts);
+        const cost = list.reduce((sum, piece) => sum + (piece.end - piece.start - duration / count) ** 2, 0);
+        if (usable(list) && (!best || cost < best.cost)) best = { list, cost };
+        return;
+      }
+      for (let i = starts[starts.length - 1] + 1; i < cues.length; i++) pick([...starts, i]);
+    };
+    pick([0]);
+    if (best) return best.list;
+  }
+  return build([0]);
+}
+
+// 每首一份完整的英文提示词；同一套音色和动机，时间从这一首的开头算
+function piecePrompts(duration, brief, cues, marks) {
+  const pick = (name) => brief.match(new RegExp(`^${name}：(.+)$`, 'm'))?.[1].trim();
+  const style = pick('风格') || brief.trim();
+  const avoid = pick('避开');
+  if (!style || !cues.length) throw new Error('先填写本集剧情、音乐风格和至少一个剧情点。');
+  const words = { underlay: 'underscore', build: 'build', accent: 'accent', silence: 'leave bare', release: 'release' };
+  const list = splitPieces(cues, marks, duration);
+  return list.map(({ start, end, cues: own }, i) => {
+    const prompt = [
+      `Create one continuous original cinematic instrumental underscore, about ${Math.round(end - start)} seconds long. It is part ${i + 1} of ${list.length} of one episode score.`,
+      `Overall style: ${style}`,
+      'Keep the same palette and recurring motif in every part. No vocals, lyrics or speech. Leave space for dialogue, breathing and sound effects.',
+      'Development, timed from the start of this part:',
+      ...own.map((cue) => `${clock(Math.max(0, cue.time - start))} ${words[marks?.[cue.text]?.kind] ?? 'music'} — ${cue.text.split(' — ').slice(1).join(' — ') || cue.text}`),
+      ...(avoid ? [`Avoid: ${avoid}`] : []),
+      i + 1 < list.length ? 'End open, without a final cadence, so the next part can take over.' : 'Finish at the final picture cut, without a long outro.',
+    ].join('\n');
+    if (prompt.length > 3000) throw new Error(`第 ${i + 1} 首的提示词超过 3000 字符，请压缩风格或剧情点。`);
+    return { start, end, prompt };
+  });
+}
+
 function srtTimes(source, duration) {
   const line = /^\s*(\d{1,3}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,3}):(\d{2}):(\d{2})[,.](\d{3})(?:\s|$)/gm;
   const toSeconds = (parts) => Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]) + Number(parts[3]) / 1000;
@@ -70,4 +125,4 @@ function srtTimes(source, duration) {
   return result.sort((first, second) => first[0] - second[0]);
 }
 
-module.exports = { beatLimit, keepBeats, clock, makePrompt, compilePlan, srtTimes };
+module.exports = { splitPieces, piecePrompts, beatLimit, keepBeats, clock, makePrompt, compilePlan, srtTimes };

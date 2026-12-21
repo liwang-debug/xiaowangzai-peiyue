@@ -1,7 +1,15 @@
-# AX Suno 配乐 · 交接文档（1.5.18，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.19，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.18-Windows（安装包）.zip，内含后台 2.5.0（没变）。外壳 12，退出 PR 重装。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.19-Windows（安装包）.zip，内含后台 2.5.0（没变）。外壳 13，退出 PR 重装。未复制共享盘。
+用户要求一集拆成三首音乐、三份提示词、同时生成。默认「一集三首」，可切回「整集一首」。
+实现：模型给每个剧情点标 piece（1–3），`lib/score.js` 的 splitPieces 按它分段，不合用就按时长分匀，每首至少 15 秒，太短的集会少于三首；piecePrompts 写每首的提示词。`panel.js` 的 generatePieces 并发提交，每首自己的 idempotency_key；没提交成功的留着原标识，按钮变成「补交第 N 首」，只交那几首。确认内容（序列、方式、提示词）变了要重新确认。job.parts / clips[].part / job.picks 记录每首的版本，「N 首按时间放到时间线」用 placeSegments 放到同一条轨。
+验证：面板 39/39；五组后台联动和 browser-local 通过；Chrome 模拟（假 Suno）确认三条同时在途、一条失败后只补一条且标识不变、换集再回来不丢；真实 GPT 对第 37、39 集都分成三首。真实 Suno 生成（会扣积分）和真实 Premiere 未执行。
+还没做：候选里的波纹和面板内试听；歌曲库内容同步到配乐方案和候选落轨。
+下一步：用户装 1.5.19，对一集重新点「分析本集」，生成三首并放到时间线。
+
+### 1.5.18 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.18-Windows（安装包）.zip，内含后台 2.5.0（没变）。外壳 12，退出 PR 重装。未复制共享盘。
 用户反馈「剧情与音乐方向」「剧情点」框里的字显示不全：原来高度写死 72px。现在 `panel.js` 的 fitTexts 按字数和宽度估行数撑高（`tree.js` 的 textLines，不靠 UXP 的 scrollHeight），提示词框一起改；剧本输入框最高 520px。剧情点文字框不再折叠。
 验证：面板 38/38，Chrome 模拟 500 / 760 宽三个框都不裁字。真实 Premiere 未执行。
 下一步：用户装 1.5.18 看这几个框是否全显示，再按下面 1.5.17 的测试项重新分析第 37、39 集。
@@ -120,7 +128,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.18 --no-share
+python release_ax.py 1.5.19 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell
