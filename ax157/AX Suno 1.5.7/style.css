@@ -217,3 +217,50 @@ button.chip { width: auto; min-height: 0; height: auto; padding: 4px 11px; margi
 button.chip.on { background: #262c52; border-color: #7b8cff; color: #e8ebff; }
 button.chip.none { opacity: 0.45; }
 .seg-tags { color: #aab4ff; }
+
+/* 选集 */
+.season { margin: 12px 12px 0; }
+.third { flex: 1 1 0; width: 0; margin: 0 6px 0 0; }
+.third-last { margin-right: 0; }
+.episodes { display: flex; flex-wrap: wrap; margin-top: 8px; max-height: 210px; overflow-y: auto; }
+button.episode {
+  flex: 0 0 auto; width: 88px; min-height: 0; height: auto; margin: 0 5px 5px 0; padding: 4px 7px;
+  background: #0d0e11; border-color: #2a2e36; border-radius: 7px; font-size: 11px; line-height: 1.35;
+}
+button.episode.done { border-color: #1f4a35; color: #6ee7a8; }
+button.episode.stale { border-color: #5a4320; color: #f0b45c; }
+button.episode.on { background: #1f2340; border-color: #7b8cff; color: #e8ebff; }
+
+/* 左剧本右配乐：每行一条，右边的竖线连成一条轨 */
+.tree { margin-top: 10px; max-height: 520px; overflow-y: auto; background: #0d0e11; border: 1px solid #22252b; border-radius: 10px; }
+.tree-row { display: flex; flex-direction: row; align-items: stretch; }
+.tree-no { flex: 0 0 auto; width: 26px; padding: 5px 4px 0 0; text-align: right; color: #4b5060; font-size: 10px; line-height: 16px; }
+.tree-text { flex: 1 1 auto; width: 0; padding: 4px 8px; border-bottom: 1px solid #16181d; font-size: 12px; line-height: 1.5; color: #dfe3ea; cursor: pointer; }
+.tree-text:hover { background: #15171b; }
+.tree-row.picked .tree-text { background: #1a1d36; }
+.tree-text.scene { color: #f0b45c; font-weight: 700; }
+.tree-text.action { color: #858b9a; }
+.tree-text.insert { color: #b79bf5; }
+.tree-text.speaker { padding-left: 18px; color: #9db4ff; font-weight: 700; }
+.tree-text.talk { padding-left: 18px; }
+.tree-who { color: #9db4ff; font-weight: 700; }
+.tree-side { flex: 0 0 auto; width: 46%; display: flex; flex-direction: row; align-items: stretch; border-left: 2px solid #3b4a8f; }
+.tree-rail { flex: 0 0 auto; width: 2px; margin-left: 11px; background: #22252b; }
+.tree-rail.live { background: #45c47c; }
+.tree-rail.silence, .tree-dot.silence { background: #7d8394; }
+.tree-rail.build, .tree-dot.build { background: #f0b45c; }
+.tree-rail.accent, .tree-dot.accent { background: #ef7d72; }
+.tree-rail.release, .tree-dot.release { background: #7b8cff; }
+.tree-cues { flex: 1 1 auto; width: 0; padding: 2px 6px 2px 0; }
+.tree-cue { display: flex; flex-direction: row; align-items: flex-start; padding: 2px 0; cursor: pointer; }
+.tree-dot { flex: 0 0 auto; width: 10px; height: 10px; margin: 3px 8px 0 -6px; border-radius: 5px; }
+.tree-dot, .tree-dot.underlay { background: #45c47c; }
+.tree-body { flex: 1 1 auto; width: 0; font-size: 11px; line-height: 1.45; color: #dfe3ea; }
+.tree-time { color: #aab0be; font-family: Consolas, "Microsoft YaHei UI", monospace; }
+.tree-music { color: #7d8394; }
+.tree-cue.picked .tree-body { padding: 3px 6px; background: #1a1d36; border-radius: 6px; }
+.tree-edit { padding: 4px 0 6px 10px; }
+.tree-edit input, .tree-edit textarea { width: 100%; margin: 0 0 4px; font-size: 11px; }
+.tree-edit textarea { min-height: 70px; }
+.tree-edit button, .tree-cues button { min-height: 24px; padding: 2px 9px; margin: 2px 6px 2px 0; font-size: 11px; }
+.tree-cues > button { margin-left: 8px; }

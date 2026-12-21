@@ -12,6 +12,8 @@ const { Batch, MAX_BATCH, parseIds, fileName } = require('./lib/batch.js');
 const { clock, makePrompt, srtTimes } = require('./lib/score.js');
 const { bridgeEstimate, bridgeEstimateText } = require('./lib/estimate.js');
 const { analyzeEpisode, srtLines } = require('./lib/analyze.js');
+const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
+const { scriptRows, cueRows, placeCues, putCue, readTime, stamp } = require('./lib/tree.js');
 const { timelineMark, timelineMusic, readSequence, tracks, playScore, putScore, importToEpisode, placeOnTrack, placeSegments } = require('./lib/premiere.js');
 const {
   MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
@@ -49,6 +51,7 @@ function showView(next) {
   // 设置页打开时按钮变成「完成」并高亮，再点回到上一个标签页
   byId('view-settings').textContent = next === 'settings' ? '完成' : '设置';
   byId('view-settings').className = next === 'settings' ? 'quiet active' : 'quiet';
+  byId('season').style.display = ['score', 'local'].includes(next) ? 'block' : 'none';
   byId('workspace').scrollTop = 0;
 }
 
@@ -92,6 +95,7 @@ function on(id, callback) {
       busy = false;
       if (button.className === `${before} working`) button.className = before;
       document.body.className = '';
+      keepEpisode();
       refresh();
     }
   });
@@ -255,6 +259,7 @@ function refresh() {
   byId('generate').disabled = busy || job?.status === 'generating';
   // 标签上直接看到候选进度，不用切过去
   byId('view-results').textContent = job?.status === 'generating' ? '候选落轨 …' : ready.length ? `候选落轨 · ${ready.length}` : '候选落轨';
+  renderTree();
 }
 
 async function showTracks() {
@@ -265,19 +270,22 @@ async function showTracks() {
   if (byId('local-track')) setOptions(byId('local-track'), options, '没有空音轨，请在 PR 加一条');
 }
 
+const SRT_HINT = '载入对白 SRT 后，时间更准，落轨时对白处自动压低配乐。';
+const SEASON_HINT = '载入整部剧本（Word / PDF / Final Draft / 文本），自动拆成每一集。切换时间线时按名字跳到对应的集。';
 async function syncSequence() {
   const current = await readSequence(ppro);
   if (!episode || current.id !== episode.id || Math.abs(current.duration - episode.duration) > 0.005) {
     if (episode) resetLocalAnalysis();
     dialogue = [];
     srtText = '';
-    byId('subtitles').textContent = '载入对白 SRT 后，落轨时对白处自动压低配乐。';
+    byId('subtitles').textContent = SRT_HINT;
     try { job = JSON.parse(localStorage.getItem(jobKey(current.id)) || 'null') ?? undefined; } catch { job = undefined; }
     // 时长变了，或是已去掉的平台留下的旧任务，都不接着用
     if (job && (job.provider || Math.abs(job.duration - current.duration) > 0.005)) job = undefined;
   }
   episode = current;
   byId('sequence').textContent = `${episode.name} · ${clock(episode.duration)} / ${episode.duration.toFixed(2)} 秒`;
+  await followSeason(current);
   await showTracks();
   refresh();
   if (job?.status === 'generating') schedulePoll();
@@ -317,6 +325,362 @@ function schedulePoll() {
 // ---------- 配乐方案 ----------
 on('read-sequence', async () => { await syncSequence(); notice(byId('track').value ? '已读取序列和空音轨。' : '已读取序列，请在 PR 里加一条空的 MX 轨再刷新。'); });
 
+// ---------- 全集剧本：拆成每集一段，切换时间线时按名字跳集，每集的方案分开存 ----------
+let season;            // { project, file, current, seqs: { 序列 id: 集号 }, episodes: [{ key, title, text, brief, cues, prompt, marks, srt… }], books }
+let followedSeq = '';  // 上次按时间线跳集时的序列
+let seasonOpen = false;
+const seasonTimers = new Map();
+const chosen = () => season?.episodes.find((item) => item.key === season.current);
+const hasEpisode = (key) => Boolean(key) && Boolean(season?.episodes.some((item) => item.key === key));
+const seasonFile = (project) => `season-${project.replace(/[^\w-]/g, '')}.json`;
+const projectOf = (id) => id.split('/')[0];
+
+function saveSeason() {
+  const kept = season;
+  if (!kept?.project) return;
+  clearTimeout(seasonTimers.get(kept.project));
+  seasonTimers.set(kept.project, setTimeout(async () => {
+    try {
+      const data = await fs.getDataFolder();
+      const file = await data.createFile(seasonFile(kept.project), { overwrite: true });
+      await file.write(JSON.stringify(kept), { format: storage.formats.utf8 });
+    } catch (error) { notice(`这一集的方案没存上：${friendly(error)}`, true); }
+  }, 600));
+}
+
+// 把界面上的内容记回当前这一集
+function keepEpisode() {
+  const item = chosen();
+  if (!item) return;
+  const text = byId('synopsis').value;
+  const next = { brief: byId('brief').value, cues: byId('cues').value, prompt: byId('prompt').value, marks: cueMarks };
+  if (text !== item.text) Object.assign(next, { source: item.source ?? item.text, text, stale: Boolean(item.cues || item.prompt) });
+  if (Object.keys(next).every((key) => item[key] === next[key])) return;
+  Object.assign(item, next);
+  saveSeason();
+  renderSeason();
+}
+
+function clearPlan() {
+  for (const id of ['brief', 'cues', 'prompt']) byId(id).value = '';
+  cueMarks = {};
+}
+
+function renderSeason() {
+  const item = chosen();
+  byId('season-title').textContent = item ? item.title : '全集剧本';
+  byId('season-load').textContent = season ? '换剧本' : '载入剧本';
+  byId('season-nav').style.display = season ? 'flex' : 'none';
+  const list = byId('season-list');
+  list.textContent = '';
+  if (!season) {
+    byId('season-info').textContent = SEASON_HINT;
+    list.style.display = 'none';
+    return;
+  }
+  const done = season.episodes.filter((entry) => entry.cues).length;
+  const named = episode ? episodeOfName(episode.name) : '';
+  byId('season-info').textContent = `${season.file} · ${season.episodes.length} 集，已分析 ${done} 集`
+    + (item && named && named !== item.key ? `。注意：当前时间线是第 ${named} 集` : '')
+    + (item?.stale ? '。这一集剧本改过，建议重新分析' : '');
+  const open = seasonOpen || !item;
+  byId('season-pick').textContent = open && item ? '收起' : '选择集数';
+  list.style.display = open ? 'flex' : 'none';
+  if (!open) return;
+  for (const entry of season.episodes) {
+    const button = document.createElement('button');
+    button.className = `episode${entry.stale ? ' stale' : entry.cues ? ' done' : ''}${entry === item ? ' on' : ''}`;
+    button.textContent = `第 ${entry.key} 集${entry.stale ? ' 改过' : entry.cues ? ' ✓' : ''}`;
+    button.title = entry.title;
+    button.addEventListener('click', () => {
+      if (busy) return;
+      seasonOpen = false;
+      pickEpisode(entry.key);
+    });
+    list.append(button);
+  }
+}
+
+function pickEpisode(key) {
+  if (!hasEpisode(key)) return;
+  const first = !season.current;
+  keepEpisode();
+  season.current = key;
+  const item = chosen();
+  // 第一次选集时，界面上已经写好的方案归到这一集，不清掉
+  if (!first || item.cues || item.brief || item.prompt) {
+    for (const id of ['brief', 'cues', 'prompt']) byId(id).value = item[id] ?? '';
+    cueMarks = item.marks ?? {};
+  }
+  pickedCue = null;
+  pickedRow = null;
+  editingScript = false;
+  showScript(item.text);
+  if (item.srt && episode?.id === item.srtOf) {
+    srtText = item.srt;
+    dialogue = srtTimes(item.srt, episode.duration);
+    byId('subtitles').textContent = `已读 ${item.srtName}：${dialogue.length} 段对白`;
+  } else if (!first) {
+    srtText = '';
+    dialogue = [];
+    byId('subtitles').textContent = SRT_HINT;
+  }
+  saveSeason();
+  renderSeason();
+  refresh();
+}
+
+// 「配乐方案」和「本地库」两页用同一份本集剧本
+function showScript(text) {
+  byId('synopsis').value = text;
+  if (byId('local-script').value === text) return;
+  byId('local-script').value = text;
+  resetLocalAnalysis();
+}
+
+// 时间线换了就跳到对应的集：以前分析过的认得，没分析过的看名字；都对不上就不动
+async function followSeason(current) {
+  const project = projectOf(current.id);
+  if (season?.project !== project) {
+    let stored;
+    try {
+      const data = await fs.getDataFolder();
+      stored = JSON.parse(await (await data.getEntry(seasonFile(project))).read({ format: storage.formats.utf8 }));
+    } catch { /* 这个工程还没载入过剧本 */ }
+    if (!stored?.episodes) stored = undefined;
+    followedSeq = '';
+    if (season && !season.project) {
+      // 没打开序列时先载入的剧本，归到第一个打开的工程
+      season.project = project;
+      if (stored) season.books = { ...stored.books, [stored.file]: { episodes: stored.episodes, seqs: stored.seqs }, ...season.books };
+      saveSeason();
+    } else {
+      keepEpisode();
+      if (chosen()) { clearPlan(); showScript(''); }
+      season = stored;
+      if (season) { const key = season.current; season.current = ''; pickEpisode(key); }
+    }
+  }
+  if (season && followedSeq !== current.id) {
+    followedSeq = current.id;
+    const key = season.seqs[current.id] || episodeOfName(current.name);
+    if (hasEpisode(key)) pickEpisode(key);
+  }
+  renderSeason();
+}
+
+// 文字里有两集以上就当整部剧本用，返回 true
+function useSeason(text, file) {
+  const fresh = splitSeason(text);
+  if (fresh.length < 2) return false;
+  const old = season;
+  if (chosen()) { byId('synopsis').value = chosen().text; keepEpisode(); clearPlan(); }
+  const books = { ...old?.books };
+  // 同一部剧的新版本接着用原来的分析；别的剧另存，换回来还在
+  const same = old && (old.file === file || sameShow(old.episodes, fresh));
+  if (old && !same) books[old.file] = { episodes: old.episodes, seqs: old.seqs };
+  const base = same ? old : books[file] && sameShow(books[file].episodes, fresh) ? books[file] : undefined;
+  if (base) delete books[file];
+  season = {
+    project: episode ? projectOf(episode.id) : '', file, current: '',
+    seqs: { ...base?.seqs }, episodes: carryOver(base?.episodes, fresh), books,
+  };
+  const target = [same && old.current, episode && season.seqs[episode.id], episode && episodeOfName(episode.name)].find(hasEpisode);
+  if (target) pickEpisode(target); else { showScript(''); saveSeason(); renderSeason(); refresh(); }
+  notice(`剧本拆成 ${season.episodes.length} 集。${target ? `已选「${chosen().title}」，点「分析本集」就行。` : '选一集开始。'}`);
+  return true;
+}
+
+on('season-load', async () => {
+  const file = await fs.getFileForOpening({ types: ['docx', 'pdf', 'fdx', 'txt', 'md'] });
+  if (!file) return;
+  notice('正在读剧本…');
+  let reply;
+  try { reply = await libraryServer.readScript(file.nativePath); } catch (error) {
+    if (!(await libraryServer.health())) throw new Error('读剧本要用曲库后台，请先打开 AX曲库后台。');
+    throw error;
+  }
+  if (useSeason(reply.text, file.name)) return;
+  if (season) throw new Error('没找到分集标题（第1集、EP01、EPISODE 1），剧本没有换。');
+  showScript(reply.text.trim());
+  notice('没找到分集标题（第1集、EP01、EPISODE 1），已整篇当作本集剧本。');
+});
+on('season-pick', async () => { seasonOpen = !seasonOpen; renderSeason(); });
+const stepEpisode = (step) => async () => {
+  const at = season.episodes.findIndex((entry) => entry.key === season.current);
+  const next = season.episodes[at < 0 ? 0 : at + step];
+  if (next) pickEpisode(next.key); else notice(step > 0 ? '已经是最后一集。' : '已经是第一集。');
+};
+on('season-prev', stepEpisode(-1));
+on('season-next', stepEpisode(1));
+
+// 载入过剧本后，每 3 秒看一眼当前时间线；只有认得是哪一集才跟过去
+setInterval(async () => {
+  if (!season || busy || !episode) return;
+  try {
+    const current = await readSequence(ppro);
+    if (busy || current.id === episode.id || projectOf(current.id) !== season.project) return;
+    const key = season.seqs[current.id] || episodeOfName(current.name);
+    if (!hasEpisode(key)) return;
+    await syncSequence();
+    notice(`时间线「${current.name}」是第 ${key} 集，已切过去。`);
+  } catch { /* 没有打开序列 */ }
+}, 3000);
+
+// ---------- 左右对照图：左边剧本，右边配乐拐点 ----------
+let cueMarks = {};     // 拐点文字 → { line, kind }
+let pickedCue = null;  // 选中的拐点（「配乐拐点」文字的行号）
+let pickedRow = null;  // 选中的剧本行
+let editingScript = false;
+let treeSeen = '';
+
+function treeRows() {
+  const rows = scriptRows(byId('synopsis').value);
+  if (rows.length || !srtText || !episode) return rows;
+  return srtLines(srtText, episode.duration).map((line) => ({ type: 'talk', who: stamp(line.start), text: line.text, start: line.start }));
+}
+
+function part(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function renderTree() {
+  const seen = JSON.stringify([byId('synopsis').value, byId('cues').value, srtText, cueMarks, pickedCue, pickedRow, editingScript, episode?.id, episode?.duration]);
+  if (seen === treeSeen) return;
+  treeSeen = seen;
+  const rows = treeRows();
+  const show = rows.length > 0 && !editingScript;
+  const box = byId('tree');
+  byId('synopsis-field').style.display = show ? 'none' : 'block';
+  byId('edit-script').textContent = show ? '编辑剧本' : '看对照图';
+  byId('edit-script').style.display = rows.length ? 'block' : 'none';
+  box.style.display = show ? 'block' : 'none';
+  const cues = placeCues(cueRows(byId('cues').value), rows, cueMarks, episode?.duration);
+  byId('tree-hint').textContent = !show ? '' : !cues.length ? '点「分析本集」，右边会出现配乐拐点；也可以点一行剧本自己加。'
+    : `${cues.length} 个拐点。点拐点可以改；选中拐点后再点剧本行，就挪到那一行。${cues.some((cue) => cue.guess) ? '有的位置是按时间估的。' : ''}`;
+  if (!show) return;
+  const top = box.scrollTop;
+  box.textContent = '';
+  let rail = '';     // 当前竖线的样子，一直连到下一个拐点
+  rows.forEach((row, index) => {
+    const line = part('div', `tree-row${pickedRow === index ? ' picked' : ''}`);
+    const text = part('div', `tree-text ${row.type}`);
+    if (row.who) text.append(part('span', 'tree-who', `${row.who}  `));
+    text.append(part('span', '', row.text));
+    text.addEventListener('click', () => pickRow(index, cues));
+    const here = cues.filter((cue) => cue.row === index);
+    const list = part('div', 'tree-cues');
+    for (const cue of here) { drawCue(list, cue); rail = ` live ${cue.kind}`; }
+    if (pickedRow === index) {
+      const add = part('button', '', '＋ 加拐点');
+      add.addEventListener('click', () => addCue(index, cues));
+      list.append(add);
+    }
+    const side = part('div', 'tree-side');
+    side.append(part('div', `tree-rail${rail}`), list);
+    line.append(part('div', 'tree-no', String(index + 1)), text, side);
+    box.append(line);
+  });
+  box.scrollTop = top;
+}
+
+function drawCue(list, cue) {
+  const [what, music] = cue.text.split(' — ');
+  const picked = pickedCue === cue.at;
+  const node = part('div', `tree-cue${picked ? ' picked' : ''}`);
+  const body = part('div', 'tree-body');
+  body.append(part('div', 'tree-time', `${stamp(cue.time)}  ${KIND_LABEL[cue.kind] ?? ''}`), part('div', '', what));
+  if (music) body.append(part('div', 'tree-music', music));
+  node.append(part('div', `tree-dot ${cue.kind}`), body);
+  node.addEventListener('click', () => {
+    if (busy) return;
+    pickedCue = picked ? null : cue.at;
+    pickedRow = null;
+    renderTree();
+  });
+  list.append(node);
+  if (!picked) return;
+  const edit = part('div', 'tree-edit');
+  const time = part('input');
+  time.type = 'text';
+  time.value = stamp(cue.time);
+  const text = part('textarea');
+  text.value = cue.text;
+  const save = part('button', '', '保存');
+  save.addEventListener('click', () => {
+    const at = readTime(time.value);
+    if (!Number.isFinite(at) || (episode && at >= episode.duration)) { notice('时间写成 00:31 或 31.5，不能超过序列长度。', true); return; }
+    if (!text.value.trim()) { notice('写一句这里发生什么、音乐怎么变。', true); return; }
+    changeCue(cue, at, text.value.replace(/\s+/g, ' ').trim());
+  });
+  const drop = part('button', '', '删除');
+  drop.addEventListener('click', () => changeCue(cue, 0, ''));
+  edit.append(time, text, save, drop);
+  list.append(edit);
+}
+
+function changeCue(cue, time, text) {
+  if (busy) return;
+  if (text) cueMarks = { ...cueMarks, [text]: { line: cue.row, kind: cue.kind } };
+  byId('cues').value = putCue(byId('cues').value, cue.at, time, text);
+  cuesChanged(text ? '拐点已改。' : '拐点已删。');
+}
+
+function addCue(index, cues) {
+  if (busy) return;
+  const before = cues.filter((cue) => cue.row <= index).pop()?.time ?? 0;
+  const after = cues.find((cue) => cue.row > index)?.time ?? episode?.duration ?? before + 20;
+  let count = cues.length + 1;
+  while (cues.some((cue) => cue.text === `新拐点 ${count}`)) count++;
+  const text = `新拐点 ${count}`;
+  cueMarks = { ...cueMarks, [text]: { line: index, kind: '' } };
+  byId('cues').value = putCue(byId('cues').value, undefined, cues.length ? Math.round((before + after) * 5) / 10 : 0, text);
+  cuesChanged('加了一个拐点，写上时间和音乐变化。', cueRows(byId('cues').value).find((cue) => cue.text === text)?.at);
+}
+
+function pickRow(index, cues) {
+  if (busy) return;
+  const cue = pickedCue !== null && cues.find((item) => item.at === pickedCue);
+  if (!cue) {
+    pickedRow = pickedRow === index ? null : index;
+    renderTree();
+    return;
+  }
+  if (treeRows()[0]?.start !== undefined) { notice('只有字幕时按时间排，改时间就会移动。'); return; }
+  cueMarks = { ...cueMarks, [cue.text]: { line: index, kind: cue.kind } };
+  cuesChanged(`拐点已挪到第 ${index + 1} 行，时间没变。`);
+}
+
+function cuesChanged(message, next = null) {
+  pickedCue = next;
+  pickedRow = null;
+  if (byId('local-source').value === 'cues') resetLocalAnalysis();
+  keepEpisode();
+  renderTree();
+  notice(`${message}改完点「用方案编写提示词」更新提示词。`);
+}
+
+on('edit-script', async () => { editingScript = !editingScript; });
+on('cues-text', async () => {
+  const hidden = byId('cues-field').style.display === 'none';
+  byId('cues-field').style.display = hidden ? 'block' : 'none';
+  byId('cues-text').textContent = hidden ? '收起拐点文字版' : '展开拐点文字版';
+});
+byId('synopsis').addEventListener('input', () => {
+  editingScript = true;   // 打字时别切走输入框
+  const text = byId('synopsis').value;
+  if (useSeason(text, '粘贴的剧本')) return;
+  if (chosen()) showScript(text);
+  keepEpisode();
+  renderTree();
+});
+for (const id of ['brief', 'cues', 'prompt']) {
+  byId(id).addEventListener('input', () => { pickedCue = null; keepEpisode(); renderTree(); });
+}
+
 on('write-prompt', async () => {
   const current = await currentEpisode();
   byId('prompt').value = makePrompt(current.duration, byId('brief').value, byId('cues').value);
@@ -330,6 +694,7 @@ on('srt', async () => {
   const text = await file.read({ format: storage.formats.utf8 });
   dialogue = srtTimes(text, current.duration);
   srtText = text;
+  if (chosen()) { Object.assign(chosen(), { srt: text, srtName: file.name, srtOf: current.id }); saveSeason(); }
   if (['srt', 'auto'].includes(byId('local-source').value)) resetLocalAnalysis();
   byId('subtitles').textContent = `已读 ${file.name}：${dialogue.length} 段对白`;
 });
@@ -363,7 +728,7 @@ on('generate', async () => {
 async function showLlm() {
   const status = await libraryServer.llm();
   byId('llm-status').textContent = status ? `剧情分析：${status.message}` : '剧情分析：打开曲库后台后可用。';
-  byId('analyze').textContent = `分析本集，自动写方案${status?.ready ? `（${status.label}）` : ''}`;
+  byId('analyze').textContent = `分析本集${status?.ready ? `（${status.label}）` : ''}`;
   return status;
 }
 
@@ -387,6 +752,11 @@ on('analyze', async () => {
   byId('brief').value = result.brief;
   byId('cues').value = result.cues;
   byId('prompt').value = result.prompt;
+  cueMarks = result.marks;
+  pickedCue = null;
+  pickedRow = null;
+  editingScript = false;
+  if (chosen()) { chosen().stale = false; season.seqs[current.id] = season.current; }
   const review = result.plan.cues.filter((cue) => cue.confidence === 'review').length;
   notice(`分析完成：${result.plan.cues.length} 个拐点（时间线时间）${review ? `，${review} 个待确认` : ''}。提示词已写好，看一眼再点生成。`);
 });
@@ -1566,7 +1936,12 @@ function resetLocalAnalysis() {
 }
 
 byId('local-track').addEventListener('change', cancelLocalConfirm);
-byId('local-script').addEventListener('input', resetLocalAnalysis);
+byId('local-script').addEventListener('input', () => {
+  const text = byId('local-script').value;
+  if (useSeason(text, '粘贴的剧本')) return;
+  if (chosen()) { byId('synopsis').value = text; keepEpisode(); renderTree(); }
+  resetLocalAnalysis();
+});
 byId('cues').addEventListener('input', () => {
   if (byId('local-source').value === 'cues') resetLocalAnalysis();
 });

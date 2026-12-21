@@ -11,7 +11,7 @@ function part(a,b) {
   return src.slice(start,end);
 }
 const html = readFileSync('app.html','utf8') + '<script>' + [
-  "const byId=id=>document.getElementById(id), on=(id,fn)=>byId(id).onclick=fn, clock=String, notice=()=>{}, backend={online:false};",
+  "const byId=id=>document.getElementById(id), on=(id,fn)=>byId(id).onclick=fn, clock=String, notice=()=>{}, useSeason=()=>false, chosen=()=>undefined, backend={online:false};",
   part('const placeText =','const readBackendUrl'),
   part('function syncLocalButtons()', '// 递归扫描'),
   part('function renderSegments()', 'async function libraryTracksForFilter'),

@@ -1,7 +1,7 @@
 {
   "name": "AX Suno 配乐",
-  "version": "1.5.14",
-  "shell": 8,
+  "version": "1.5.15",
+  "shell": 9,
   "html": "app.html",
   "css": [
     "style.css"
@@ -9,6 +9,8 @@
   "modules": [
     "lib/util.js",
     "lib/score.js",
+    "lib/season.js",
+    "lib/tree.js",
     "lib/analyze.js",
     "lib/batch.js",
     "lib/bridge.js",

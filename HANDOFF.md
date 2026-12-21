@@ -1,7 +1,15 @@
-# AX Suno 配乐 · 交接文档（1.5.14，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.15，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.14-Windows（安装包）.zip，内含后台 2.4.0；面板和后台必须一起换。外壳 8，退出 PR 重装，不能热更新。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.15-Windows（安装包）.zip，内含后台 2.5.0；面板和后台必须一起换。外壳 9，退出 PR 重装，不能热更新。未复制共享盘。
+按用户要求参照 ScriptSync 1.5.13 做分集：载入整部剧本自动拆成每集，切换时间线按名字跳集（EP12 / 第12集 / E12），每集的方案分开存在面板数据目录 `season-<工程>.json`；「自动分析本集」和「配乐方案」并成左右对照图，左边剧本逐行，右边拐点用竖线连着挂在对应的行。
+实现：`src/script.rs` 只取正文（docx / pdf / fdx / 文本，GB18030 也行）；`lib/season.js` 拆集和换新版剧本；`lib/tree.js` 剧本分行、拐点定位。拐点仍以「配乐拐点」文字为准（提示词和本地库都读它），行号和类型另存在 marks，按拐点文字对应；模型分析时给剧本编号，返回 line。
+验证：`python tests/script-flow.py` 7 项（含真实 PDF），`tests/season.test.mjs` 6 项，面板 36/36，Rust 14/14，其余联动测试通过；整面板 Chrome 模拟载入、跟随、改拐点、换剧本再换回无报错；真实本机 GPT 的 10 个拐点都落在正确的行。真实 Premiere 里的界面和跳集未执行；没用真实剧本文件试过。
+限制：Word 里用自动编号写的「第N集」读不到；没有对白 SRT 时拐点时间是模型估的。
+下一步：用户装 1.5.15，载入一部真实剧本，切到带集号的时间线看是否跳集，点「分析本集」看右边拐点。
+
+### 1.5.14 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.14-Windows（安装包）.zip，内含后台 2.4.0；面板和后台必须一起换。外壳 8，退出 PR 重装，不能热更新。未复制共享盘。
 按用户要求：时间线上的音乐自动进后台「全部曲目」并分类；面板去掉「生成平台」和苏诺之音（`lib/sunocn.js` 已删，Git 里有）；剧情分析模型改在后台设置，GPT 自动用本机已登录的账号。
 实现：面板每 8 秒比较各音轨片段数，有变化才读路径（`premiere.js` 的 `timelineMusic`）：MX / BGM / 音乐 / 配乐轨全收，DX / SFX 等不看，其他轨只收「04 音乐」素材箱和 Suno 文件；送后台 `/timeline`，曲库外的文件目录只标「时间线」，不让工程目录名影响分类。`src/llm.rs`：没填 Key 就调用本机 Codex 命令行（只读、空目录、不带用户配置），不读它的登录文件；面板走 `/llm/ask` 提交再轮询 `/llm/result`。
 验证：`python tests/timeline-flow.py` 17 项（假 Codex），面板 30/30，Rust 13/13，其余联动测试通过，整面板 Chrome 模拟无报错；真实本机 GPT 跑通整集分析（41 秒）和剧本分段（15 秒）。真实 Premiere 时间线读取未执行。
@@ -92,7 +100,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.14 --no-share
+python release_ax.py 1.5.15 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell

@@ -2,9 +2,11 @@
 // 模型由曲库后台统一设置和调用（本机已登录的 GPT、OpenAI 或 DeepSeek），这里只管拼提问、校验结果。
 'use strict';
 const { compilePlan, clock } = require('./score.js');
+const { scriptRows } = require('./tree.js');
 
 const KINDS = ['underlay', 'build', 'accent', 'silence', 'release'];
 const MAX_SRT_CHARS = 14000;
+const MAX_SCRIPT_CHARS = 16000;
 
 const stamp = (seconds) => { const tenths = Math.round(seconds * 10); return `${clock(tenths / 10)}.${tenths % 10}`; };
 
@@ -45,6 +47,11 @@ function transcript(lines) {
   return out;
 }
 
+// 行号和面板左边那一列一致
+function numbered(script) {
+  return scriptRows(script).map((row, i) => `${i + 1}| ${row.who ? `${row.who}：` : ''}${row.text}`).join('\n').slice(0, MAX_SCRIPT_CHARS);
+}
+
 function messages({ duration, name, lines, synopsis }) {
   const system = [
     '你是短剧配乐导演。根据本集对白和剧情，规划一条贯穿全集的纯音乐配乐。',
@@ -52,13 +59,14 @@ function messages({ duration, name, lines, synopsis }) {
     '只输出一个 JSON 对象，不要任何其他文字，格式：',
     '{"brief":"中文 2–4 句：本集剧情走向和整体音乐方向",',
     ' "style":"English, one sentence: genre, instrumentation, tempo/feel, overall arc",',
-    ' "cues":[{"time":秒数(数字),"kind":"underlay|build|accent|silence|release","event":"中文：这一刻发生了什么","emotion":"中文：情绪","music":"English: what the music does here","confidence":"sure|review"}]}',
+    ' "cues":[{"time":秒数(数字),"line":剧本行号(整数),"kind":"underlay|build|accent|silence|release","event":"中文：这一刻发生了什么","emotion":"中文：情绪","music":"English: what the music does here","confidence":"sure|review"}]}',
     '要求：cues 4–12 个，按时间排序，第一个 time 为 0；拐点放在剧情真正转折处（揭露、冲突、反转、情绪落点、结尾），对白密集处用 underlay 并保持克制；',
+    '剧本每行前面有行号，line 写这个拐点从哪一行开始，随时间递增；没有剧本就不写 line；',
     '不确定的拐点 confidence 写 review；不要人声和歌词。',
   ].join('\n');
   const user = [
     `序列：${name || '本集'}，总长 ${duration.toFixed(1)} 秒（${clock(duration)}）。`,
-    synopsis ? `剧本 / 梗概：\n${String(synopsis).trim().slice(0, 6000)}` : '剧本 / 梗概：（未提供）',
+    synopsis ? `剧本 / 梗概（行号| 内容）：\n${numbered(synopsis)}` : '剧本 / 梗概：（未提供）',
     lines.length ? `对白字幕（时间线时间）：\n${transcript(lines)}` : '对白字幕：（未提供）',
   ].join('\n\n');
   return [{ role: 'system', content: system }, { role: 'user', content: user }];
@@ -89,13 +97,14 @@ function normalize(plan, duration) {
     time = Math.min(Math.max(0, time), Math.max(0, duration - 0.5));
     const music = clean(cue.music, 220);
     if (!music) continue;
-    cues.push({ time, kind: KINDS.includes(cue.kind) ? cue.kind : 'underlay', music, event: clean(cue.event, 80) || '—', emotion: clean(cue.emotion, 40) || '—',
+    const line = Number.isInteger(cue.line) && cue.line > 0 ? cue.line - 1 : undefined;
+    cues.push({ time, line, kind: KINDS.includes(cue.kind) ? cue.kind : 'underlay', music, event: clean(cue.event, 80) || '—', emotion: clean(cue.emotion, 40) || '—',
       confidence: cue.confidence === 'review' ? 'review' : 'sure' });
   }
   cues.sort((a, b) => a.time - b.time);
   const unique = cues.filter((cue, i) => i === 0 || cue.time - cues[i - 1].time >= 1).slice(0, 12);
   if (!style || !unique.length) throw new Error('分析结果缺少风格或拐点，请再点一次分析。');
-  if (unique[0].time > 0.5) unique.unshift({ ...unique[0], time: 0, kind: 'underlay', event: '开场', confidence: 'review' });
+  if (unique[0].time > 0.5) unique.unshift({ ...unique[0], time: 0, kind: 'underlay', line: 0, event: '开场', confidence: 'review' });
   return { style, brief, cues: unique };
 }
 
@@ -107,9 +116,11 @@ async function analyzeEpisode({ ask, duration, name, srt, synopsis }) {
   if (!lines.length && !String(synopsis ?? '').trim()) throw new Error('请先载入对白 SRT，或粘贴本集剧本 / 梗概。');
   const plan = normalize(parsePlan(await ask(messages({ duration, name, lines, synopsis }), 0.4)), duration);
   const { prompt } = compilePlan(duration, plan);
-  const cues = plan.cues.map((cue) => `${stamp(cue.time)} ${cue.event} · ${cue.emotion}${cue.confidence === 'review' ? '（待确认）' : ''} — ${cue.music}`).join('\n');
+  const label = (cue) => `${cue.event} · ${cue.emotion}${cue.confidence === 'review' ? '（待确认）' : ''} — ${cue.music}`;
+  const cues = plan.cues.map((cue) => `${stamp(cue.time)} ${label(cue)}`).join('\n');
+  const marks = Object.fromEntries(plan.cues.map((cue) => [label(cue), { line: cue.line, kind: cue.kind }]));   // 左右对照图用
   const brief = [plan.brief, `风格：${plan.style}`].filter(Boolean).join('\n');
-  return { brief, cues, prompt, plan, lines: lines.length };
+  return { brief, cues, prompt, plan, marks, lines: lines.length };
 }
 
 module.exports = { analyzeEpisode, srtLines, normalize, parsePlan };

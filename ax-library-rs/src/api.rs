@@ -196,6 +196,7 @@ impl App {
             }
             "/llm/result" => crate::llm::result(body["id"].as_str().unwrap_or("")),
             "/llm/check" => Ok(self.store.llm_status(true)),
+            "/script" => crate::script::read(body["path"].as_str().unwrap_or("")),
             "/timeline" => self.store.add_timeline(body["items"].as_array().map(Vec::as_slice).unwrap_or(&[])),
             "/songs/drop-prompt" => { self.store.drop_prompt(body["id"].as_str().unwrap_or(""))?; Ok(json!({"ok": true})) }
             "/songs/file" => Ok(json!({"ok": true, "added": self.store.add_song_file(body["path"].as_str().unwrap_or(""))?})),
@@ -283,9 +284,9 @@ impl App {
             if (path.starts_with("/bridge/") || path.starts_with("/suno/") || path.starts_with("/llm/")) && !(local && (from_page || ((mcp || path == "/bridge/renew" || path == "/llm/ask" || path == "/llm/result") && head("X-AX-Panel").is_some()))) {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作。"}));
             }
-            // 能把曲库外的文件记进来，只认面板
-            if path == "/timeline" && !(local && head("X-AX-Panel").is_some()) {
-                return respond_json(request, 403, &json!({"ok": false, "error": "只能从 Premiere 面板收录。"}));
+            // 能读曲库外的文件，只认面板
+            if (path == "/timeline" || path == "/script") && !(local && head("X-AX-Panel").is_some()) {
+                return respond_json(request, 403, &json!({"ok": false, "error": "只能从 Premiere 面板操作。"}));
             }
             if mcp {
                 let reply = self.suno.forward(&raw, head("MCP-Session-Id"), head("MCP-Protocol-Version"));

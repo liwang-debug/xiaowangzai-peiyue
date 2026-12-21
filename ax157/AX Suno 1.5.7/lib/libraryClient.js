@@ -88,6 +88,14 @@ class LibraryClient {
   // 时间线上的音乐入库并分类。items: [{ path, id? }] → { added:[{name,tags}], updated }
   async addTimeline(items) { return this._post('/timeline', { items }, { 'X-AX-Panel': '1' }); }
 
+  // 让后台读剧本文件的正文 { name, text }（Word / PDF / Final Draft / 文本）
+  async readScript(path) {
+    try { return await this._post('/script', { path }, { 'X-AX-Panel': '1' }); } catch (error) {
+      if (/没有这个接口/.test(error.message)) throw new Error('后台版本太旧，请换成新包里的 AX曲库后台.exe。');
+      throw error;
+    }
+  }
+
   async stats() {
     try { return await this._get('/stats'); } catch { return null; }
   }
