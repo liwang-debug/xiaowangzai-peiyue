@@ -99,7 +99,7 @@ async function workflow(server, tracks) {
   byId('local-source').value='script';
   byId('local-track').value='0';
   byId('local-script').value='00:00 温暖\n00:08 留白\n00:13 反击英雄\n00:37 悲伤';
-  const ctx={...local, ...premiere, ppro, byId, document:{createElement:node}, setTimeout,clearTimeout,
+  const ctx={...local, ...premiere, ppro, byId, textOf:id=>byId(id).value ?? '', document:{createElement:node}, setTimeout,clearTimeout,
     on:(id,fn)=>{handlers[id]=fn;}, currentEpisode:()=>premiere.readSequence(ppro),
     showLlm:async()=>null, store:{get:async()=>null}, notice(){}, clock:String, trackLabels:new Map(),
     backend:{online:Boolean(server),tracks:tracks.length}, backendDuration:0, libraryServer:server,

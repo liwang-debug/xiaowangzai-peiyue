@@ -26,6 +26,8 @@ const Hot = require('./lib/hot.js');
 const fs = storage.localFileSystem;
 const binary = storage.formats.binary;
 const byId = (id) => document.getElementById(id);
+// Premiere 里空的文字框读出来是 null（浏览器里是空文字），读文字一律走这里
+const textOf = (id) => byId(id).value ?? '';
 const canDragToTimeline = Number.parseInt(host?.version, 10) >= 27;
 
 const suno = new Suno({ fetch: (...args) => fetch(...args), backend: () => libraryServer });
@@ -91,8 +93,8 @@ function on(id, callback) {
     const before = button.className;
     button.className = `${before} working`;
     document.body.className = 'busy';
-    refresh();
-    try { await callback(); } catch (error) { notice(friendly(error), true); } finally {
+    // 刷新也放进 try：界面哪里出错都不能让按钮从此点不动
+    try { refresh(); await callback(); } catch (error) { notice(friendly(error), true); } finally {
       busy = false;
       if (button.className === `${before} working`) button.className = before;
       document.body.className = '';
@@ -372,8 +374,8 @@ function saveSeason() {
 function keepEpisode() {
   const item = chosen();
   if (!item) return;
-  const text = byId('synopsis').value;
-  const next = { brief: byId('brief').value, cues: byId('cues').value, prompt: byId('prompt').value, marks: cueMarks, pieces };
+  const text = textOf('synopsis');
+  const next = { brief: textOf('brief'), cues: textOf('cues'), prompt: textOf('prompt'), marks: cueMarks, pieces };
   if (text !== item.text) Object.assign(next, { source: item.source ?? item.text, text, stale: Boolean(item.cues || item.prompt) });
   if (Object.keys(next).every((key) => item[key] === next[key])) return;
   Object.assign(item, next);
@@ -428,6 +430,8 @@ function pickEpisode(key) {
   keepEpisode();
   season.current = key;
   const item = chosen();
+  // 剧本被清空过的集，切回来时用载入时的原文补上
+  if (!item.text && item.source) Object.assign(item, { text: item.source, source: undefined, stale: false });
   // 第一次选集时，界面上已经写好的方案归到这一集，不清掉
   if (!first || item.cues || item.brief || item.prompt) {
     for (const id of ['brief', 'cues', 'prompt']) byId(id).value = item[id] ?? '';
@@ -455,7 +459,7 @@ function pickEpisode(key) {
 // 「配乐方案」和「本地库」两页用同一份本集剧本
 function showScript(text) {
   byId('synopsis').value = text;
-  if (byId('local-script').value === text) return;
+  if (textOf('local-script') === text) return;
   byId('local-script').value = text;
   resetLocalAnalysis();
 }
@@ -557,7 +561,7 @@ let editingScript = false;
 let treeSeen = '';
 
 function treeRows() {
-  const rows = scriptRows(byId('synopsis').value);
+  const rows = scriptRows(textOf('synopsis'));
   if (rows.length || !srtText || !episode) return rows;
   return srtLines(srtText, episode.duration).map((line) => ({ type: 'talk', who: stamp(line.start), text: line.text, start: line.start }));
 }
@@ -599,11 +603,12 @@ function showFull(id) {
     });
     node.parentNode.insertBefore(full, node);
   }
-  const open = typing === id || !node.value.trim();   // 空的直接给输入框，能看到提示
-  if (!open && full.shown !== node.value) {
-    full.shown = node.value;
+  const text = node.value ?? '';
+  const open = typing === id || !text.trim();   // 空的直接给输入框，能看到提示
+  if (!open && full.shown !== text) {
+    full.shown = text;
     while (full.firstChild) full.removeChild(full.firstChild);
-    for (const line of node.value.split('\n')) full.append(part('div', 'full-line', line || ' '));
+    for (const line of text.split('\n')) full.append(part('div', 'full-line', line || ' '));
   }
   const want = open ? 'none' : 'block';
   if (full.style.display !== want) full.style.display = want;
@@ -628,7 +633,7 @@ setInterval(fitTexts, 800);   // 面板拉宽拉窄、程序写入文字都会�
 
 function renderTree() {
   fitTexts();
-  const seen = JSON.stringify([byId('synopsis').value, byId('cues').value, srtText, cueMarks, pickedCue, pickedRow, editingScript, episode?.id, episode?.duration]);
+  const seen = JSON.stringify([textOf('synopsis'), textOf('cues'), srtText, cueMarks, pickedCue, pickedRow, editingScript, episode?.id, episode?.duration]);
   if (seen === treeSeen) return;
   treeSeen = seen;
   const rows = treeRows();
@@ -638,7 +643,7 @@ function renderTree() {
   byId('edit-script').textContent = show ? '编辑剧本' : '看对照图';
   byId('edit-script').style.display = rows.length ? 'block' : 'none';
   box.style.display = show ? 'block' : 'none';
-  const cues = placeCues(cueRows(byId('cues').value), rows, cueMarks, episode?.duration);
+  const cues = placeCues(cueRows(textOf('cues')), rows, cueMarks, episode?.duration);
   byId('tree-hint').textContent = !show ? '' : !cues.length ? '点「分析本集」，右边会出现剧情点；也可以点一行剧本自己加。'
     : `${cues.length} 个剧情点。点剧情点可以改；选中剧情点后再点剧本行，就挪到那一行。${cues.some((cue) => cue.guess) ? '有的位置是按时间估的。' : ''}`;
   if (!show) return;
@@ -704,8 +709,8 @@ function drawCue(list, cue) {
   save.addEventListener('click', () => {
     const at = readTime(time.value);
     if (!Number.isFinite(at) || (episode && at >= episode.duration)) { notice('时间写成 00:31 或 31.5，不能超过序列长度。', true); return; }
-    if (!text.value.trim()) { notice('写一句这里发生什么、音乐怎么变。', true); return; }
-    changeCue(cue, at, text.value.replace(/\s+/g, ' ').trim());
+    if (!(text.value ?? '').trim()) { notice('写一句这里发生什么、音乐怎么变。', true); return; }
+    changeCue(cue, at, (text.value ?? '').replace(/\s+/g, ' ').trim());
   });
   const drop = part('button', '', '删除');
   drop.addEventListener('click', () => changeCue(cue, 0, ''));
@@ -717,7 +722,7 @@ function drawCue(list, cue) {
 function changeCue(cue, time, text) {
   if (busy) return;
   if (text) cueMarks = { ...cueMarks, [text]: { ...cue.info, line: cue.row, kind: cue.kind } };
-  byId('cues').value = putCue(byId('cues').value, cue.at, time, text);
+  byId('cues').value = putCue(textOf('cues'), cue.at, time, text);
   cuesChanged(text ? '剧情点已改。' : '剧情点已删。');
 }
 
@@ -729,8 +734,8 @@ function addCue(index, cues) {
   while (cues.some((cue) => cue.text === `新剧情点 ${count}`)) count++;
   const text = `新剧情点 ${count}`;
   cueMarks = { ...cueMarks, [text]: { line: index, kind: '' } };
-  byId('cues').value = putCue(byId('cues').value, undefined, cues.length ? Math.round((before + after) * 5) / 10 : 0, text);
-  cuesChanged('加了一个剧情点，写上时间和音乐变化。', cueRows(byId('cues').value).find((cue) => cue.text === text)?.at);
+  byId('cues').value = putCue(textOf('cues'), undefined, cues.length ? Math.round((before + after) * 5) / 10 : 0, text);
+  cuesChanged('加了一个剧情点，写上时间和音乐变化。', cueRows(textOf('cues')).find((cue) => cue.text === text)?.at);
 }
 
 function pickRow(index, cues) {
@@ -758,7 +763,7 @@ function cuesChanged(message, next = null) {
 on('edit-script', async () => { editingScript = !editingScript; });
 byId('synopsis').addEventListener('input', () => {
   editingScript = true;   // 打字时别切走输入框
-  const text = byId('synopsis').value;
+  const text = textOf('synopsis');
   if (useSeason(text, '粘贴的剧本')) return;
   if (chosen()) showScript(text);
   keepEpisode();
@@ -780,13 +785,13 @@ const pieceSpan = (piece) => `${clock(piece.start)}–${clock(piece.end)}`;
 let autoTried = '';
 let autoError = '';
 function autoPieces() {
-  const cues = byId('cues').value;
-  if (!threeMode() || pieces.length || !episode || !byId('brief').value.trim() || !cueRows(cues).length) return;
-  const key = JSON.stringify([episode.duration, byId('brief').value, cues]);
+  const cues = textOf('cues');
+  if (!threeMode() || pieces.length || !episode || !textOf('brief').trim() || !cueRows(cues).length) return;
+  const key = JSON.stringify([episode.duration, textOf('brief'), cues]);
   if (key === autoTried) return;
   autoTried = key;
   autoError = '';
-  try { pieces = piecePrompts(episode.duration, byId('brief').value, cueRows(cues), cueMarks); } catch (error) { autoError = friendly(error); }
+  try { pieces = piecePrompts(episode.duration, textOf('brief'), cueRows(cues), cueMarks); } catch (error) { autoError = friendly(error); }
 }
 
 const partMaking = (n) => Boolean(job?.status === 'generating' && job.clips.some((clip) => clip.part === n && !clip.lib && !clip.completed && !clip.failed));
@@ -803,7 +808,7 @@ function renderPieces() {
     byId(`piece-field-${n}`).style.display = piece ? 'block' : 'none';
     if (!piece) continue;
     byId(`piece-title-${n}`).textContent = `第 ${n} 首 · ${pieceSpan(piece)}（${Math.round(piece.end - piece.start)} 秒）`;
-    if (byId(`piece-${n}`).value !== piece.prompt) byId(`piece-${n}`).value = piece.prompt;
+    if (textOf(`piece-${n}`) !== piece.prompt) byId(`piece-${n}`).value = piece.prompt;
     const making = partMaking(n) && job.sequence === episode?.id;
     byId(`generate-${n}`).disabled = busy || making;
     if (single?.n !== n) byId(`generate-${n}`).textContent = making ? `第 ${n} 首正在生成…` : singleLabel(n);
@@ -819,7 +824,7 @@ function usePieces(next) {
 
 // 剧情点 → 三份提示词。剧情点太少或太短时分不出三首，就少几首
 function writePieces(duration) {
-  usePieces(piecePrompts(duration, byId('brief').value, cueRows(byId('cues').value), cueMarks));
+  usePieces(piecePrompts(duration, textOf('brief'), cueRows(textOf('cues')), cueMarks));
 }
 
 // 按现在的分法已经生成过一部分：总按钮只管还没生成的那几首，不重复扣
@@ -884,7 +889,7 @@ async function generatePieces(current, sending, only) {
   });
   job = {
     key: old?.key ?? `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration,
-    prompt: byId('prompt').value, parts, picks: old?.picks ?? keptPicks(kept), status: 'generating', created: Date.now(),
+    prompt: textOf('prompt'), parts, picks: old?.picks ?? keptPicks(kept), status: 'generating', created: Date.now(),
     clips: [...kept, ...good.flatMap((part) => part.ids.map((id) => ({ id, part: part.n })))].sort(byPart),
   };
   saveJob();
@@ -958,13 +963,13 @@ async function importPieces(current, trackValue) {
 try { byId('prompt-mode').value = localStorage.getItem(modeKey) === 'whole' ? 'whole' : 'three'; } catch { /* 用默认的三首 */ }
 byId('prompt-mode').addEventListener('change', () => {
   try { localStorage.setItem(modeKey, byId('prompt-mode').value); } catch { /* 下次用默认 */ }
-  if (threeMode() && !pieces.length && episode && cueRows(byId('cues').value).length) writePieces(episode.duration);
+  if (threeMode() && !pieces.length && episode && cueRows(textOf('cues')).length) writePieces(episode.duration);
   keepEpisode();
   refresh();
 });
 for (const n of PIECES) {
   byId(`piece-${n}`).addEventListener('input', () => {
-    pieces = pieces.map((piece, i) => (i === n - 1 ? { ...piece, prompt: byId(`piece-${n}`).value } : piece));
+    pieces = pieces.map((piece, i) => (i === n - 1 ? { ...piece, prompt: textOf(`piece-${n}`) } : piece));
     keepEpisode();
     renderPieces();
   });
@@ -1161,7 +1166,7 @@ on('write-prompt', async () => {
     notice(`${pieces.length} 份提示词已写好，可修改后再生成。`);
     return;
   }
-  byId('prompt').value = makePrompt(current.duration, byId('brief').value, byId('cues').value);
+  byId('prompt').value = makePrompt(current.duration, textOf('brief'), textOf('cues'));
   notice('提示词已写好，可修改后再生成。');
 });
 
@@ -1182,7 +1187,7 @@ on('generate', async () => {
   const three = threeMode();
   if (current.duration < 15 || (!three && current.duration > 360)) throw new Error('Suno 整集配乐支持 15–360 秒的序列。');
   if (!await showConnection()) { showView('settings'); throw new Error(connectHint()); }
-  const prompt = byId('prompt').value.trim();
+  const prompt = textOf('prompt').trim();
   if (!three && (!prompt || prompt.length > 3000)) throw new Error('请先写 1–3000 字符的提示词。');
   const sending = three ? partsToSend(current) : [];
   // 扣积分：第一次点只提示，5 秒内再点才真的提交
@@ -1233,7 +1238,7 @@ on('analyze', async () => {
   notice(`正在用 ${model} 分析本集（约 10–60 秒）…`);
   const result = await analyzeEpisode({
     ask: askModel,
-    duration: current.duration, name: current.name, srt: srtText, synopsis: byId('synopsis').value,
+    duration: current.duration, name: current.name, srt: srtText, synopsis: textOf('synopsis'),
   });
   byId('brief').value = result.brief;
   byId('cues').value = result.cues;
@@ -1515,7 +1520,7 @@ on('preset-use', async () => {
     if ((block + rest).length > 3000) throw new Error('加上这条会超过 3000 字符，请先压缩下面的提示词。');
     return { block, text: block + rest };
   };
-  const made = (threeMode() ? pieces.map((piece) => piece.prompt) : [byId('prompt').value]).map(add);
+  const made = (threeMode() ? pieces.map((piece) => piece.prompt) : [textOf('prompt')]).map(add);
   presetBlock = made[0].block;
   if (threeMode()) usePieces(pieces.map((piece, i) => ({ ...piece, prompt: made[i].text })));
   else byId('prompt').value = made[0].text;
@@ -1547,7 +1552,7 @@ function shelfTrack(song) {
 // 每 10 分钟最多读一次最近 100 首（只读，不扣积分）
 let shelving = false;
 async function readShelf() {
-  if (shelving || busy || !connectedNow || !episode || Date.now() - recentAt < 600000 || !cueRows(byId('cues').value).length) return;
+  if (shelving || busy || !connectedNow || !episode || Date.now() - recentAt < 600000 || !cueRows(textOf('cues')).length) return;
   shelving = true;
   recentAt = Date.now();
   try { recentSongs = await suno.listSongs({ source: 'recent', limit: 100 }); renderShelf(); } catch { /* 先用存过类型的歌推荐 */ } finally { shelving = false; }
@@ -1559,7 +1564,7 @@ const spansNow = () => (threeMode() ? pieces.map((piece, i) => ({ n: i + 1, star
 const withMark = (cue) => ({ ...cue, kind: cueMarks[cue.text]?.kind, moods: cueMarks[cue.text]?.moods });
 
 function findSuggested() {
-  const cues = cueRows(byId('cues').value);
+  const cues = cueRows(textOf('cues'));
   const shelf = shelfSongs();
   const spans = cues.length ? spansNow() : [];
   const seen = JSON.stringify([spans, cues, cues.map((cue) => [cueMarks[cue.text]?.kind, cueMarks[cue.text]?.moods]), shelf.map((song) => [song.id, song.tags, song.duration, song.prompt.length])]);
@@ -1621,7 +1626,7 @@ function addToResults(current, entries) {
   if (!sameSplit(current)) {
     if (job?.sequence === current.id && job.clips.some((clip) => !clip.lib)) throw new Error('候选里是按另一种分法生成的歌。先重新生成，或把「怎么生成」切回原来那种，再加歌曲库的歌。');
     job = {
-      key: `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration, prompt: byId('prompt').value,
+      key: `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration, prompt: textOf('prompt'),
       parts: threeMode() ? pieces.map((piece, i) => ({ n: i + 1, start: piece.start, end: piece.end, prompt: piece.prompt.trim() })) : undefined,
       picks: {}, status: 'library', created: Date.now(), clips: [],
     };
@@ -1672,7 +1677,7 @@ on('lib-results', async () => {
   if (!picked.length) throw new Error('请先在列表里勾选歌曲。');
   if (threeMode() && !pieces.length) throw new Error('这一集还没分成三首：先在「配乐方案」点「分析本集」。');
   await noteQueue;
-  const cues = cueRows(byId('cues').value);
+  const cues = cueRows(textOf('cues'));
   const spans = spansNow();
   const shelf = new Map(shelfSongs().map((song) => [song.id, song]));
   const entries = picked.filter((song) => shelf.has(song.id)).map((song) => {
@@ -1825,18 +1830,18 @@ async function ensureConnected() {
 on('lib-refresh', async () => {
   await ensureConnected();
   const source = byId('batch-source').value;
-  const limit = Number(byId('batch-limit').value);
+  const limit = Number(textOf('batch-limit'));
   if (source !== 'ids' && (!Number.isInteger(limit) || limit < 1 || limit > MAX_BATCH)) throw new Error(`数量要在 1 到 ${MAX_BATCH} 之间。`);
   notice(`正在读取 Suno 歌曲…`);
   if (source === 'ids') {
-    const ids = parseIds(byId('batch-ids').value);
+    const ids = parseIds(textOf('batch-ids'));
     if (!ids.length) throw new Error('没有找到 Suno 歌曲链接或 ID。');
     if (ids.length > MAX_BATCH) throw new Error(`一次最多 ${MAX_BATCH} 首。`);
     songs = [];
     for (const id of ids) songs.push(await suno.songById(id));
   } else {
-    if (source === 'search' && !byId('batch-query').value.trim()) throw new Error('请输入搜索词。');
-    songs = await suno.listSongs({ source, limit, query: byId('batch-query').value });
+    if (source === 'search' && !textOf('batch-query').trim()) throw new Error('请输入搜索词。');
+    songs = await suno.listSongs({ source, limit, query: textOf('batch-query') });
   }
   if (batchFolder) {
     const files = await batchFolder.getEntries();
@@ -2132,7 +2137,7 @@ on('lib-place', async () => {
 // 不用打开网页、不用手动点下载、不碰官方下载额度。域名白名单挡伪造链接。
 on('public-open', async () => {
   if (!batchFolder) throw new Error('请先选择保存位置。');
-  const urls = publicSongUrls(byId('public-links').value);
+  const urls = publicSongUrls(textOf('public-links'));
   if (!urls.length) throw new Error('请粘贴 suno.com 的公开歌曲链接（suno.com/song/…、/s/… 或 /hook/…）。');
   const current = await currentEpisode();
   const done = [];
@@ -2265,7 +2270,7 @@ on('hot-check', () => checkHotUpdate(false));
 on('hot-folder', () => checkHotUpdate(true));
 
 on('local-backend-connect', async () => {
-  const url = (byId('local-backend-url').value || DEFAULT_BASE).trim().replace(/\/+$/, '');
+  const url = (textOf('local-backend-url') || DEFAULT_BASE).trim().replace(/\/+$/, '');
   if (!/^http:\/\/127\.0\.0\.1(:\d+)?$/.test(url) && !/^http:\/\/localhost(:\d+)?$/.test(url)) {
     throw new Error('后台只在本机运行，地址应形如 http://127.0.0.1:17881。');
   }
@@ -2461,7 +2466,7 @@ function spanCues(duration, lines, span) {
 
 async function cuesForLocal(source, current) {
   if (source === 'cues') {
-    const cues = parseCues(byId('cues').value);
+    const cues = parseCues(textOf('cues'));
     if (!cues.length) throw new Error('「剧情点」框里没有可识别的时间行（例如 00:31 真相揭露，音乐抬起）。');
     return cues;
   }
@@ -2470,7 +2475,7 @@ async function cuesForLocal(source, current) {
     notice(`正在用 ${model} 分析本集剧情（约 10–60 秒）…`);
     const result = await analyzeEpisode({
       ask: askModel,
-      duration: current.duration, name: current.name, srt: srtText, synopsis: byId('synopsis').value,
+      duration: current.duration, name: current.name, srt: srtText, synopsis: textOf('synopsis'),
     });
     byId('brief').value = result.brief;
     byId('cues').value = result.cues;
@@ -2479,7 +2484,7 @@ async function cuesForLocal(source, current) {
     writePieces(current.duration);
     return result.plan.cues.map(cueFromPlan);
   }
-  const span = Math.min(120, Math.max(8, Number(byId('local-span').value) || 25));
+  const span = Math.min(120, Math.max(8, Number(textOf('local-span')) || 25));
   const lines = srtText ? srtLines(srtText, current.duration) : [];
   return spanCues(current.duration, lines, span);
 }
@@ -2491,7 +2496,7 @@ async function buildSegments(current) {
     const cues = await cuesForLocal(source, current);
     return { segments: cues.map((cue) => ({ time: cue.time, text: cue.text, kind: cue.kind || 'underlay', tags: tagText(cue.text).tags })), how: '关键词' };
   }
-  const script = byId('local-script').value.trim();
+  const script = textOf('local-script').trim();
   if (!script) throw new Error('先在「① 粘贴剧本」里贴上本集剧本；没有剧本可以把「剧情来源」改成自动分析。');
   const status = await showLlm();
   if (!status?.ready) return { segments: scriptSegments(script, current.duration), how: `关键词粗分，${status ? '在后台设好模型' : '打开曲库后台'}会更准` };
@@ -2597,7 +2602,7 @@ function resetLocalAnalysis() {
 
 byId('local-track').addEventListener('change', cancelLocalConfirm);
 byId('local-script').addEventListener('input', () => {
-  const text = byId('local-script').value;
+  const text = textOf('local-script');
   if (useSeason(text, '粘贴的剧本')) return;
   if (chosen()) { byId('synopsis').value = text; keepEpisode(); renderTree(); }
   resetLocalAnalysis();
@@ -2787,7 +2792,7 @@ on('local-match', async () => {
 
 on('local-tags-save', async () => {
   if (!localEditPath) throw new Error('先在匹配结果里点一首的「改标签」。');
-  const ids = [...new Set(byId('local-tags-value').value.split(/[\s,，、]+/).map((id) => id.trim().toLowerCase()).filter(Boolean))];
+  const ids = [...new Set(textOf('local-tags-value').split(/[\s,，、]+/).map((id) => id.trim().toLowerCase()).filter(Boolean))];
   const unknown = ids.filter((id) => !MOOD_BY_ID.has(id));
   if (unknown.length) throw new Error(`不认识的标签：${unknown.join('、')}。可用：${MOODS.map((mood) => mood.id).join(', ')}`);
   const path = localEditPath;
@@ -2856,7 +2861,7 @@ renderPresets();
 byId('local-backend-url').value = readBackendUrl();
 byId('local-edit-hint').textContent = `可用标签：${MOODS.map((mood) => mood.id).join(' / ')}`;
 void showLlm().catch(() => {});
-refresh();
+try { refresh(); } catch (error) { notice(friendly(error), true); }
 
 // 面板入口：装了热更新外壳时 boot.js 已经登记，这里只挂 show 回调；没有外壳（直接加载）时自己登记
 const panelShow = () => { if (!episode && !busy) void syncSequence().catch(() => {}); };

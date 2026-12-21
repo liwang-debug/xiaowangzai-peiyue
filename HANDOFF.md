@@ -1,7 +1,14 @@
-# AX Suno 配乐 · 交接文档（1.5.24，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.25，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.24-Windows（安装包）.zip，内含后台 2.6.1（没变）。外壳 18，退出 PR 重装。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.25-Windows（安装包）.zip，内含后台 2.6.1（没变）。外壳 19，退出 PR 重装。未复制共享盘。**1.5.23、1.5.24 不要用**。
+用户在 1.5.23 点「载入剧本」「检查热更新」都不弹窗口。原因（UXP 日志 `%APPDATA%/Adobe/Premiere Pro/Logs/UXPLogs_*`）：Premiere 里空文字框的 value 是 null，showFull 直接 .trim() 报错，启动中断；on() 里 refresh 在 try 外，busy 一直是 true。
+修法：读文字统一走 textOf；on() 的 refresh 放进 try；剧本被清空过的集切回来时用 source 原文补上。
+验证：Chrome 模拟把空框改成 null 后，1.5.24 卡死、1.5.25 五套全过（用打好的 ccx 又跑了三套）（含用户真实剧本数据的副本）；新增 tests/textfield.test.mjs。以后改面板用 null 模拟测。真实 Premiere 里还没装过。
+下一步：用户装 1.5.25，先试「载入剧本」能弹窗口，再单独生成一首。
+
+### 1.5.24 历史交付（有上面的故障，不要用）
+当时推荐 dist/AX-Suno-Premiere-1.5.24-Windows（安装包）.zip，内含后台 2.6.1（没变）。外壳 18，退出 PR 重装。未复制共享盘。
 用户要求直接列出三首提示词、每首可以单独生成。autoPieces：有方案和剧情点但没有分段提示词时自动写好（旧的分析结果也能列）。generate-1..3：各自点两次确认、各扣一次；一首在生成时可以再生成别的；同一首再生成会追加版本。总按钮只生成还没生成过的那几首，全都有了才是三首重来。
 验证：面板 41/41，browser-local、四套 Chrome 模拟（假 Suno）通过；后台没改，联动测试沿用 1.5.23 的结果。真实 Suno 和真实 Premiere 未执行。
 下一步：用户装 1.5.24，先单独生成一首试听，再决定其余的。
@@ -163,7 +170,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.24 --no-share
+python release_ax.py 1.5.25 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell
