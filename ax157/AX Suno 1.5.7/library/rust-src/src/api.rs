@@ -197,6 +197,7 @@ impl App {
             "/llm/result" => crate::llm::result(body["id"].as_str().unwrap_or("")),
             "/llm/check" => Ok(self.store.llm_status(true)),
             "/script" => crate::script::read(body["path"].as_str().unwrap_or("")),
+            "/speech" => crate::speech::read(body["project"].as_str().unwrap_or(""), body["sequence"].as_str().unwrap_or("")),
             "/player" => crate::player::handle(body),
             "/timeline" => self.store.add_timeline(body["items"].as_array().map(Vec::as_slice).unwrap_or(&[])),
             "/songs/drop-prompt" => { self.store.drop_prompt(body["id"].as_str().unwrap_or(""))?; Ok(json!({"ok": true})) }
@@ -286,7 +287,7 @@ impl App {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作。"}));
             }
             // 能读曲库外的文件，只认面板
-            if (path == "/timeline" || path == "/script" || path == "/player") && !(local && head("X-AX-Panel").is_some()) {
+            if (path == "/timeline" || path == "/script" || path == "/speech" || path == "/player") && !(local && head("X-AX-Panel").is_some()) {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能从 Premiere 面板操作。"}));
             }
             if mcp {

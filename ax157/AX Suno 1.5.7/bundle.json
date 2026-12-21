@@ -1,7 +1,7 @@
 {
   "name": "AX Suno 配乐",
-  "version": "1.5.26",
-  "shell": 20,
+  "version": "1.5.27",
+  "shell": 21,
   "html": "app.html",
   "css": [
     "style.css"
@@ -13,6 +13,7 @@
     "lib/tree.js",
     "lib/analyze.js",
     "lib/sunoPrompt.js",
+    "lib/speech.js",
     "lib/batch.js",
     "lib/bridge.js",
     "lib/estimate.js",

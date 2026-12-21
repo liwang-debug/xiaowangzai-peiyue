@@ -7,6 +7,7 @@ mod api;
 mod bridge;
 mod llm;
 mod script;
+mod speech;
 mod moods;
 mod player;
 mod prompts;

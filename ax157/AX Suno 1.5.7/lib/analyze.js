@@ -65,6 +65,8 @@ function cutText(cut) {
   }
   const out = rows.slice(0, 150).map((row) => `[${short(row.start)}–${short(row.end)}] ${row.track > 1 ? `V${row.track} 叠在上面 ` : ''}${row.name || '无名素材'}${row.cuts.length ? `（中间切点 ${row.cuts.map(short).join('、')}）` : ''}`);
   if (rows.length > 150) out.push('…（后面的镜头太多已省略）');
+  if (cut?.inner?.length) out.push(`这些镜头里面的画面切换点：${cut.inner.slice(0, 120).map(short).join('、')}`);
+  if (cut?.extra?.length) out.push(`听到的、剧本里没有的台词：${cut.extra.slice(0, 20).map((item) => `${short(item.time)} ${item.text.slice(0, 60)}`).join('；')}`);
   if (cut?.quiet?.length) out.push(`没有同期声的地方：${cut.quiet.slice(0, 30).map(([from, to]) => `${short(from)}–${short(to)}`).join('、')}`);
   if (cut?.markers?.length) out.push(`剪辑师打的标记：${cut.markers.slice(0, 40).map((mark) => `${short(mark.time)} ${mark.text.slice(0, 60)}`).join('；')}`);
   return out.join('\n');
@@ -74,11 +76,22 @@ function cutText(cut) {
 function snapToCut(time, cut) {
   let best = time;
   let near = 1;
-  for (const shot of cut?.shots ?? []) {
-    const gap = Math.abs(shot.start - time);
-    if (gap < near) { near = gap; best = shot.start; }
+  for (const start of [...(cut?.shots ?? []).map((shot) => shot.start), ...(cut?.inner ?? [])]) {
+    const gap = Math.abs(start - time);
+    if (gap < near) { near = gap; best = start; }
   }
   return best;
+}
+
+// 连着 3 秒以上没人说话的地方，音乐可以多做一点
+function pauses(lines, duration) {
+  const out = [];
+  let last = 0;
+  for (const line of [...lines, { start: duration, end: duration }]) {
+    if (line.start - last >= 3) out.push(`${stamp(last)}–${stamp(line.start)}`);
+    last = Math.max(last, line.end);
+  }
+  return out;
 }
 
 function messages({ duration, name, lines, synopsis, cut }) {
@@ -91,6 +104,7 @@ function messages({ duration, name, lines, synopsis, cut }) {
     '所有时间都用「时间线时间」：从序列开头算起的秒数，范围 0 到序列总长，和下面字幕方括号里的时间一致。',
     ...(timeline ? [
       '下面的「真实时间线」是已经剪好的画面，时间以它为准，剧本只负责告诉你发生了什么。先把剧本对到时间线上：素材名里的段号（S01、S02、粗接 等）按剧本先后对应，再参考字幕、标记，以及台词量（英文约每秒 2.5 词）估每段演到剧本哪里。',
+      ...(lines.length ? ['- 有对白字幕时，字幕是成片里真正说出来的时间，比段号和台词量都准：先把剧本每句台词对到字幕，动作描写落在它前后两句台词之间，再用画面切换点定到具体哪一下。转折点按成片里真正发生的时刻写。'] : []),
       '- 剧本里有、时间线上没有放的内容（删掉的或还没剪到的）不写进剧情点，也不写进 brief；看不出演到哪里时按段号和台词量判断，confidence 写 review。',
       '- 剧情点的 time 落在对应的切点或台词起点上，不要平均分；镜头密的地方戏在加速，长镜头和没有同期声的地方可以给音乐更多空间或留白。',
     ] : []),
@@ -115,7 +129,7 @@ function messages({ duration, name, lines, synopsis, cut }) {
     `序列：${name || '本集'}，总长 ${duration.toFixed(1)} 秒（${clock(duration)}）。`,
     timeline ? `真实时间线（秒，画面到 ${duration.toFixed(1)} 秒结束）：\n${timeline}` : '',
     synopsis ? `剧本 / 梗概（行号| 内容）：\n${numbered(synopsis)}` : '剧本 / 梗概：（未提供）',
-    lines.length ? `对白字幕（时间线时间）：\n${transcript(lines)}` : '对白字幕：（未提供）',
+    lines.length ? `对白字幕（时间线时间）：\n${transcript(lines)}${pauses(lines, duration).length ? `没有台词的地方：${pauses(lines, duration).join('、')}` : ''}` : '对白字幕：（未提供）',
   ].filter(Boolean).join('\n\n');
   return [{ role: 'system', content: system }, { role: 'user', content: user }];
 }

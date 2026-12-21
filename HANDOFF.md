@@ -1,7 +1,15 @@
-# AX Suno 配乐 · 交接文档（1.5.26，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.27，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.26-Windows（安装包）.zip，内含后台 2.6.1（没变）。外壳 20，退出 PR 重装。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.27-Windows（安装包）.zip，内含后台 2.6.2。外壳 21，退出 PR 重装。未复制共享盘。
+用户要求分析按拼好的视频实际内容找转折点，并给了 ScriptSync 的截图。
+- 后台 /speech（speech.rs，只认面板）：只读工程旁 ScriptSync/<工程名>.scriptsync.json，按序列 guid 取同一条时间线的台词时间、剧本外台词、素材内画面切换点。不改 ScriptSync 的文件。
+- lib/speech.js fitSpeech：先核对台词素材还在不在原位，七成以上对得上才用，否则提示去 ScriptSync 点「同步」。变成 srtText（autoSrt），压低对白也用它；手动载入的 SRT 优先。
+验证：面板 51/51；EP39 真实剪辑 + ScriptSync 真实记录 + 真实 GPT：多萝西示警 63.4 秒、独自回城 85.0 秒，与听到的一致（1.5.26 只靠切点时偏了 25 秒）。真实 Premiere 里 project.path、getInPoint 未执行。
+下一步：用户装 1.5.27，在 EP39 点「刷新」，看是否显示「已用 ScriptSync 听到的台词时间」，再「分析本集」。
+
+### 1.5.26 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.26-Windows（安装包）.zip，内含后台 2.6.1（没变）。外壳 20，退出 PR 重装。未复制共享盘。
 用户要求：提示词按他的音乐 skill 写；单独生成要有过程动画，完成后原地出波形；分析要根据时间线，不只看剧本。
 - lib/sunoPrompt.js：规则来自「音乐skill_20261016_v0.2.0」的 Suno 部分和剪辑版 skill 的 music-suno-module，写死在代码里，skill 更新要手动同步。每首独立成段、共用动机、不写时间码，不合规则重写一次，模型失败留草稿（piecePrompts）。
 - 时长按画面算（premiere.js pictureEnd）：用户工程里 A7/A15 铺了 226 秒的 Bars and Tone，EP39 画面只到 132 秒，以前一直按 226 秒分析。readCut 读镜头、空当、标记给模型，剧情点吸附到 1 秒内的切点。
@@ -179,7 +187,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.26 --no-share
+python release_ax.py 1.5.27 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell

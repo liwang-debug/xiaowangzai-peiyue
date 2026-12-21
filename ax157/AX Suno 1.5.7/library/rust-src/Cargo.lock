@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "ax-library"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "base64",
  "encoding_rs",

@@ -89,6 +89,11 @@ class LibraryClient {
   async addTimeline(items) { return this._post('/timeline', { items }, { 'X-AX-Panel': '1' }); }
 
   // 让后台读剧本文件的正文 { name, text }（Word / PDF / Final Draft / 文本）
+  // ScriptSync 对好的台词时间；没有记录、后台太旧或没开都返回 null
+  async speech(project, sequence) {
+    try { return await this._post('/speech', { project, sequence }, { 'X-AX-Panel': '1' }); } catch { return null; }
+  }
+
   async readScript(path) {
     try { return await this._post('/script', { path }, { 'X-AX-Panel': '1' }); } catch (error) {
       if (/没有这个接口/.test(error.message)) throw new Error('后台版本太旧，请换成新包里的 AX曲库后台.exe。');

@@ -32,7 +32,9 @@ async function readCut(ppro) {
       if (!(end - start > 0)) continue;
       let name = '';
       try { name = String((typeof item.getName === 'function' ? await item.getName() : (await item.getProjectItem())?.name) ?? ''); } catch { /* 没有名字 */ }
-      each({ start, end, name });
+      let from;   // 从素材的第几秒开始用
+      try { from = await seconds(item, 'getInPoint'); } catch { /* 读不到就不算镜头内的切换点 */ }
+      each({ start, end, name, from });
     }
   };
   await read('getVideoTrackCount', 'getVideoTrack', (track, index) => clipsOf(track, (clip) => shots.push({ ...clip, track: index + 1 })));
@@ -68,7 +70,7 @@ async function readSequence(ppro) {
   const picture = await pictureEnd(ppro, sequence);
   const duration = picture > 0 ? Math.min(whole, picture) : whole;
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('当前序列没有可配乐的时长。');
-  return { project, sequence, duration, id: `${project.guid.toString()}/${sequence.guid.toString()}`, name: sequence.name, whole };
+  return { project, sequence, duration, id: `${project.guid.toString()}/${sequence.guid.toString()}`, name: sequence.name, whole, path: String(await project.path ?? ''), guid: sequence.guid.toString() };
 }
 
 async function exportPreview(ppro, sequence, outputFile, presetFile) {

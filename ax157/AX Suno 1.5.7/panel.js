@@ -12,6 +12,7 @@ const { Batch, MAX_BATCH, parseIds, fileName } = require('./lib/batch.js');
 const { clock, makePrompt, piecePrompts, srtTimes } = require('./lib/score.js');
 const { bridgeEstimate, bridgeEstimateText } = require('./lib/estimate.js');
 const { analyzeEpisode, srtLines } = require('./lib/analyze.js');
+const { fitSpeech } = require('./lib/speech.js');
 const { writeSunoPrompts } = require('./lib/sunoPrompt.js');
 const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
 const { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines } = require('./lib/tree.js');
@@ -37,6 +38,8 @@ let episode;
 let job;            // { key, sequence, duration, prompt, clips: [{id,title,duration,completed,failed}] }
 let dialogue = [];
 let srtText = '';   // 原始 SRT，给剧情分析用
+let autoSrt = false; // srtText 是从 ScriptSync 来的，不是手动载入的
+let speech;          // ScriptSync 的结果 { inner, extra }
 let busy = false;
 let view = 'score';
 let lastView = view;
@@ -304,6 +307,23 @@ function fitPieces(duration) {
   if (!last || Math.abs(last.end - duration) > 10 || duration - last.start < 15) return;
   pieces = pieces.map((piece) => (piece === last ? { ...piece, end: duration } : piece));
 }
+// 用 ScriptSync 听出来的台词时间。手动载入过 SRT 就以 SRT 为准，只取镜头内的画面切换点
+async function loadSpeech() {
+  const owner = episode;
+  if (!owner?.path) return;
+  const data = await libraryServer.speech(owner.path, owner.guid);
+  const cut = data?.found ? await readCut(ppro).catch(() => undefined) : undefined;
+  if (episode?.id !== owner.id) return;
+  const found = fitSpeech(data, cut, owner.duration);
+  speech = found.state === 'ready' ? found : undefined;
+  if (srtText && !autoSrt) return;
+  autoSrt = Boolean(speech);
+  srtText = speech?.srt ?? '';
+  try { dialogue = srtText ? srtTimes(srtText, owner.duration) : []; } catch { dialogue = []; }
+  byId('subtitles').textContent = speech ? `已用 ScriptSync 听到的台词时间：${speech.count} 条，不用再载入 SRT。`
+    : found.state === 'stale' ? 'ScriptSync 的记录和现在的剪辑对不上：在 ScriptSync 里点一次「同步」，再回来点「刷新」。' : SRT_HINT;
+}
+
 async function syncSequence() {
   const current = await readSequence(ppro);
   if (!episode || current.id !== episode.id || Math.abs(current.duration - episode.duration) > 0.005) {
@@ -314,6 +334,7 @@ async function syncSequence() {
     } else {
       dialogue = [];
       srtText = '';
+      autoSrt = false;
       byId('subtitles').textContent = SRT_HINT;
     }
     try { job = JSON.parse(localStorage.getItem(jobKey(current.id)) || 'null') ?? undefined; } catch { job = undefined; }
@@ -325,6 +346,7 @@ async function syncSequence() {
   episode = current;
   byId('sequence').textContent = `${episode.name} · ${clock(episode.duration)} / ${episode.duration.toFixed(2)} 秒${episode.whole - episode.duration > 1 ? `（按画面算，序列总长 ${clock(episode.whole)}）` : ''}`;
   await followSeason(current);
+  await loadSpeech();
   await showTracks();
   refresh();
   if (job?.status === 'generating') schedulePoll();
@@ -475,12 +497,15 @@ function pickEpisode(key) {
   showScript(item.text);
   if (item.srt && episode?.id === item.srtOf) {
     srtText = item.srt;
+    autoSrt = false;
     dialogue = srtTimes(item.srt, episode.duration);
     byId('subtitles').textContent = `已读 ${item.srtName}：${dialogue.length} 段对白`;
   } else if (!first) {
     srtText = '';
+    autoSrt = false;
     dialogue = [];
     byId('subtitles').textContent = SRT_HINT;
+    void loadSpeech();
   }
   saveSeason();
   renderSeason();
@@ -1298,6 +1323,7 @@ on('srt', async () => {
   const text = await file.read({ format: storage.formats.utf8 });
   dialogue = srtTimes(text, current.duration);
   srtText = text;
+  autoSrt = false;
   if (chosen()) { Object.assign(chosen(), { srt: text, srtName: file.name, srtOf: current.id }); saveSeason(); }
   if (['srt', 'auto'].includes(byId('local-source').value)) resetLocalAnalysis();
   byId('subtitles').textContent = `已读 ${file.name}：${dialogue.length} 段对白`;
@@ -1352,7 +1378,11 @@ async function requireLlm(hint = '') {
   return status.label;
 }
 // 当前时间线的真实剪辑；读不到就只按剧本和字幕
-const cutNow = () => readCut(ppro).catch(() => undefined);
+async function cutNow() {
+  await loadSpeech();   // 剪辑刚改过的话，用最新的同步结果
+  const cut = await readCut(ppro).catch(() => undefined);
+  return cut && { ...cut, inner: speech?.inner, extra: speech?.extra };
+}
 // 画面以内的剧情点。以前按撑长的序列分析的，超出的不用
 const cuesInCut = (duration) => cueRows(textOf('cues')).filter((cue) => cue.time < duration - 1);
 const askModel = (messages, temperature) => libraryServer.ask(messages, temperature);
@@ -1363,7 +1393,7 @@ on('analyze', async () => {
   notice(`正在用 ${model} 分析本集（约 10–60 秒）…`);
   const result = await analyzeEpisode({
     ask: askModel,
-    duration: current.duration, name: current.name, srt: srtText, synopsis: textOf('synopsis'), cut: await cutNow(),
+    cut: await cutNow(), duration: current.duration, name: current.name, srt: srtText, synopsis: textOf('synopsis'),
   });
   byId('brief').value = result.brief;
   byId('cues').value = result.cues;
@@ -2601,7 +2631,7 @@ async function cuesForLocal(source, current) {
     notice(`正在用 ${model} 分析本集剧情（约 10–60 秒）…`);
     const result = await analyzeEpisode({
       ask: askModel,
-      duration: current.duration, name: current.name, srt: srtText, synopsis: textOf('synopsis'), cut: await cutNow(),
+      cut: await cutNow(), duration: current.duration, name: current.name, srt: srtText, synopsis: textOf('synopsis'),
     });
     byId('brief').value = result.brief;
     byId('cues').value = result.cues;
