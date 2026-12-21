@@ -3,7 +3,7 @@ const ppro = require('premierepro');
 const { entrypoints, host, shell, storage } = require('uxp');
 const { Suno } = require('./lib/suno.js');
 const { hostOf } = require('./lib/util.js');
-const { conformWav, inspectWav } = require('./lib/wav.js');
+const { conformWav, inspectWav, wavePeaks } = require('./lib/wav.js');
 const { PublicSong, publicSongUrls } = require('./lib/publicSong.js');
 const publicSong = new PublicSong({ fetch });
 const { Bridge } = require('./lib/bridge.js');
@@ -254,17 +254,16 @@ function refresh() {
   const descriptions = { generating: `Suno 正在生成…`, ready: '候选音乐已完成', error: '任务出错' };
   const ready = (job?.clips ?? []).filter((clip) => clip.completed);
   const picks = partPicks();
-  const version = (clip) => job.clips.filter((item) => item.part === clip.part).indexOf(clip) + 1;
   byId('job-status').textContent = job ? `${descriptions[job.status] ?? job.status}${job.message ? ` · ${job.message}` : ''}` : '暂无生成任务';
-  setOptions(byId('clip'), ready.map((clip, i) => ({ value: clip.id, label: `${clip.part ? `第 ${clip.part} 首 · 版本 ${version(clip)}` : `${i + 1}. ${clip.title || '纯音乐'}`}${Number.isFinite(clip.duration) ? ` · ${clock(clip.duration)}` : ''}` })), '暂无候选音乐');
   byId('preview').disabled = busy || !ready.length;
   byId('import').disabled = busy || !ready.length || !byId('track').value || picks.some((pick) => !pick.clip);
   byId('import').textContent = picks.length ? `${picks.length} 首按时间放到时间线` : '处理并添加到时间线';
   byId('part-picks').textContent = picks.length
-    ? `将放入：${picks.map(({ part, version: at }) => `第 ${part.n} 首 ${at ? `版本 ${at}` : '生成中'}（${clock(part.start)} 起）`).join('，')}。在上面选哪个版本就用哪个。` : '';
+    ? `将放入：${picks.map(({ part, version: at }) => `第 ${part.n} 首 ${at ? `版本 ${at}` : '生成中'}（${clock(part.start)} 起）`).join('，')}。点「用这版」换版本。` : '';
   byId('generate').disabled = busy || job?.status === 'generating';
   // 标签上直接看到候选进度，不用切过去
   byId('view-results').textContent = job?.status === 'generating' ? '候选落轨 …' : ready.length ? `候选落轨 · ${ready.length}` : '候选落轨';
+  renderTakes();
   renderPieces();
   renderTree();
 }
@@ -874,6 +873,184 @@ for (const n of PIECES) {
   });
 }
 
+// ---------- 候选试听：每个版本一条波纹，点哪里从哪里放 ----------
+const BARS = 64;
+const takeState = new Map();   // 歌曲 id → 'loading' 或加载失败的原因
+const takePaths = new Map();   // 歌曲 id → 已下好的文件
+let lastTake = '';             // 最近听过或选过的版本
+let sound = null;              // 正在放的 { id, at, length, on }
+let soundTimer;
+let takesSeen = '';
+let takeNodes = new Map();     // 歌曲 id → { bars, play, time }，播放时只改这些
+
+// 整集一首时没有 part，记在 0 上
+function chosenClip() {
+  const ready = (job?.clips ?? []).filter((clip) => clip.completed);
+  return ready.find((clip) => clip.id === job.picks?.[clip.part ?? 0]) ?? ready[0];
+}
+
+function useTake(clip) {
+  lastTake = clip.id;
+  job.picks = { ...job.picks, [clip.part ?? 0]: clip.id };
+  saveJob();
+  refresh();
+}
+
+// 下好文件并算出波纹。文件和波纹都会留着，下次直接用
+async function loadTake(clip, quiet) {
+  if (clip.peaks && takePaths.has(clip.id)) return takePaths.get(clip.id);
+  const owner = job;
+  takeState.set(clip.id, 'loading');
+  renderTakes();
+  try {
+    const { folder, name, kind, bytes } = await sourceWav(clip.id, quiet);
+    const path = (await folder.getEntry(name)).nativePath;
+    if (!clip.peaks) {
+      const peaks = kind === 'wav' ? wavePeaks(bytes, BARS) : (await libraryServer.player('peaks', { path, count: BARS })).peaks;
+      // 等待期间列表可能刷新过，按 id 找回当前这一条
+      const now = owner.clips.find((item) => item.id === clip.id);
+      if (now) now.peaks = peaks;
+      if (job === owner) saveJob();
+    }
+    takeState.delete(clip.id);
+    takePaths.set(clip.id, path);
+    return path;
+  } catch (error) {
+    takeState.set(clip.id, friendly(error));
+    throw error;
+  } finally { renderTakes(); }
+}
+
+// 要放进时间线的那几个版本自动备好；另外的版本点了再下。没选过保存位置就不弹窗，等用户点
+let preparing = false;
+async function prepareTakes() {
+  if (preparing || !batchFolder || !job) return;
+  const owner = job;
+  const wanted = (job.parts ? partPicks().map((pick) => pick.clip) : [chosenClip()]).filter((clip) => clip && !clip.peaks && !takeState.has(clip.id));
+  if (!wanted.length) return;
+  preparing = true;
+  for (const clip of wanted) {
+    if (job !== owner) break;
+    try { await loadTake(clip, true); } catch { /* 卡片上写了原因，点一下可以重试 */ }
+  }
+  preparing = false;
+  if (job !== owner) prepareTakes();
+}
+
+async function followSound() {
+  clearTimeout(soundTimer);
+  if (!sound?.on) return;
+  const active = sound;
+  try {
+    const now = await libraryServer.player('status');
+    if (sound !== active) return;
+    sound.on = now.playing;
+    sound.at = now.playing ? now.position : (now.position >= now.length - 0.3 ? 0 : now.position);
+  } catch { if (sound === active) sound.on = false; }
+  showSound();
+  if (sound?.on) soundTimer = setTimeout(followSound, 300);
+}
+
+async function playTake(clip, at) {
+  if (takeState.get(clip.id) === 'loading') return;
+  lastTake = clip.id;
+  try {
+    const owner = job;
+    const path = await loadTake(clip);
+    if (job !== owner) return;
+    const length = sound?.id === clip.id ? sound.length : clip.duration;
+    const now = await libraryServer.player('play', { path, at: typeof at === 'number' ? at * (length || 0) : 0 });
+    sound = { id: clip.id, at: now.position, length: now.length, on: now.playing };
+    notice('正在试听。点波纹可以跳到那里，再点按钮暂停。');
+    showSound();
+    followSound();
+  } catch (error) {
+    takePaths.delete(clip.id);   // 文件可能被删或移走，下次重新找
+    notice(friendly(error), true);
+  }
+}
+
+async function toggleTake(clip) {
+  if (sound?.id === clip.id && sound.on) {
+    sound.on = false;
+    clearTimeout(soundTimer);
+    showSound();
+    try { sound.at = (await libraryServer.player('pause')).position; } catch { /* 后台没开就没有声音 */ }
+    showSound();
+    return;
+  }
+  const back = sound?.id === clip.id && sound.length ? sound.at / sound.length : 0;
+  await playTake(clip, back);
+}
+
+function stopSound() {
+  if (!sound) return;
+  sound = null;
+  clearTimeout(soundTimer);
+  libraryServer.player('stop').catch(() => {});
+}
+
+function showSound() {
+  for (const [id, node] of takeNodes) {
+    const mine = sound?.id === id ? sound : null;
+    const done = mine?.length ? Math.round(mine.at / mine.length * BARS) : 0;
+    node.bars.forEach((bar, i) => {
+      const name = i < done ? 'bar on' : 'bar';
+      if (bar.className !== name) bar.className = name;
+    });
+    node.play.textContent = takeState.get(id) === 'loading' ? '…' : mine?.on ? '❚❚' : '▶';
+    node.time.textContent = `${mine ? `${clock(mine.at)} / ` : ''}${node.length ? clock(node.length) : ''}`;
+  }
+}
+
+function drawTake(box, clip, title, picked) {
+  const card = part('div', `take${picked ? ' picked' : ''}`);
+  const head = part('div', 'take-head');
+  const play = part('button', 'take-play', '▶');
+  const time = part('span', 'take-time');
+  const use = part('button', 'take-use', picked ? '✓ 用这版' : '用这版');
+  play.addEventListener('click', () => toggleTake(clip));
+  use.addEventListener('click', () => useTake(clip));
+  head.append(play, part('span', 'take-title', title), time, use);
+  const wave = part('div', `wave${clip.peaks ? '' : ' empty'}`);
+  const bars = [];
+  for (let i = 0; i < BARS; i++) {
+    const slot = part('div', 'slot');
+    const bar = part('div', 'bar');
+    bar.style.height = `${clip.peaks ? Math.max(2, Math.round((clip.peaks[i] ?? 0) * 0.36)) : 2}px`;
+    slot.append(bar);
+    slot.addEventListener('click', () => playTake(clip, i / BARS));
+    bars.push(bar);
+    wave.append(slot);
+  }
+  card.append(head, wave);
+  const state = takeState.get(clip.id);
+  if (!clip.peaks || (state && state !== 'loading')) card.append(part('p', 'take-note', state === 'loading' ? '正在下载并画波纹…' : state || '点 ▶ 下载后试听'));
+  box.append(card);
+  takeNodes.set(clip.id, { bars, play, time, length: clip.duration });
+}
+
+function renderTakes() {
+  if (sound && !job?.clips.some((clip) => clip.id === sound.id)) stopSound();
+  const ready = (job?.clips ?? []).filter((clip) => clip.completed);
+  const seen = JSON.stringify([job?.key, job?.status, job?.picks, ready.map((clip) => [clip.id, clip.duration, Boolean(clip.peaks), takeState.get(clip.id)]), chosenClip()?.id]);
+  if (seen === takesSeen) return;
+  takesSeen = seen;
+  takeNodes = new Map();
+  const box = byId('takes');
+  while (box.firstChild) box.removeChild(box.firstChild);
+  const picks = partPicks();
+  for (const { part: piece, clip: picked } of picks) {
+    box.append(part('p', 'piece-title', `第 ${piece.n} 首 · ${clock(piece.start)}–${clock(piece.end)}`));
+    const all = job.clips.filter((clip) => clip.part === piece.n);
+    if (!all.some((clip) => clip.completed)) box.append(part('p', 'take-note', all.every((clip) => clip.failed) ? 'Suno 没生成出来' : '正在生成…'));
+    all.forEach((clip, i) => { if (clip.completed) drawTake(box, clip, `版本 ${i + 1}`, clip.id === picked?.id); });
+  }
+  if (!job?.parts) ready.forEach((clip, i) => drawTake(box, clip, `版本 ${i + 1}`, clip.id === chosenClip()?.id));
+  showSound();
+  setTimeout(prepareTakes, 0);
+}
+
 on('write-prompt', async () => {
   const current = await currentEpisode();
   if (threeMode()) {
@@ -975,17 +1152,18 @@ on('restore', async () => {
 });
 
 // 返回 { folder, name, bytes, kind }。Suno 给的是 wav；旧任务可能存过 mp3（kind='mp3'，不能自动处理）
-async function sourceWav(clipId) {
+async function sourceWav(clipId, quiet) {
+  const { key } = job;
   const folder = await musicFolder();
   if (!folder) throw new Error('请选择保存位置后再下载。');
   for (const kind of ['wav', 'mp3']) {
-    const name = `${job.key}-${clipId}-source.${kind}`;
+    const name = `${key}-${clipId}-source.${kind}`;
     if (await exists(folder, name) || await restoreCachedMusic(folder, name, 'audio')) {
       return { folder, name, kind, bytes: await readBytes(folder, name) };
     }
   }
-  const name = `${job.key}-${clipId}-source.wav`;
-  notice('正在从 Suno 下载 WAV…');
+  const name = `${key}-${clipId}-source.wav`;
+  if (!quiet) notice('正在从 Suno 下载 WAV…');
   const bytes = await suno.download(clipId, 'wav');
   inspectWav(bytes);
   await writeBytes(folder, name, bytes);
@@ -994,7 +1172,7 @@ async function sourceWav(clipId) {
 
 on('preview', async () => {
   await currentEpisode();
-  const clipId = byId('clip').value;
+  const clipId = job?.clips.find((clip) => clip.id === lastTake && clip.completed)?.id ?? chosenClip()?.id;
   if (!job || !clipId) throw new Error('请先选一个已完成的版本。');
   const { folder, name } = await sourceWav(clipId);
   await playScore(ppro, (await folder.getEntry(name)).nativePath);
@@ -1003,7 +1181,7 @@ on('preview', async () => {
 
 on('import', async () => {
   const current = await currentEpisode();
-  const clipId = byId('clip').value;
+  const clipId = chosenClip()?.id;
   const trackValue = byId('track').value;
   if (!job || !clipId || !trackValue) throw new Error('请选择候选音乐和一条空音轨。');
   if (job.sequence !== current.id || Math.abs(job.duration - current.duration) > 0.005) throw new Error('请切回本次任务的序列。');
@@ -2402,11 +2580,6 @@ on('local-place', async () => {
 for (const name of ['score', 'results', 'batch', 'local']) byId('view-' + name).addEventListener('click', () => showView(name));
 byId('view-settings').addEventListener('click', () => { showView(view === 'settings' ? lastView : 'settings'); if (view === 'settings') void showAccount(); });
 byId('connection').addEventListener('click', () => { showView('settings'); void showAccount(); });
-byId('clip').addEventListener('change', () => {
-  const clip = job?.clips.find((item) => item.id === byId('clip').value);
-  if (clip?.part) { job.picks = { ...job.picks, [clip.part]: clip.id }; saveJob(); }
-  refresh();
-});
 byId('track').addEventListener('change', refresh);
 showBatchSource();
 showFormat();

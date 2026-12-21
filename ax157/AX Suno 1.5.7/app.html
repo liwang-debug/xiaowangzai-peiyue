@@ -3,7 +3,7 @@
       <div class="brand brand-row">
         <div class="logo" aria-hidden="true">AX</div>
         <div class="brand">
-          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.20</span></h1>
+          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.21</span></h1>
           <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
         </div>
       </div>
@@ -116,11 +116,9 @@
             <button id="restore" class="quiet">查找本集任务</button>
           </div>
           <p id="job-status" class="description" role="status">暂无生成任务</p>
-          <label class="field">音乐版本
-            <select id="clip"><option value="">暂无候选音乐</option></select>
-          </label>
+          <div id="takes"></div>
           <p id="part-picks" class="description note"></p>
-          <button id="preview" class="full" disabled>下载并在源监视器试听</button>
+          <button id="preview" class="full" disabled>在 PR 源监视器打开选中的版本</button>
         </div>
         <div class="card">
           <h2>写入时间线</h2>

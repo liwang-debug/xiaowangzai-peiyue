@@ -117,4 +117,25 @@ function conformWav(input, duration, dialogue = []) {
   return { audio: out, originalDuration, duration: targetFrames / sampleRate };
 }
 
-module.exports = { inspectWav, conformWav };
+// 波纹：count 根柱子的峰值，0–100，最响的一根是 100。每根只抽查一部分采样，长歌也很快
+function wavePeaks(input, count) {
+  const { format, channels, blockSize, width, data, frames } = inspectWav(input);
+  const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+  const bars = [];
+  for (let i = 0; i < count; i++) {
+    const from = Math.floor(frames * i / count);
+    const to = Math.floor(frames * (i + 1) / count);
+    const step = Math.max(1, Math.floor((to - from) / 1500));
+    let top = 0;
+    for (let frame = from; frame < to; frame += step) {
+      const offset = data.start + frame * blockSize + (frame % channels) * width;
+      const value = Math.abs(format === 3 ? view.getFloat32(offset, true) : readInt(view, offset, width));
+      if (value > top) top = value;
+    }
+    bars.push(top);
+  }
+  const loudest = Math.max(...bars) || 1;
+  return bars.map((bar) => Math.round(bar * 100 / loudest));
+}
+
+module.exports = { inspectWav, conformWav, wavePeaks };

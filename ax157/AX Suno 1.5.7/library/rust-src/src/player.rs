@@ -1,0 +1,163 @@
+// 候选音乐试听：Windows 版 Premiere 的面板放不出声音，由后台用系统自带的 MCI 播放。
+// MCI 设备只能在打开它的线程里操作，所以单独一个线程，接口发命令过来等结果。
+use crate::store::{bad, data_dir, ApiResult};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use windows_sys::Win32::Media::Multimedia::{mciGetErrorStringW, mciSendStringW};
+
+struct Order { action: String, path: String, at: f64, reply: Sender<Result<Value, String>> }
+
+fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain([0]).collect() }
+
+fn mci(command: &str) -> Result<String, String> {
+    let mut out = [0u16; 256];
+    let code = unsafe { mciSendStringW(wide(command).as_ptr(), out.as_mut_ptr(), out.len() as u32, std::ptr::null_mut()) };
+    if code != 0 { unsafe { mciGetErrorStringW(code, out.as_mut_ptr(), out.len() as u32) }; }
+    let text = String::from_utf16_lossy(&out[..out.iter().position(|c| *c == 0).unwrap_or(0)]);
+    if code == 0 { Ok(text) } else { Err(text) }
+}
+
+/// MP3 解成 16 位 PCM：(采样率, 声道数, 样本)。系统播放器按第一帧码率估 MP3 时长，会差一倍，所以一律转成 WAV 再放
+fn decode_mp3(path: &str) -> Result<(u32, u16, Vec<i16>), String> {
+    use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+    let fail = |e: Error| format!("这个 MP3 解不开：{e}");
+    let file = std::fs::File::open(path).map_err(|e| format!("读不了试听文件：{e}"))?;
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let options = FormatOptions { enable_gapless: true, ..Default::default() };
+    let mut format = symphonia::default::get_probe().format(&hint, MediaSourceStream::new(Box::new(file), Default::default()), &options, &MetadataOptions::default()).map_err(fail)?.format;
+    let track = format.default_track().ok_or("这个 MP3 里没有声音。")?.clone();
+    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(fail)?;
+    let (mut rate, mut channels, mut samples) = (0, 0, Vec::new());
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != track.id { continue; }
+        match decoder.decode(&packet) {
+            Ok(audio) => {
+                rate = audio.spec().rate;
+                channels = audio.spec().channels.count() as u16;
+                let mut buffer = SampleBuffer::<i16>::new(audio.capacity() as u64, *audio.spec());
+                buffer.copy_interleaved_ref(audio);
+                samples.extend_from_slice(buffer.samples());
+            }
+            Err(Error::DecodeError(_)) => continue,   // 坏帧跳过
+            Err(e) => return Err(fail(e)),
+        }
+    }
+    if samples.is_empty() { return Err("这个 MP3 里没有声音。".into()); }
+    Ok((rate, channels, samples))
+}
+
+fn wav_bytes(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+    let size = samples.len() as u32 * 2;
+    let mut out = Vec::with_capacity(44 + size as usize);
+    out.extend(b"RIFF"); out.extend((36 + size).to_le_bytes()); out.extend(b"WAVEfmt "); out.extend(16u32.to_le_bytes());
+    out.extend(1u16.to_le_bytes()); out.extend(channels.to_le_bytes()); out.extend(rate.to_le_bytes());
+    out.extend((rate * channels as u32 * 2).to_le_bytes()); out.extend((channels * 2).to_le_bytes()); out.extend(16u16.to_le_bytes());
+    out.extend(b"data"); out.extend(size.to_le_bytes());
+    for sample in samples { out.extend(sample.to_le_bytes()); }
+    out
+}
+
+/// MP3 的波纹：count 根柱子，0–100，最响的一根是 100（WAV 由面板自己算）
+fn peaks(path: &str, count: usize) -> Result<Vec<u32>, String> {
+    let (_, _, samples) = decode_mp3(path)?;
+    let bars: Vec<u32> = (0..count).map(|i| samples[samples.len() * i / count..samples.len() * (i + 1) / count].iter().map(|s| s.unsigned_abs() as u32).max().unwrap_or(0)).collect();
+    let top = bars.iter().copied().max().unwrap_or(0).max(1);
+    Ok(bars.iter().map(|b| b * 100 / top).collect())
+}
+
+#[derive(Default)]
+struct Deck { path: String, copy: Option<PathBuf>, length: u64 }
+
+impl Deck {
+    fn close(&mut self) {
+        if let Some(copy) = self.copy.take() {
+            let _ = mci("close ax");
+            let _ = std::fs::remove_file(copy);
+        }
+        self.path.clear();
+        self.length = 0;
+    }
+
+    /// MCI 不认太长的路径，先复制到数据目录里的短名字再打开
+    fn open(&mut self, path: &str) -> Result<(), String> {
+        self.close();
+        let kind = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let copy = data_dir().join("preview.wav");
+        match kind.as_str() {
+            "wav" => { std::fs::copy(path, &copy).map_err(|e| format!("读不了试听文件：{e}"))?; }
+            "mp3" => {
+                let (rate, channels, samples) = decode_mp3(path)?;
+                std::fs::write(&copy, wav_bytes(rate, channels, &samples)).map_err(|e| format!("写不了试听文件：{e}"))?;
+            }
+            _ => return Err("只能试听 WAV 和 MP3。".into()),
+        }
+        self.copy = Some(copy.clone());
+        let opened = mci(&format!("open \"{}\" type waveaudio alias ax", copy.display()))
+            .and_then(|_| mci("set ax time format milliseconds"))
+            .and_then(|_| mci("status ax length"));
+        match opened {
+            Ok(length) => { self.length = length.trim().parse().unwrap_or(0); self.path = path.to_string(); Ok(()) }
+            Err(e) => { self.close(); Err(format!("放不出来：{e}")) }
+        }
+    }
+
+    fn playing(&self) -> bool { self.copy.is_some() && mci("status ax mode").map_or(false, |m| m == "playing") }
+
+    fn run(&mut self, order: &Order) -> Result<Value, String> {
+        match order.action.as_str() {
+            "play" => {
+                if self.path != order.path { self.open(&order.path)?; }
+                let from = (order.at.max(0.0) * 1000.0) as u64;
+                let from = if from >= self.length { 0 } else { from };
+                mci(&format!("play ax from {from}")).map_err(|e| format!("放不出来：{e}"))?;
+            }
+            "pause" => { if self.playing() { let _ = mci("pause ax"); } }
+            "stop" => self.close(),
+            "status" => {}
+            _ => return Err("没有这个操作。".into()),
+        }
+        let position = if self.copy.is_some() { mci("status ax position").ok().and_then(|p| p.trim().parse::<u64>().ok()).unwrap_or(0) } else { 0 };
+        Ok(json!({"ok": true, "playing": self.playing(), "position": position as f64 / 1000.0, "length": self.length as f64 / 1000.0}))
+    }
+}
+
+fn deck() -> &'static Mutex<Sender<Order>> {
+    static DECK: OnceLock<Mutex<Sender<Order>>> = OnceLock::new();
+    DECK.get_or_init(|| {
+        let (tx, rx) = channel::<Order>();
+        std::thread::spawn(move || {
+            let mut deck = Deck::default();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(order) => { let result = deck.run(&order); let _ = order.reply.send(result); }
+                    // 面板播放时会一直来问进度；没人问了说明面板或 Premiere 已关，停下来
+                    Err(RecvTimeoutError::Timeout) => deck.close(),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        Mutex::new(tx)
+    })
+}
+
+/// { action: play|pause|stop|status, path, at } → { playing, position, length }，单位秒；{ action: peaks, path, count } → { peaks }
+pub fn handle(body: &Value) -> ApiResult<Value> {
+    let text = |key: &str| body[key].as_str().unwrap_or("").to_string();
+    let (reply, answer) = channel();
+    let order = Order { action: text("action"), path: text("path"), at: body["at"].as_f64().unwrap_or(0.0), reply };
+    if order.action == "play" && !Path::new(&order.path).is_file() { return bad("试听文件不在了，请重新下载。"); }
+    if order.action == "peaks" {
+        if !order.path.to_lowercase().ends_with(".mp3") || !Path::new(&order.path).is_file() { return bad("只能分析 MP3。"); }
+        return match peaks(&order.path, body["count"].as_u64().unwrap_or(64).clamp(1, 400) as usize) { Ok(p) => Ok(json!({"ok": true, "peaks": p})), Err(e) => bad(e) };
+    }
+    if deck().lock().unwrap_or_else(|e| e.into_inner()).send(order).is_err() { return bad("播放器没有响应。"); }
+    match answer.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(message)) => bad(message),
+        Err(_) => bad("播放器没有响应。"),
+    }
+}

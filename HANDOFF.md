@@ -1,7 +1,16 @@
-# AX Suno 配乐 · 交接文档（1.5.20，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.21，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.20-Windows（安装包）.zip，内含后台 2.5.0（没变）。外壳 14，退出 PR 重装。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.21-Windows（安装包）.zip，内含后台 2.6.0（新接口 /player，面板和后台要一起换）。外壳 15，退出 PR 重装。未复制共享盘。
+用户要求候选里每首有波纹、点击就能听。Windows 版 Premiere 的 UXP 面板放不出声音，所以由后台放：`ax-library-rs/src/player.rs` 用系统 MCI，单独线程，5 秒没人问进度就停；MP3 先用 symphonia 解成 WAV（MCI 估 MP3 时长会差一倍）。`/player` 只认面板的 X-AX-Panel 头。
+面板 `renderTakes`：每个版本一张卡片，64 根柱子，点哪里从哪里放，「用这版」换版本。要落轨的版本自动下载并画波纹（已选过保存位置时），其余点了再下；波纹存在 job.clips[].peaks。
+Suno 已关掉直接在线播放的地址（页面 audio_url 是 forbidden，CDN 403），所以是用官方 audio-download 下载 WAV 后播放，不要去绕。
+验证：面板 40/40；六组后台联动（含新的 tests/player-flow.py，真实系统播放静音文件）和 browser-local 通过；Chrome 模拟通过。真实 Suno 歌曲、真实 Premiere 未执行。
+还没做：歌曲库内容同步到配乐方案和候选落轨。
+下一步：用户装 1.5.21，生成三首后在候选里试听、换版本、落轨。
+
+### 1.5.20 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.20-Windows（安装包）.zip，内含后台 2.5.0（没变）。外壳 14，退出 PR 重装。未复制共享盘。
 生成完自动进「候选落轨」1.5.19 已有；1.5.20 补上等待途中出错（断网、登录过期）后自动重试，间隔 3–30 秒，只查询不扣积分，不用再手动点「查找本集任务」。
 验证：面板 39/39，browser-local 通过，Chrome 模拟连续三轮断网后自动进候选。真实 Suno 和 Premiere 未执行。
 下一步：同 1.5.19，用户装 1.5.20 后生成三首试用。
@@ -134,7 +143,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.20 --no-share
+python release_ax.py 1.5.21 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell

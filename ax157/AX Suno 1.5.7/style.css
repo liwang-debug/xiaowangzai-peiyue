@@ -270,3 +270,18 @@ button.episode.on { background: #1f2340; border-color: #7b8cff; color: #e8ebff; 
 .tree-cues > button { margin-left: 8px; }
 
 .piece-title { margin: 12px 0 0; color: #c3caff; font-size: 12px; font-weight: 700; }
+
+/* 候选试听卡片 */
+.take { margin: 6px 0; padding: 8px 10px; border: 1px solid #2a2e36; border-radius: 8px; background: #0d0e11; }
+.take.picked { border-color: #7b8cff; background: #14172a; }
+.take-head { display: flex; flex-direction: row; align-items: center; }
+.take-title { flex: 1 1 auto; margin-left: 8px; font-size: 12px; }
+.take-time { margin-right: 8px; color: #8a91a0; font-size: 11px; }
+button.take-play { width: 38px; min-height: 26px; padding: 2px 0; margin: 0; }
+button.take-use { width: auto; min-height: 24px; padding: 2px 9px; margin: 0; font-size: 11px; }
+.take.picked button.take-use { color: #c3caff; border-color: #7b8cff; }
+.wave { display: flex; flex-direction: row; align-items: center; height: 40px; margin-top: 6px; }
+.slot { flex: 1 1 0; display: flex; flex-direction: column; justify-content: center; height: 40px; padding: 0 1px; cursor: pointer; }
+.bar { width: 100%; border-radius: 1px; background: #4a5162; }
+.bar.on { background: #8f9dff; }
+.take-note { margin: 4px 0 0; color: #8a91a0; font-size: 11px; }

@@ -96,6 +96,14 @@ class LibraryClient {
     }
   }
 
+  // 后台放声音：action 是 play / pause / stop / status / peaks
+  async player(action, more) {
+    try { return await this._post('/player', { action, ...more }, { 'X-AX-Panel': '1' }); } catch (error) {
+      if (/没有这个接口/.test(error.message)) throw new Error('后台版本太旧，放不了声音，请换成新包里的 AX曲库后台.exe。');
+      throw error;
+    }
+  }
+
   async stats() {
     try { return await this._get('/stats'); } catch { return null; }
   }

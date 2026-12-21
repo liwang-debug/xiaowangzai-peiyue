@@ -28,7 +28,7 @@ try:
    h=api('/health')
    break
   except OSError: time.sleep(.1)
- assert h['version']=='2.5.0-rust' and h['tracks']==0 and proc.poll() is None
+ assert h['version']=='2.6.0-rust' and h['tracks']==0 and proc.poll() is None
  assert api('/scan',dict(root=str(music)))['added']==1
  for name in ['温暖2.wav','反击英雄.wav']:
   (music/name).write_bytes((music/'温暖 warm.wav').read_bytes())

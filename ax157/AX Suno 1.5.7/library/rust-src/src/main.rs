@@ -8,6 +8,7 @@ mod bridge;
 mod llm;
 mod script;
 mod moods;
+mod player;
 mod prompts;
 mod store;
 mod suno;
