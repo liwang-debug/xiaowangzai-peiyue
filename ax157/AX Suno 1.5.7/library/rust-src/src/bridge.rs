@@ -298,9 +298,9 @@ impl Bridge {
             "login" => self.login(),
             // 先看登录窗口和登录状态，免得白等脚本超时
             "renew" if self.health().map_or(false, |h| h["renewable"].as_bool() == Some(false)) =>
-                bad("登录窗口没有打开。先点「打开登录窗口」，登录后再保存。"),
+                bad("登录窗口没有打开。先点「登录 Suno」或「打开登录窗口」。"),
             "check" if self.health().map_or(false, |h| h["cookieConfigured"].as_bool() == Some(false)) =>
-                bad("还没有保存登录。先打开登录窗口登录，再点「我已登录，保存」。"),
+                bad("还没有保存登录。先点「登录 Suno」。"),
             "renew" => match self.call("/renew", 40) {
                 Some(r) if r["ok"].as_bool() == Some(true) => Ok(json!({"ok": true, "loginLeft": r["loginLeft"]})),
                 Some(r) => bad(r["message"].as_str().unwrap_or("没读到登录信息。").to_string()),

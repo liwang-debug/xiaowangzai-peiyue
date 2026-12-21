@@ -2,7 +2,7 @@
  * 热更新只换 bundle.json 里列的界面、样式和脚本；改了 manifest.json 或本文件时把 SHELL 加一，这种更新必须关 PR 重装。 */
 (function (root) {
   'use strict';
-  const SHELL = 4;
+  const SHELL = 5;
   function parseVer(v) { return String(v || '').split('.').map(n => parseInt(n, 10) || 0); }
   function newer(a, b) {
     const x = parseVer(a), y = parseVer(b);

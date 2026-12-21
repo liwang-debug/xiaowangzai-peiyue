@@ -1,7 +1,14 @@
-# AX Suno 配乐 · 交接文档（1.5.10，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.11，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.10-Windows（安装包）.zip，内含后台 2.1.0；只换后台用 dist/AX曲库后台-2.1.0-Windows.zip（关掉旧后台再解压启动，1.5.9 面板可不重装）。外壳 4，升级面板需退出 PR 重装，不能从 1.5.9 热更新。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.11-Windows（安装包）.zip，内含后台 2.2.0；面板和后台必须一起换。外壳 5，退出 PR 重装，不能热更新。未复制共享盘。
+按用户要求：Suno 官方登录移到后台「Suno 桥接」页，面板不再有连接步骤，每 5 秒跟一次后台登录状态；去掉「写歌」页，MusicBuddy 卡片移到「歌曲库」页。苏诺之音仍在面板设置里连接。
+实现：`ax-library-rs/src/suno.rs` 做 OAuth（回调 127.0.0.1:47399 自动接收）、DPAPI 加密存令牌（suno_auth.bin）、续期，`POST /suno/mcp` 转发到 Suno 官方 MCP，只认 X-AX-Panel / X-AX-Page 头和本机 Host；读 Windows 系统代理。授权页在桥接的登录浏览器里打开，成功后顺手保存下载登录。面板 `lib/suno.js` 只剩 BackendAuth。
+验证：面板 29/29，Rust 11/11，backend-flow 通过，`python tests/suno-login-flow.py`（模拟 Suno）18 项通过，整面板 Chrome 模拟无报错，真实 Suno 授权页能打开。真实登录、生成、下载、Premiere 内操作未执行。
+下一步：用户装 1.5.11，打开新后台点「登录 Suno」，确认面板自动变成已连接，再读歌曲库、下载一首。
+
+### 1.5.10 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.10-Windows（安装包）.zip，内含后台 2.1.0；只换后台用 dist/AX曲库后台-2.1.0-Windows.zip（关掉旧后台再解压启动，1.5.9 面板可不重装）。外壳 4，升级面板需退出 PR 重装，不能从 1.5.9 热更新。未复制共享盘。
 后台 2.1.0 内嵌 Suno 桥接：exe 自带精简 Python 3.12.10 和原版桥接脚本（未改），释放到 %APPDATA%\AX-Suno-Bridge\bridge-runtime，随后台启动和退出，意外退出最多自动重启 3 次。新增「Suno 桥接」页：状态、登录、验证、自动启动开关、换掉旧桥接。面板只改了提示文字。安装包不再单独带 bridge/，免得两份抢 17832。
 验证：面板测试随发版通过，python tests/backend-flow.py 10/10，node tests/browser-local.mjs 通过，Rust 8/8。隔离端口和数据目录实测：自动启动、崩溃重启、随后台退出、沿用和替换旧桥接、端口被占用、登录窗口打开且关后台后保留。「撤掉旧版开机自启」只写了代码，未执行。真实 Suno 登录、真实歌曲下载、没装 Python 的电脑、Premiere 内操作均未执行。
 下一步：用户打开新后台，在「Suno 桥接」页点「换成内置桥接」，登录后验证，再从 Premiere 下载一首自己的歌。
@@ -63,7 +70,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.10 --no-share
+python release_ax.py 1.5.11 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell

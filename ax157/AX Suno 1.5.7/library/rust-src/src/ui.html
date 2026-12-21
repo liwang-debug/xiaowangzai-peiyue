@@ -132,7 +132,7 @@ textarea:focus,.in:focus{border-color:#7b8cff}
 .svc .dot{width:12px;height:12px}
 .svc .grow{flex:1;min-width:0}.svc b{font-size:16px}
 .dot.err{background:#ff6b7d;box-shadow:0 0 0 3px rgba(255,107,125,.15)}
-.checks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.checks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px}
 .check{background:#13151c;border:1px solid #1f2230;border-radius:14px;padding:14px;min-width:0}
 .check .row{display:flex;align-items:center;gap:8px;font-weight:600}
 .check p{margin:6px 0 0;font-size:12px;color:#8a90a6;word-break:break-word;user-select:text}
@@ -274,7 +274,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
       </div>
       <!-- 设置 -->
       <div class="view" id="view-bridge">
-        <h1>Suno 桥接</h1><p class="sub">Premiere 面板下载 Suno 歌曲时会用到。只下载你自己有权使用的歌。</p>
+        <h1>Suno 桥接</h1><p class="sub">在这里登录一次，Premiere 面板的生成、歌曲库和下载都能用。只下载你自己有权使用的歌。</p>
         <div class="svc">
           <span class="dot" id="br-dot"></span>
           <div class="grow"><b id="br-title">正在检查…</b><div class="sub" id="br-info"></div></div>
@@ -284,17 +284,20 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
           <button class="btn ghost" id="br-stop" style="display:none">停止</button>
         </div>
         <div class="checks">
-          <div class="check"><div class="row"><span class="dot" id="br-login-dot"></span>Suno 登录</div><p id="br-login"></p></div>
+          <div class="check"><div class="row"><span class="dot" id="su-dot"></span>Suno 账号（生成、歌曲库）</div><p id="su-info"></p></div>
+          <div class="check"><div class="row"><span class="dot" id="br-login-dot"></span>下载登录（桥接）</div><p id="br-login"></p></div>
           <div class="check"><div class="row"><span class="dot" id="br-chrome-dot"></span>浏览器</div><p id="br-chrome"></p></div>
           <div class="check"><div class="row"><span class="dot" id="br-ffmpeg-dot"></span>ffmpeg（转 mp3 / wav）</div><p id="br-ffmpeg"></p></div>
         </div>
         <div class="card">
           <div class="cardhead"><h2>登录 Suno</h2><span class="sub" id="br-who"></span></div>
-          <p class="hint" style="margin:0 0 12px">1. 点「打开登录窗口」，在新开的浏览器里登录 Suno。<br>2. 登录好后回到这里，点「我已登录，保存」。<br>登录窗口留着别关，到期前会自动续期。登录信息只存在这台电脑。</p>
+          <p class="hint" style="margin:0 0 12px">点「登录 Suno」，在新开的浏览器里登录并同意授权，后面会自动完成，不用复制地址。<br>登录窗口最小化就行，先别关，下载登录靠它自动续期。登录信息只存在这台电脑。</p>
           <div class="steps">
-            <button class="btn pri" id="br-login-open">打开登录窗口</button>
-            <button class="btn" id="br-login-save">我已登录，保存</button>
-            <button class="btn ghost" id="br-check">验证登录</button>
+            <button class="btn pri" id="su-login">登录 Suno</button>
+            <button class="btn" id="br-login-save">重新保存下载登录</button>
+            <button class="btn ghost" id="br-check">验证下载登录</button>
+            <button class="btn ghost" id="br-login-open">打开登录窗口</button>
+            <button class="btn ghost" id="su-logout" style="display:none">断开账号</button>
           </div>
         </div>
         <div class="card">
@@ -713,7 +716,7 @@ function renderBridge(b) {
   const on = b.state === 'running', external = b.mode === 'external';
   // 只有登录、浏览器、ffmpeg 都齐了，左侧才显示「可用」
   const expired = typeof b.loginLeft === 'number' && b.loginLeft <= 0;
-  const usable = on && b.loggedIn && !(expired && !b.renewable) && b.chrome && b.ffmpeg;
+  const usable = suno.connected && on && b.loggedIn && !(expired && !b.renewable) && b.chrome && b.ffmpeg;
   $('nav-bridge').textContent = usable ? '可用' : on ? '待设置' : b.state === 'starting' ? '启动中' : b.state === 'error' ? '异常' : '未启动';
   $('nav-bridge').className = usable || b.state === 'starting' ? '' : 'alert';
   setDot('br-dot', on ? 'ok' : b.state === 'starting' ? 'warn' : b.state === 'error' ? 'err' : '');
@@ -732,9 +735,9 @@ function renderBridge(b) {
   else {
     const left = b.loginLeft;
     setDot('br-login-dot', !b.loggedIn ? 'err' : expired ? (b.renewable ? 'warn' : 'err') : 'ok');
-    $('br-login').textContent = !b.loggedIn ? '还没登录，按下面两步操作。'
-      : expired ? (b.renewable ? '已到期，下载时会自动续期。' : '已到期，重新打开登录窗口再保存一次。')
-      : typeof left === 'number' ? `已保存，还有 ${leftText(left)}到期${b.renewable ? '，会自动续期' : '；登录窗口已关，到期后要重新保存'}。` : '已保存，点「验证登录」确认能用。';
+    $('br-login').textContent = !b.loggedIn ? '还没保存。点「登录 Suno」会自动保存。'
+      : expired ? (b.renewable ? '已到期，下载时会自动续期。' : '已到期。打开登录窗口，再点「重新保存下载登录」。')
+      : typeof left === 'number' ? `已保存，还有 ${leftText(left)}到期${b.renewable ? '，会自动续期' : '；登录窗口已关，到期后要重新保存'}。` : '已保存，点「验证下载登录」确认能用。';
     setDot('br-chrome-dot', b.chrome ? 'ok' : 'err');
     $('br-chrome').textContent = b.chrome || '没找到 Chrome 或 Edge，请先安装一个。';
     setDot('br-ffmpeg-dot', b.ffmpeg ? 'ok' : 'err');
@@ -742,7 +745,49 @@ function renderBridge(b) {
   }
   for (const id of ['br-login-save', 'br-check']) if (!$(id).dataset.busy) $(id).disabled = !on;
 }
-async function loadBridge() { try { renderBridge(await api('/bridge')); } catch { $('nav-bridge').textContent = '…'; } }
+// 账号信息走和面板一样的转发接口，只读，不扣积分
+let suno = { connected: false }, sunoAccount = '';
+async function sunoRpc(method, params, extra = {}, id = 1) {
+  const res = await fetch('/suno/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AX-Page': '1', ...extra }, body: JSON.stringify({ jsonrpc: '2.0', method, params, ...(id ? { id } : {}) }) });
+  const text = await res.text();
+  if (!res.ok) { let e; try { e = JSON.parse(text).error; } catch {} throw new Error(typeof e === 'string' ? e : `Suno 返回 HTTP ${res.status}`); }
+  if (!id) return null;
+  const parts = text.includes('data:') ? text.split(/\r?\n\r?\n/).map((b) => b.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n')).filter(Boolean) : [text];
+  const message = parts.map((p) => JSON.parse(p)).find((m) => m.id === id);
+  if (!message || message.error) throw new Error(message?.error?.message || 'Suno 没有返回结果');
+  return { result: message.result, session: res.headers.get('mcp-session-id') };
+}
+async function readAccount() {
+  const hello = await sunoRpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'ax-suno-premiere', version: '1.0.0' } });
+  const extra = { 'MCP-Protocol-Version': hello.result.protocolVersion, ...(hello.session ? { 'MCP-Session-Id': hello.session } : {}) };
+  await sunoRpc('notifications/initialized', undefined, extra, 0);
+  const { result } = await sunoRpc('tools/call', { name: 'account-usage', arguments: {} }, extra, 2);
+  let data = result.structuredContent;
+  if (!data) for (const part of result.content || []) { try { data = JSON.parse(part.text); break; } catch {} }
+  const a = data?.suno_account || {};
+  return `${a.plan?.name || '套餐未知'} · 剩余积分 ${a.credits_remaining ?? '?'}`;
+}
+let sunoSeen = false;
+async function loadSuno() {
+  const before = suno.connected;
+  try { suno = await api('/suno'); } catch { return; }
+  if (!suno.connected) sunoAccount = '';
+  else if (!sunoAccount) {
+    sunoAccount = '正在读取账号…';
+    readAccount().then((t) => { sunoAccount = t; }, (e) => { sunoAccount = `账号信息没读到：${e.message}`; }).finally(renderSuno);
+  }
+  if (sunoSeen && !before && suno.connected) toast('Suno 已登录，Premiere 面板会自动连上');
+  sunoSeen = true;
+  renderSuno();
+}
+function renderSuno() {
+  setDot('su-dot', suno.connected ? 'ok' : suno.waiting ? 'warn' : 'err');
+  $('su-info').textContent = suno.connected ? `已登录 · ${sunoAccount}` : suno.waiting ? '等你在浏览器里登录并同意授权…' : suno.message || '还没登录，点下面的「登录 Suno」。';
+  if (!$('su-login').disabled) $('su-login').textContent = suno.connected ? '重新登录 / 换账号' : '登录 Suno';
+  $('su-login').className = suno.connected ? 'btn' : 'btn pri';
+  $('su-logout').style.display = suno.connected ? '' : 'none';
+}
+async function loadBridge() { await loadSuno(); try { renderBridge(await api('/bridge')); } catch { $('nav-bridge').textContent = '…'; } }
 function bridgeAction(id, text, work) {
   $(id).onclick = async () => {
     $(id).dataset.busy = '1';
@@ -756,7 +801,9 @@ bridgeAction('br-takeover', '切换中…', async () => {
 });
 bridgeAction('br-restart', '重启中…', async () => renderBridge(await api('/bridge/restart', {})));
 bridgeAction('br-stop', '停止中…', async () => renderBridge(await api('/bridge/stop', {})));
-bridgeAction('br-login-open', '打开中…', async () => { await api('/bridge/login', {}); toast('登录窗口已打开，登录后回来点「我已登录，保存」'); });
+bridgeAction('su-login', '打开中…', async () => { await api('/suno/login', {}); sunoAccount = ''; toast('登录窗口已打开，登录并同意授权就行，后面自动完成'); });
+bridgeAction('su-logout', '断开中…', async () => { if (confirm('断开后 Premiere 面板不能生成和读取 Suno 歌曲库，要重新登录。继续吗？')) await api('/suno/logout', {}); });
+bridgeAction('br-login-open', '打开中…', async () => { await api('/bridge/login', {}); toast('登录窗口已打开，登录后回来点「重新保存下载登录」'); });
 async function verifyLogin() { const r = await api('/bridge/check', {}); $('br-who').textContent = `当前账号：${r.who}`; toast(`登录有效：${r.who}`); }
 bridgeAction('br-login-save', '保存中…', async () => { await api('/bridge/renew', {}); await verifyLogin(); });
 bridgeAction('br-check', '验证中…', verifyLogin);
@@ -800,6 +847,7 @@ $('btn-match').onclick = () => busy($('btn-match'), '匹配中…', async () => 
   } catch (e) { toast('读取曲库失败：' + e.message, { err: true }); }
   poll(); setInterval(poll, 5000);
   loadBridge(); setInterval(loadBridge, 5000);
+  if (location.hash === '#bridge') showView('bridge');
 })();
 </script>
 </body></html>

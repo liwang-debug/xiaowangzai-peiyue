@@ -216,20 +216,6 @@ class SunoCn {
     return { plan: LABEL, credits: points, total: pick(data, 'total', 'count') };
   }
 
-  // 免费写词：返回 { title, lyrics, styleTags }
-  async lyrics({ prompt, genre, mood, language }) {
-    if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 1000) throw new SunoError('灵感需要 1–1000 字。');
-    const args = { prompt: prompt.trim() };
-    if (genre) args.genre = genre;
-    if (mood) args.mood = mood;
-    if (language) args.language = language;
-    const data = await this.call('music_generate_lyrics', args);
-    const lyrics = text(pick(data, 'lyrics', 'text', 'content'), 5000);
-    if (data.isError || !lyrics) throw failure(data, `${LABEL}没有写出歌词`);
-    const tags = pick(data, 'styleTags', 'style_tags', 'style', 'tags');
-    return { title: text(pick(data, 'title', 'name'), 80), lyrics, styleTags: text(Array.isArray(tags) ? tags.join(', ') : tags, 300) };
-  }
-
   // 报价（不扣费）。纯音乐：inspiration + instrumental；有歌词：custom
   async quote({ prompt, title, lyrics, styleTags, instrumental = true, model }) {
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 3000) throw new SunoError('提示词需要 1–3000 字符。');

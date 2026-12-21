@@ -133,27 +133,4 @@ async function analyzeEpisode({ fetch: fetcher, provider = 'deepseek', key, mode
   return { brief, cues, prompt, plan, lines: lines.length };
 }
 
-// 写词（Suno 官方没有写词工具时用）：返回 { title, lyrics }
-async function writeLyrics({ fetch: fetcher, provider = 'deepseek', key, model, idea }) {
-  const conf = PROVIDERS[provider];
-  if (!conf) throw new Error('不认识的分析模型。');
-  if (!key) throw new Error(`请先在「设置」里填 ${conf.label} 的 API Key。`);
-  const response = await fetcher(conf.url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${String(key).trim()}` },
-    body: JSON.stringify({ model: (model && String(model).trim()) || conf.model, temperature: 0.8, response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: '你是流行歌曲作词人。根据灵感写一首可以直接交给 Suno 演唱的原创中文歌词。只输出 JSON：{"title":"歌名","lyrics":"歌词，用 [Verse] [Pre-Chorus] [Chorus] [Bridge] [Outro] 分段，每段 2–6 行"}。不要抄现成歌词。' },
-        { role: 'user', content: `灵感：${String(idea).slice(0, 1000)}` },
-      ] }),
-  });
-  let data = null;
-  try { data = JSON.parse(await response.text()); } catch { /* 下面报错 */ }
-  if (!response.ok) throw new Error(`${conf.label} 写词失败（HTTP ${response.status}）${data?.error?.message ? `：${String(data.error.message).slice(0, 160)}` : ''}`);
-  const parsed = parsePlan(data?.choices?.[0]?.message?.content);
-  const lyrics = typeof parsed.lyrics === 'string' ? parsed.lyrics.trim().slice(0, 5000) : '';
-  if (!lyrics) throw new Error(`${conf.label} 没写出歌词，请再点一次。`);
-  return { title: typeof parsed.title === 'string' ? parsed.title.trim().slice(0, 80) : '', lyrics };
-}
-
-module.exports = { analyzeEpisode, writeLyrics, srtLines, normalize, parsePlan, PROVIDERS };
+module.exports = { analyzeEpisode, srtLines, normalize, parsePlan, PROVIDERS };

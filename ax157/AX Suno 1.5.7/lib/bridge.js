@@ -95,7 +95,7 @@ class Bridge {
       return {
         ready: false,
         reason: 'no-cookie',
-        hint: '还没登录 Suno。打开「AX曲库后台」的「Suno 桥接」页，点「打开登录窗口」，登录后保存。',
+        hint: '还没登录 Suno。打开「AX曲库后台」的「Suno 桥接」页，点「登录 Suno」。',
       };
     }
     // 登录态体检（新版服务才有 loginLeft 字段）：提前拦下，别等录制时 401 再退回网页下载。
@@ -105,7 +105,7 @@ class Bridge {
           ready: false,
           reason: 'login-not-session',
           hint: '桥接里存的不是 __session（多半是 __client，跨机器或过期就会失效）。'
-            + '到「AX曲库后台」的「Suno 桥接」页重新登录并保存一次即可。',
+            + '到「AX曲库后台」的「Suno 桥接」页点「重新登录」即可。',
         };
       }
       if (typeof h.loginLeft === 'number' && h.loginLeft <= 0) {
@@ -114,7 +114,7 @@ class Bridge {
           ready: false,
           reason: 'login-expired',
           hint: `桥接登录已过期（约 ${mins} 分钟前失效）。`
-            + '到「AX曲库后台」的「Suno 桥接」页打开登录窗口，登录后点「我已登录，保存」。',
+            + '到「AX曲库后台」的「Suno 桥接」页点「打开登录窗口」，登录后点「重新保存下载登录」。',
         };
       }
     }

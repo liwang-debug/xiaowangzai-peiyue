@@ -3,7 +3,7 @@
       <div class="brand brand-row">
         <div class="logo" aria-hidden="true">AX</div>
         <div class="brand">
-          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.10</span></h1>
+          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.11</span></h1>
           <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
         </div>
       </div>
@@ -20,7 +20,6 @@
 
     <div class="navigation">
       <button id="view-score" class="tab active">配乐方案</button>
-      <button id="view-song" class="tab">写歌</button>
       <button id="view-results" class="tab">候选落轨</button>
       <button id="view-batch" class="tab">歌曲库</button>
       <button id="view-local" class="tab">本地库</button>
@@ -53,37 +52,6 @@
             <textarea id="prompt" class="prompt" maxlength="3000" placeholder="可以直接粘贴写好的英文提示词"></textarea>
           </label>
           <button id="generate" class="primary full">生成整集配乐（扣积分，出 2 版）</button>
-        </div>
-      </div>
-
-      <div id="page-song" class="page" style="display: none">
-        <div class="card song-card">
-          <p class="eyebrow accent">一句心情、一段故事，都可以是开始</p>
-          <h2 class="big">想写一首什么歌？</h2>
-          <textarea id="song-idea" class="prompt" maxlength="1000" placeholder="例如：女主被当众羞辱后反击，鼓点和弦乐层层推高，副歌爆发，燃、爽、解气"></textarea>
-          <p class="eyebrow">灵感（按曲库分类，点一下填入，会顺带设好要不要人声）：</p>
-          <div id="idea-chips" class="chips"></div>
-          <label class="check"><input id="song-instrumental" type="checkbox"> 纯音乐（不要人声）</label>
-          <button id="song-lyrics-btn" class="full">帮我写歌词（免费）</button>
-          <label class="field">歌名
-            <input id="song-title" type="text" maxlength="80" placeholder="写词后自动填，也可以自己改">
-          </label>
-          <label class="field">歌词（留空就由 AI 按灵感自由发挥）
-            <textarea id="song-lyrics" class="prompt" maxlength="5000" placeholder="[Verse]&#10;…&#10;[Chorus]&#10;…"></textarea>
-          </label>
-          <button id="song-make" class="primary full">让灵感成歌（先报价，不扣费）</button>
-          <p id="song-status" class="description note" role="status">出歌后会出现在「歌曲库」最上面，可试听、下载或导入本集素材箱。</p>
-        </div>
-        <div class="card buddy-card">
-          <div class="line">
-            <h2>用 MusicBuddy 创作</h2>
-            <span class="tag">腾讯音乐人</span>
-          </div>
-          <p class="description note">在浏览器里用对话写词、作曲、编曲。网页下载的歌存进保存位置后，面板会在 30 分钟内自动导入本集素材箱。需要你自己的 MusicBuddy 账号（平台内测中）。</p>
-          <button id="buddy-open" class="primary full">打开 MusicBuddy，等待下载</button>
-          <p id="buddy-folder" class="description note">还没选保存位置，点上面按钮时会先让你选。建议选浏览器的下载文件夹。</p>
-          <button id="buddy-folder-pick" class="quiet full">更换保存位置</button>
-          <p id="buddy-status" class="description note" role="status"></p>
         </div>
       </div>
 
@@ -164,6 +132,17 @@
           </label>
           <button id="public-open" class="full">下载公开歌并导入</button>
         </div>
+        <div class="card buddy-card">
+          <div class="line">
+            <h2>用 MusicBuddy 创作</h2>
+            <span class="tag">腾讯音乐人</span>
+          </div>
+          <p class="description note">在浏览器里用对话写词、作曲、编曲。网页下载的歌存进保存位置后，面板会在 30 分钟内自动导入本集素材箱。需要你自己的 MusicBuddy 账号（平台内测中）。</p>
+          <button id="buddy-open" class="primary full">打开 MusicBuddy，等待下载</button>
+          <p id="buddy-folder" class="description note">还没选保存位置，点上面按钮时会先让你选。建议选浏览器的下载文件夹。</p>
+          <button id="buddy-folder-pick" class="quiet full">更换保存位置</button>
+          <p id="buddy-status" class="description note" role="status"></p>
+        </div>
       </div>
 
       <div id="page-local" class="page" style="display: none">
@@ -237,6 +216,10 @@
               <option value="sunocn">苏诺之音（suno.cn）</option>
             </select>
           </label>
+          <p id="account" class="description note"></p>
+          <button id="suno-login" class="primary full" style="display: none">去后台登录</button>
+          <button id="suno-tools" class="quiet full" style="display: none">查看 Suno 全部工具（只读，不扣积分）</button>
+          <p id="suno-tools-list" class="description note batch-list"></p>
           <p class="description note">两个平台的账号和积分互相独立。苏诺之音是第三方平台，生成前会先报价，你确认后才扣它的积分。</p>
         </div>
         <div class="card">
@@ -274,19 +257,6 @@
           <button id="cn-login" class="primary full">连接苏诺之音</button>
           <p id="cn-account" class="description note"></p>
           <button id="cn-logout" class="quiet full">断开苏诺之音</button>
-        </div>
-        <div class="card">
-          <h2>连接 Suno 官方（只需一次）</h2>
-          <p class="description note">1. 点下面按钮，在浏览器登录 Suno 并同意。<br>2. 浏览器会跳到 127.0.0.1 开头、显示「无法访问」的页面，这是正常的。<br>3. 复制地址栏的整段地址，粘贴到下面，点「完成连接」。</p>
-          <button id="login" class="primary full">打开 Suno 授权</button>
-          <label class="field">浏览器跳转后的地址
-            <textarea id="callback" placeholder="http://127.0.0.1:47399/suno-callback?code=…"></textarea>
-          </label>
-          <button id="finish-login" class="full">完成连接</button>
-          <p id="account" class="description note"></p>
-          <button id="logout" class="quiet full">断开 Suno</button>
-          <button id="suno-tools" class="quiet full">查看 Suno 全部工具（只读，不扣积分）</button>
-          <p id="suno-tools-list" class="description note batch-list"></p>
         </div>
         <div class="card">
           <div class="line">

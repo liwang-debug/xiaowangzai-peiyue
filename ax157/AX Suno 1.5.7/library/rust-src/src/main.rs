@@ -7,6 +7,7 @@ mod api;
 mod bridge;
 mod moods;
 mod store;
+mod suno;
 
 use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
@@ -58,7 +59,8 @@ fn main() {
     let port: u16 = std::env::var("AX_LIBRARY_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(17881);
     let store = Arc::new(store::Store::new());
     let bridge = Arc::new(bridge::Bridge::new(store.clone()));
-    let app = Arc::new(api::App { store, bridge, port, started: Instant::now(), last_client: AtomicI64::new(0) });
+    let suno = Arc::new(suno::Suno::new(store.clone(), bridge.clone()));
+    let app = Arc::new(api::App { store, bridge, suno, port, started: Instant::now(), last_client: AtomicI64::new(0) });
 
     match api::serve(app.clone()) {
         Ok(()) => {

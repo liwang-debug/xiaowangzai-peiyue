@@ -257,12 +257,15 @@ dependencies = [
 
 [[package]]
 name = "ax-library"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
+ "base64",
+ "getrandom 0.4.4",
  "rfd",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tao",
  "tiny_http",
  "ureq",

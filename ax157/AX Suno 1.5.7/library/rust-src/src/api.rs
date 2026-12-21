@@ -13,6 +13,7 @@ pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-rust");
 pub struct App {
     pub store: Arc<Store>,
     pub bridge: Arc<crate::bridge::Bridge>,
+    pub suno: Arc<crate::suno::Suno>,
     pub port: u16,
     pub started: Instant,
     /// 最近一次非网页请求（面板）的时间，界面状态栏用
@@ -70,7 +71,7 @@ fn respond_json(request: Request, status: u16, value: &Value) {
     respond(request, status, serde_json::to_vec(value).unwrap_or_default(), "application/json; charset=utf-8");
 }
 
-fn query_map(query: &str) -> std::collections::HashMap<String, String> {
+pub fn query_map(query: &str) -> std::collections::HashMap<String, String> {
     query.split('&').filter(|s| !s.is_empty()).map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         (decode(k), decode(v))
@@ -145,6 +146,7 @@ impl App {
                           "hasKey": !key.is_empty(), "apiKeyTail": tail, "dataDir": self.store.data_path()}))
             }
             "/bridge" => Ok(self.bridge.status()),
+            "/suno" => Ok(self.suno.status()),
             "/moods" => Ok(json!({"ok": true, "moods": moods::MOODS.iter().map(|m| json!({"id": m.id, "label": m.label, "energy": m.energy, "kinds": m.kinds})).collect::<Vec<_>>()})),
             "/logs" => Ok(json!({"ok": true, "lines": *self.store.log.lock().unwrap_or_else(|e| e.into_inner())})),
             "/status" => {
@@ -240,7 +242,7 @@ impl App {
         let method = request.method().clone();
         let from_page = request.headers().iter().any(|h| h.field.equiv("X-AX-Page"));
         // 只把面板会调的接口算作「面板来访」，浏览器自己要 favicon 之类不算
-        let panel_api = matches!(path.as_str(), "/health" | "/stats" | "/tracks" | "/export" | "/scan" | "/tag" | "/track" | "/match");
+        let panel_api = matches!(path.as_str(), "/health" | "/stats" | "/tracks" | "/export" | "/scan" | "/tag" | "/track" | "/match" | "/suno" | "/suno/mcp");
         if !from_page && panel_api && method != Method::Options {
             self.last_client.store(crate::store::now(), Ordering::Relaxed);
         }
@@ -260,15 +262,27 @@ impl App {
         let result = if method == Method::Post {
             let mut raw = String::new();
             let _ = request.as_reader().read_to_string(&mut raw);
-            // 桥接操作只认后台自己的页面：别的网页带不了这个头（跨域预检不放行）
-            if path.starts_with("/bridge/") && !from_page {
-                return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作桥接。"}));
+            // 登录、桥接操作只认后台自己的页面，转发还认 Premiere 面板：别的网页带不了这些头（跨域预检不放行）。
+            // 再核对 Host，防止有人把自己的域名指到本机冒充同源
+            let head = |name: &'static str| request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
+            let local = head("Host").map_or(false, |h| h == format!("127.0.0.1:{}", self.port) || h == format!("localhost:{}", self.port));
+            let mcp = path == "/suno/mcp";
+            if (path.starts_with("/bridge/") || path.starts_with("/suno/")) && !(local && (from_page || (mcp && head("X-AX-Panel").is_some()))) {
+                return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作。"}));
+            }
+            if mcp {
+                let reply = self.suno.forward(&raw, head("MCP-Session-Id"), head("MCP-Protocol-Version"));
+                let mut response = Response::from_data(reply.body).with_status_code(reply.status).with_header(header("Cache-Control", "no-store"));
+                for (name, value) in [("Content-Type", Some(reply.kind)), ("Mcp-Session-Id", reply.session)] {
+                    if let Some(h) = value.and_then(|v| Header::from_bytes(name.as_bytes(), v.as_bytes()).ok()) { response = response.with_header(h); }
+                }
+                let _ = request.respond(response);
+                return;
             }
             let body: Value = serde_json::from_str(if raw.trim().is_empty() { "{}" } else { &raw }).unwrap_or(json!({}));
-            match path.strip_prefix("/bridge/") {
-                Some(action) => self.bridge.post(action, &body),
-                None => self.post(&path, &body),
-            }
+            if let Some(action) = path.strip_prefix("/bridge/") { self.bridge.post(action, &body) }
+            else if let Some(action) = path.strip_prefix("/suno/") { self.suno.post(action) }
+            else { self.post(&path, &body) }
         } else {
             self.get(&path, &query)
         };
@@ -287,7 +301,8 @@ impl App {
 pub fn serve(app: Arc<App>) -> Result<(), String> {
     let server = Server::http(("127.0.0.1", app.port)).map_err(|e| e.to_string())?;
     let server = Arc::new(server);
-    for _ in 0..8 {
+    // 等 Suno 出歌的转发会占住线程，多留几个给曲库
+    for _ in 0..16 {
         let server = server.clone();
         let app = app.clone();
         std::thread::spawn(move || {

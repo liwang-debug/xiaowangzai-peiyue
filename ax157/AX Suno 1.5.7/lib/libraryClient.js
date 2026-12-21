@@ -47,6 +47,11 @@ class LibraryClient {
     } catch { return null; }
   }
 
+  // Suno 登录状态 { connected, waiting }；后台没开或版本太旧返回 null
+  async suno() {
+    try { return await this._get('/suno', HEALTH_TIMEOUT_MS); } catch { return null; }
+  }
+
   async stats() {
     try { return await this._get('/stats'); } catch { return null; }
   }
