@@ -1,7 +1,14 @@
-# AX Suno 配乐 · 交接文档（1.5.12，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.13，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.12-Windows（安装包）.zip，内含后台 2.3.0；面板和后台必须一起换。外壳 6，退出 PR 重装，不能热更新。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.13-Windows（安装包）.zip，内含后台 2.3.1；面板和后台必须一起换。外壳 7，退出 PR 重装，不能热更新。未复制共享盘。
+修复：下载登录到期（黄点）时下载被拦。原因一，面板体检见到期就拦，走不到桥接里的续期；原因二，登录窗口最小化后网页冻结，`__session` 过期被浏览器丢掉，桥接续期只读到不能用的 `__client`。
+实现：`ax-library-rs/assets/wake_login.py` 清掉快过期的 `__session` 并刷新 suno.com 页面换新；`bridge.rs` 的 `keep_login` 每 20 秒检查，剩不到 5 分钟就续，失败隔 10 分钟再试；`/bridge/renew` 对面板开放（需 X-AX-Panel），面板 `bridgeReady()` 下载前先续。bridge/ 原脚本未改。
+验证：用真实登录窗口和隔离数据目录，放入过期凭证，后台 17 秒内自动续好且桥接登录校验通过；面板 Chrome 模拟到期后下载成功、续期失败有提示；面板 29/29，Rust 13/13，三套联动测试通过。真实歌曲下载、关掉登录窗口后由面板自动打开、Premiere 内操作未执行。
+下一步：用户装 1.5.13，放着超过 1 小时后下载一首，确认不再提示过期。
+
+### 1.5.12 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.12-Windows（安装包）.zip，内含后台 2.3.0；面板和后台必须一起换。外壳 6，退出 PR 重装，不能热更新。未复制共享盘。
 用户已确认 1.5.11 能安装、能下载。按用户要求：官方 Suno 默认下 WAV（苏诺之音多数只给 MP3，默认 MP3；手动改过各自记住）；勾选歌曲自动分类型；风格描述按类型存下来，在「配乐方案」页套用。
 实现：`ax-library-rs/src/prompts.rs` 新表 `songs`（id、描述、类型、是否手选），接口 `/songs`、`/songs/drop-prompt`、`/songs/file`；扫描时按文件名里的歌曲编号认出类型。面板桥接下载后改成「歌名 (编号前 8 位).wav」，同名两版不再互相覆盖。桥接的 WAV 是播放器音频转码，不是无损母带。
 验证：面板 29/29，Rust 13/13，`python tests/songs-flow.py` 13 项、suno-login-flow、backend-flow 通过，整面板 Chrome 模拟（勾选、改类型、套用、删除、连下两首同名歌）无报错，桥接的 WAV 转换用本机生成的音频实测通过。真实 Suno 歌曲下 WAV、真实风格描述的分类效果、Premiere 内操作未执行。
@@ -77,7 +84,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.12 --no-share
+python release_ax.py 1.5.13 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell

@@ -267,12 +267,12 @@ impl App {
         let result = if method == Method::Post {
             let mut raw = String::new();
             let _ = request.as_reader().read_to_string(&mut raw);
-            // 登录、桥接操作只认后台自己的页面，转发还认 Premiere 面板：别的网页带不了这些头（跨域预检不放行）。
+            // 登录、桥接操作只认后台自己的页面，转发和下载登录续期还认 Premiere 面板：别的网页带不了这些头（跨域预检不放行）。
             // 再核对 Host，防止有人把自己的域名指到本机冒充同源
             let head = |name: &'static str| request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
             let local = head("Host").map_or(false, |h| h == format!("127.0.0.1:{}", self.port) || h == format!("localhost:{}", self.port));
             let mcp = path == "/suno/mcp";
-            if (path.starts_with("/bridge/") || path.starts_with("/suno/")) && !(local && (from_page || (mcp && head("X-AX-Panel").is_some()))) {
+            if (path.starts_with("/bridge/") || path.starts_with("/suno/")) && !(local && (from_page || ((mcp || path == "/bridge/renew") && head("X-AX-Panel").is_some()))) {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作。"}));
             }
             if mcp {

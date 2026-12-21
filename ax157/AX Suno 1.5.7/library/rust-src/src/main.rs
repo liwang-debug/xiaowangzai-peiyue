@@ -69,6 +69,7 @@ fn main() {
             app.store.log(format!("AX 曲库后台 {} 已启动：http://127.0.0.1:{port}/ ，库里 {total} 首，数据在 {}", api::VERSION, app.store.data_path()));
             // 只有真正起了服务的这个进程管桥接，重复打开的窗口不管
             app.bridge.clone().watch();
+            app.bridge.clone().keep_login();
             if app.bridge.auto_start() {
                 let app = app.clone();
                 std::thread::spawn(move || {

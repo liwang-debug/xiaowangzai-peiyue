@@ -736,7 +736,7 @@ function renderBridge(b) {
     const left = b.loginLeft;
     setDot('br-login-dot', !b.loggedIn ? 'err' : expired ? (b.renewable ? 'warn' : 'err') : 'ok');
     $('br-login').textContent = !b.loggedIn ? '还没保存。点「登录 Suno」会自动保存。'
-      : expired ? (b.renewable ? '已到期，下载时会自动续期。' : '已到期。打开登录窗口，再点「重新保存下载登录」。')
+      : expired ? (b.renewable ? '已到期，正在自动续期，稍等一会儿。下载时也会先续好。' : '已到期。打开登录窗口，再点「重新保存下载登录」。')
       : typeof left === 'number' ? `已保存，还有 ${leftText(left)}到期${b.renewable ? '，会自动续期' : '；登录窗口已关，到期后要重新保存'}。` : '已保存，点「验证下载登录」确认能用。';
     setDot('br-chrome-dot', b.chrome ? 'ok' : 'err');
     $('br-chrome').textContent = b.chrome || '没找到 Chrome 或 Edge，请先安装一个。';

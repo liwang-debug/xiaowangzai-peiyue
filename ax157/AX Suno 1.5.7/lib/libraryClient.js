@@ -25,10 +25,10 @@ class LibraryClient {
     try { return JSON.parse(await response.text()); } catch { return null; }
   }
 
-  async _post(path, body) {
+  async _post(path, body, extra) {
     const response = await this.fetch(this.base + path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...extra },
       body: JSON.stringify(body ?? {}),
     });
     let data = null;
@@ -51,6 +51,9 @@ class LibraryClient {
   async suno() {
     try { return await this._get('/suno', HEALTH_TIMEOUT_MS); } catch { return null; }
   }
+
+  // 下载登录到期时让后台换新；登录窗口没开会自动打开
+  async renewLogin() { return this._post('/bridge/renew', { open: true }, { 'X-AX-Panel': '1' }); }
 
   // Suno 歌曲的类型和提示词；后台没开返回 null
   async songs() {

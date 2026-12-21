@@ -573,6 +573,17 @@ function showFormat() {
 }
 const isFormat = (path, format) => String(path ?? '').toLowerCase().endsWith(`.${format}`);
 
+// 桥接下载前体检；下载登录到期就先让后台续好，不拦下载
+async function bridgeReady() {
+  const diag = await bridge.diagnose();
+  if (!['login-expired', 'login-not-session'].includes(diag.reason)) return diag;
+  notice('下载登录到期了，正在自动续期…');
+  try { await libraryServer.renewLogin(); } catch (error) {
+    return { ...diag, hint: `下载登录自动续期没成功：${friendly(error).replace(/。$/, '')}` };
+  }
+  return bridge.diagnose();
+}
+
 // 桥接按「歌手 - 歌名」存，同名的两版会互相覆盖；改成带歌曲编号的名字，刷新后也认得出
 async function keepBridgeFile(folder, item, path, format) {
   const target = fileName(item, format);
@@ -900,7 +911,7 @@ async function fetchLocal(item, { anyFormat = false } = {}) {
     let bridgeHint = '';
     let bridgeTried = false;
     if (item.provider !== 'sunocn') {
-      const diag = await bridge.diagnose();
+      const diag = await bridgeReady();
       bridgeHint = diag.ready ? '' : diag.hint;
       if (diag.ready) {
         bridgeTried = true;
@@ -924,7 +935,7 @@ async function fetchLocal(item, { anyFormat = false } = {}) {
     renderSongs();
     await openPage(item);
     const bridgeTail = bridgeHint
-      ? '不花额度：' + bridgeHint
+      ? '不花额度：' + bridgeHint.replace(/。$/, '')
       : (bridgeTried ? '本地桥接这次没录成功，可到曲库后台的「设置与日志」看原因。'
         : '启用本地桥接可不花额度自动下');
     notice(`「${item.title}」需要额度，已在浏览器打开 Suno 页面。下载到保存位置后会自动导入，${bridgeTail}。`, true);
@@ -1041,7 +1052,7 @@ on('batch-start', async () => {
   let bridgePaths = [];
   let bridgeTried = false;
   let bridgeHint = '';
-  const bridgeDiag = web.length ? await bridge.diagnose() : { ready: false };
+  const bridgeDiag = web.length ? await bridgeReady() : { ready: false };
   bridgeHint = bridgeDiag.ready ? '' : bridgeDiag.hint;
   if (web.length && bridgeDiag.ready) {
     bridgeTried = true;

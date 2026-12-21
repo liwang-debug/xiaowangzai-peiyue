@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 const RUNTIME: &[u8] = include_bytes!("../assets/bridge-runtime.zip");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_RESTARTS: u32 = 3;
+const WAKE: &str = include_str!("../assets/wake_login.py");
+/// 下载凭证只有约 1 小时；剩不到 5 分钟就提前换
+const RENEW_BEFORE: i64 = 300;
 
 struct Running {
     child: Child,
@@ -34,6 +37,8 @@ pub struct Bridge {
     inner: Mutex<Inner>,
     /// 释放文件只允许一个线程做
     unpack: Mutex<()>,
+    /// 续期同一时间只做一次
+    renewing: Mutex<()>,
 }
 
 // ---------- Windows 作业对象 ----------
@@ -89,7 +94,7 @@ fn unpack_to(root: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 impl Bridge {
     pub fn new(store: Arc<Store>) -> Self {
         let port = std::env::var("AX_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(17832);
-        Bridge { port, store, inner: Mutex::new(Inner::default()), unpack: Mutex::new(()) }
+        Bridge { port, store, inner: Mutex::new(Inner::default()), unpack: Mutex::new(()), renewing: Mutex::new(()) }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> { self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -251,6 +256,53 @@ impl Bridge {
         });
     }
 
+    /// 看护线程：登录窗口开着时，凭证快到期就提前换好，下载时不用等
+    pub fn keep_login(self: Arc<Self>) {
+        std::thread::spawn(move || {
+            let mut failed = false;
+            loop {
+                // 失败后隔 10 分钟再试，免得一直刷新登录页
+                std::thread::sleep(Duration::from_secs(if failed { 600 } else { 20 }));
+                let Some(h) = self.health() else { failed = false; continue };
+                let due = h["cookieConfigured"].as_bool() == Some(true) && h["renewable"].as_bool() == Some(true)
+                    && h["loginLeft"].as_i64().map_or(true, |left| left < RENEW_BEFORE);
+                if !due { failed = false; continue; }
+                match self.renew(false) {
+                    Ok(_) => { failed = false; self.store.log("下载登录已自动续期。"); }
+                    Err(ApiError::Bad(e) | ApiError::Internal(e)) => { failed = true; self.store.log(format!("下载登录没续上：{e}")); }
+                }
+            }
+        });
+    }
+
+    /// 换一份新的下载凭证并存进桥接。open：登录窗口没开就先打开它
+    fn renew(&self, open: bool) -> ApiResult<Value> {
+        let _guard = self.renewing.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(h) = self.health() else { return bad("桥接没有响应，先启动桥接。") };
+        if h["renewable"].as_bool() == Some(false) {
+            if !open { return bad("登录窗口没有打开。先点「登录 Suno」或「打开登录窗口」。"); }
+            self.login()?;
+        }
+        // 先让登录页拿到新凭证；拿不到就不去读，免得把别的凭证存进去
+        let runtime = self.runtime().map_err(ApiError::Internal)?;
+        let script = runtime.join("wake_login.py");
+        std::fs::write(&script, WAKE).map_err(|e| ApiError::Internal(format!("续期脚本写不进去：{e}")))?;
+        let out = Self::python(&runtime, &script).arg(Self::scripts(&runtime)).arg(RENEW_BEFORE.to_string()).output()
+            .map_err(|e| ApiError::Internal(format!("续期没有运行起来：{e}")))?;
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+        if reply["ok"].as_bool() != Some(true) {
+            return match reply["reason"].as_str() {
+                Some("signed-out") => bad("登录窗口里的 Suno 没有登录，或网络连不上。请在登录窗口里登录 suno.com 后重试。"),
+                other => bad(format!("登录窗口没有响应（{}）。关掉它，再点「打开登录窗口」。", other.unwrap_or("没有返回结果"))),
+            };
+        }
+        match self.call("/renew", 40) {
+            Some(r) if r["ok"].as_bool() == Some(true) => Ok(json!({"ok": true, "loginLeft": r["loginLeft"]})),
+            Some(r) => bad(r["message"].as_str().unwrap_or("没读到登录信息。").to_string()),
+            None => bad("桥接没有响应，先启动桥接。"),
+        }
+    }
+
     pub fn status(&self) -> Value {
         let health = self.health();
         let auto = self.auto_start();
@@ -296,16 +348,10 @@ impl Bridge {
                 Ok(self.status())
             }
             "login" => self.login(),
-            // 先看登录窗口和登录状态，免得白等脚本超时
-            "renew" if self.health().map_or(false, |h| h["renewable"].as_bool() == Some(false)) =>
-                bad("登录窗口没有打开。先点「登录 Suno」或「打开登录窗口」。"),
+            "renew" => self.renew(body["open"].as_bool() == Some(true)),
+            // 先看登录状态，免得白等脚本超时
             "check" if self.health().map_or(false, |h| h["cookieConfigured"].as_bool() == Some(false)) =>
                 bad("还没有保存登录。先点「登录 Suno」。"),
-            "renew" => match self.call("/renew", 40) {
-                Some(r) if r["ok"].as_bool() == Some(true) => Ok(json!({"ok": true, "loginLeft": r["loginLeft"]})),
-                Some(r) => bad(r["message"].as_str().unwrap_or("没读到登录信息。").to_string()),
-                None => bad("桥接没有响应，先启动桥接。"),
-            },
             "check" => match self.call("/check", 90) {
                 Some(r) if r["ok"].as_bool() == Some(true) => Ok(json!({"ok": true, "who": r["who"]})),
                 Some(r) => bad(r["message"].as_str().unwrap_or("登录校验失败。").to_string()),
