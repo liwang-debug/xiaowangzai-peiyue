@@ -1,4 +1,4 @@
-// 本地桥接服务客户端：Premiere 面板（UXP 沙箱）通过它调用本机 bridge_server.py，
+// 本地桥接服务客户端：Premiere 面板（UXP 沙箱）通过它调用本机 bridge_server.py（曲库后台 2.1 起内置并自动启动），
 // 让 suno_dl.py 用 Chrome + 用户 cookie 把私有歌从播放器录下来（不花下载额度）。
 // UXP 沙箱不能启动 Chrome、拿不到播放器音频缓冲，所以这部分必须交给本机服务。
 // 纯逻辑 + 注入 fetch：Node 测试与 UXP 面板都能跑；服务离线时优雅失败，由调用方回退开网页。
@@ -73,7 +73,7 @@ class Bridge {
       return {
         ready: false,
         reason: 'offline',
-        hint: '本地桥接服务没启动。双击 bridge\\启动桥接服务.bat（或「启动静默服务.bat」）。',
+        hint: 'Suno 桥接没启动。打开「AX曲库后台」，桥接会自动启动；没启动就到「Suno 桥接」页点「启动」。',
       };
     }
     // 旧版服务的 health 没有这些字段：缺失时不擅自拦截，交给下载结果判断
@@ -81,7 +81,7 @@ class Bridge {
       return {
         ready: false,
         reason: 'no-ffmpeg',
-        hint: '桥接服务缺少 ffmpeg，无法转 mp3。装好后重启服务：winget install Gyan.FFmpeg。',
+        hint: '桥接服务缺少 ffmpeg，无法转 mp3。运行 winget install Gyan.FFmpeg 安装，再重开曲库后台。',
       };
     }
     if (Object.prototype.hasOwnProperty.call(h, 'chrome') && !h.chrome) {
@@ -95,7 +95,7 @@ class Bridge {
       return {
         ready: false,
         reason: 'no-cookie',
-        hint: '桥接服务还没配置 Suno 登录。打开 http://127.0.0.1:17832/ 点「一键读取登录」。',
+        hint: '还没登录 Suno。打开「AX曲库后台」的「Suno 桥接」页，点「打开登录窗口」，登录后保存。',
       };
     }
     // 登录态体检（新版服务才有 loginLeft 字段）：提前拦下，别等录制时 401 再退回网页下载。
@@ -105,7 +105,7 @@ class Bridge {
           ready: false,
           reason: 'login-not-session',
           hint: '桥接里存的不是 __session（多半是 __client，跨机器或过期就会失效）。'
-            + '双击 bridge\\一键启动.bat 重新读一次登录即可。',
+            + '到「AX曲库后台」的「Suno 桥接」页重新登录并保存一次即可。',
         };
       }
       if (typeof h.loginLeft === 'number' && h.loginLeft <= 0) {
@@ -113,8 +113,8 @@ class Bridge {
         return {
           ready: false,
           reason: 'login-expired',
-          hint: `桥接登录已过期（约 ${mins} 分钟前失效）。打开 http://127.0.0.1:17832/ 点「🔄 立即续期」；`
-            + '续不了就双击 bridge\\一键启动.bat 重新登录一次。',
+          hint: `桥接登录已过期（约 ${mins} 分钟前失效）。`
+            + '到「AX曲库后台」的「Suno 桥接」页打开登录窗口，登录后点「我已登录，保存」。',
         };
       }
     }

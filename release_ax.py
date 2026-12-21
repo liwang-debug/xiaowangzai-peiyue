@@ -153,7 +153,7 @@ def main():
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, dest)
 
-    # Suno 下载桥接和对接说明：从 1.5.4 原包取，中文名按原样还原（源码目录里那批乱码文件不用）
+    # 对接说明：从 1.5.4 原包取，中文名按原样还原（源码目录里那批乱码文件不用）
     if not BASE_ZIP.is_file():
         fail(f"找不到底包：{BASE_ZIP}")
     with zipfile.ZipFile(BASE_ZIP) as base:
@@ -162,10 +162,20 @@ def main():
             if not name.startswith("AX Suno 1.5.4/") or name.endswith("/"):
                 continue
             rel = name[len("AX Suno 1.5.4/"):]
-            if rel.startswith("bridge/") or rel == "对接说明.md":
+            # 桥接已内嵌在曲库后台 exe 里（make_bridge_runtime.py），安装包不再单独带 bridge/，免得两份抢端口
+            if rel == "对接说明.md":
                 dest = dist / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(base.read(info))
+
+    # 单独的曲库后台包：exe + 使用说明
+    cargo = (HERE / "ax-library-rs" / "Cargo.toml").read_text(encoding="utf-8")
+    back_name = "AX曲库后台-" + re.search(r'^version = "([^"]+)"', cargo, re.M).group(1) + "-Windows"
+    back_zip = out / (back_name + ".zip")
+    note = (tree / "dist-win" / "后台使用说明.txt").read_text(encoding="utf-8").replace("\r\n", "\n").replace("\n", "\r\n")
+    write_zip(back_zip, [(f"{back_name}/AX曲库后台.exe", (lib_src / "AX曲库后台.exe").read_bytes()),
+                         (f"{back_name}/使用说明.txt", b"\xef\xbb\xbf" + note.encode("utf-8"))])
+    print(f"[OK] {back_zip.name}  sha256 {sha256(back_zip)}")
 
     package = out / f"{NAME}-{version}-Windows（安装包）.zip"
     entries = []
@@ -178,7 +188,7 @@ def main():
     if not share:
         print("[OK] --no-share：没有复制到共享目录")
     elif SHARE.is_dir():
-        for item in (hot, package):
+        for item in (hot, package, back_zip):
             shutil.copy2(item, SHARE / item.name)
         print(f"[OK] 已复制到 {SHARE}")
     else:

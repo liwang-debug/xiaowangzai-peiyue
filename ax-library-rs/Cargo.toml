@@ -1,6 +1,6 @@
 [package]
 name = "ax-library"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2021"
 description = "AX Suno 配乐 本地音乐库后台（Rust 版）"
 
@@ -18,6 +18,8 @@ ureq = { version = "3", features = ["json"] }
 rfd = "0.15"
 tao = "0.38"
 wry = "0.58"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.release]
 opt-level = 3

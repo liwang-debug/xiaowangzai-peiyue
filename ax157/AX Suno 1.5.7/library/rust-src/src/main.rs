@@ -4,6 +4,7 @@
 //       ax-library.exe --headless 只跑后台不开窗口（可配合开机启动）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod api;
+mod bridge;
 mod moods;
 mod store;
 
@@ -55,12 +56,22 @@ fn fail(message: &str) -> ! {
 fn main() {
     let headless = std::env::args().any(|a| a == "--headless") || std::env::var("AX_LIBRARY_HEADLESS").as_deref() == Ok("1");
     let port: u16 = std::env::var("AX_LIBRARY_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(17881);
-    let app = Arc::new(api::App { store: store::Store::new(), port, started: Instant::now(), last_client: AtomicI64::new(0) });
+    let store = Arc::new(store::Store::new());
+    let bridge = Arc::new(bridge::Bridge::new(store.clone()));
+    let app = Arc::new(api::App { store, bridge, port, started: Instant::now(), last_client: AtomicI64::new(0) });
 
     match api::serve(app.clone()) {
         Ok(()) => {
             let total = app.store.count().unwrap_or(0);
             app.store.log(format!("AX 曲库后台 {} 已启动：http://127.0.0.1:{port}/ ，库里 {total} 首，数据在 {}", api::VERSION, app.store.data_path()));
+            // 只有真正起了服务的这个进程管桥接，重复打开的窗口不管
+            app.bridge.clone().watch();
+            if app.bridge.auto_start() {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    if let Err(store::ApiError::Bad(e) | store::ApiError::Internal(e)) = app.bridge.start() { app.store.log(e); }
+                });
+            }
         }
         // 端口被占：如果是另一个曲库后台在跑，就只开窗口连过去；否则报错
         Err(e) => {

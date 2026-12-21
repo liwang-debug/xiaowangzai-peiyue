@@ -11,7 +11,8 @@ const PAGE: &str = include_str!("ui.html");
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-rust");
 
 pub struct App {
-    pub store: Store,
+    pub store: Arc<Store>,
+    pub bridge: Arc<crate::bridge::Bridge>,
     pub port: u16,
     pub started: Instant,
     /// 最近一次非网页请求（面板）的时间，界面状态栏用
@@ -143,6 +144,7 @@ impl App {
                           "apiModel": cfg.get("apiModel").and_then(Value::as_str).unwrap_or(""),
                           "hasKey": !key.is_empty(), "apiKeyTail": tail, "dataDir": self.store.data_path()}))
             }
+            "/bridge" => Ok(self.bridge.status()),
             "/moods" => Ok(json!({"ok": true, "moods": moods::MOODS.iter().map(|m| json!({"id": m.id, "label": m.label, "energy": m.energy, "kinds": m.kinds})).collect::<Vec<_>>()})),
             "/logs" => Ok(json!({"ok": true, "lines": *self.store.log.lock().unwrap_or_else(|e| e.into_inner())})),
             "/status" => {
@@ -258,8 +260,15 @@ impl App {
         let result = if method == Method::Post {
             let mut raw = String::new();
             let _ = request.as_reader().read_to_string(&mut raw);
+            // 桥接操作只认后台自己的页面：别的网页带不了这个头（跨域预检不放行）
+            if path.starts_with("/bridge/") && !from_page {
+                return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作桥接。"}));
+            }
             let body: Value = serde_json::from_str(if raw.trim().is_empty() { "{}" } else { &raw }).unwrap_or(json!({}));
-            self.post(&path, &body)
+            match path.strip_prefix("/bridge/") {
+                Some(action) => self.bridge.post(action, &body),
+                None => self.post(&path, &body),
+            }
         } else {
             self.get(&path, &query)
         };
@@ -278,7 +287,7 @@ impl App {
 pub fn serve(app: Arc<App>) -> Result<(), String> {
     let server = Server::http(("127.0.0.1", app.port)).map_err(|e| e.to_string())?;
     let server = Arc::new(server);
-    for _ in 0..4 {
+    for _ in 0..8 {
         let server = server.clone();
         let app = app.clone();
         std::thread::spawn(move || {

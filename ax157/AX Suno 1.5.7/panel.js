@@ -744,7 +744,7 @@ async function fetchLocal(item) {
     await openPage(item);
     const bridgeTail = bridgeHint
       ? '不花额度：' + bridgeHint
-      : (bridgeTried ? '本地桥接这次没录成功，可到配置页 http://127.0.0.1:17832/ 看日志。'
+      : (bridgeTried ? '本地桥接这次没录成功，可到曲库后台的「设置与日志」看原因。'
         : '启用本地桥接可不花额度自动下');
     notice(`「${item.title}」需要额度，已在浏览器打开 Suno 页面。下载到保存位置后会自动导入，${bridgeTail}。`, true);
     return null;
@@ -1368,7 +1368,7 @@ on('local-backend-connect', async () => {
     return;
   }
   renderBackend();
-  throw new Error('连不上后台。先双击插件目录 library\\start-library-server.bat，看到「已启动」再点连接。');
+  throw new Error('连不上后台。先双击插件目录里的 library\\AX曲库后台.exe，看到窗口打开再点连接。');
 });
 
 on('local-backend-open', async () => {

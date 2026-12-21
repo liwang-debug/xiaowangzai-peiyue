@@ -1,7 +1,13 @@
-# AX Suno 配乐 · 交接文档（1.5.9，2026-12-17）
+# AX Suno 配乐 · 交接文档（1.5.10，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.9-Windows（安装包）.zip，内含未改动的后台 2.0.1。发版更新 manifest 版本，按约定外壳 3，旧面板需退出 PR 重装。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.10-Windows（安装包）.zip，内含后台 2.1.0；只换后台用 dist/AX曲库后台-2.1.0-Windows.zip（关掉旧后台再解压启动，1.5.9 面板可不重装）。外壳 4，升级面板需退出 PR 重装，不能从 1.5.9 热更新。未复制共享盘。
+后台 2.1.0 内嵌 Suno 桥接：exe 自带精简 Python 3.12.10 和原版桥接脚本（未改），释放到 %APPDATA%\AX-Suno-Bridge\bridge-runtime，随后台启动和退出，意外退出最多自动重启 3 次。新增「Suno 桥接」页：状态、登录、验证、自动启动开关、换掉旧桥接。面板只改了提示文字。安装包不再单独带 bridge/，免得两份抢 17832。
+验证：面板测试随发版通过，python tests/backend-flow.py 10/10，node tests/browser-local.mjs 通过，Rust 8/8。隔离端口和数据目录实测：自动启动、崩溃重启、随后台退出、沿用和替换旧桥接、端口被占用、登录窗口打开且关后台后保留。「撤掉旧版开机自启」只写了代码，未执行。真实 Suno 登录、真实歌曲下载、没装 Python 的电脑、Premiere 内操作均未执行。
+下一步：用户打开新后台，在「Suno 桥接」页点「换成内置桥接」，登录后验证，再从 Premiere 下载一首自己的歌。
+
+### 1.5.9 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.9-Windows（安装包）.zip，内含未改动的后台 2.0.1。发版更新 manifest 版本，按约定外壳 3，旧面板需退出 PR 重装。未复制共享盘。
 修复模型时间码误读、筛选后附加旧情绪词、留白和超界点占曲、整集换曲、后台断线误写离线库、扫描警告缺失。批量铺轨按段回读媒体和起止时间，长曲裁短，短曲尾部留空并提示，裁短与插入分步撤销。若裁短失败，已写入素材可能留在时间线上，按提示检查。
 验证：面板 29/29，隔离 EXE 联动套件 10/10（其中 9 项与面板测试重合）。面板目录下 python tests/backend-flow.py 使用临时库和模拟 Premiere，node tests/browser-local.mjs 的 Chrome 局部模拟通过。安装包、CCX、后台 EXE 和热更包比对通过。真实安装、PR、共享盘及在线模型调用未执行。
 下一步：用 30 秒测试序列，剧情来源选配乐方案页拐点，填 00:00 温暖、00:08 留白、00:13 反击英雄（各一行），用长音乐验证 0–8 秒和 13–30 秒落轨，留白无声、序列不延长。再测短曲、换曲、改标签及重扫。
@@ -27,13 +33,13 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
   - `lib/localLibrary.js` 分类、剧本拆段、匹配；`lib/libraryClient.js` 后台客户端；`lib/premiere.js` 读序列和铺轨；`lib/hot.js` 热更新校验
   - `library/`：后台成品 exe、Python 备用版、说明；`dist-win/`：安装脚本和安装说明；`tests/`
 - `ax-library-rs/`：曲库后台 Rust 源码，界面在 `src/ui.html`
-- `base/`：1.5.4 原包，打包时从里面取 `bridge/` 和对接说明
+- `base/`：1.5.4 原包，打包时从里面取对接说明；`make_bridge_runtime.py` 从里面取桥接脚本
 - `release_ax.py`：发版脚本；`成品/`：1.5.7 安装包、热更新包，以及单独的曲库后台包
 
 ## 主要链路
 - 本地库页：① 粘贴剧本拆段并打情绪标签（有 DeepSeek / GPT Key 用模型，没有用关键词）→ ② 按标签筛选 → ③ 每段只在自己的标签里选歌，选不到才放宽到全库 → 点两次铺轨。
 - 后台：`127.0.0.1:17881`，数据在 `%APPDATA%\AX-Suno-Bridge\library.db`。后台离线时面板自己扫描。连接入口在面板「设置」。
-- Suno 下载桥接：端口 17832，在 `bridge/`，与曲库后台无关。
+- Suno 下载桥接：端口 17832，由曲库后台内嵌并管理（`ax-library-rs/src/bridge.rs`）。运行包 `ax-library-rs/assets/bridge-runtime.zip` 由 `make_bridge_runtime.py` 生成。Suno 改版时可在 exe 旁建 `bridge-override/` 放 4 个脚本临时替换。
 - 热更新：设置 → 插件更新 → 检查热更新，选共享文件夹，点两次安装并重载；坏包自动退回自带版本。
 
 ## 用户已定的规则
@@ -57,9 +63,9 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.9 --no-share
+python release_ax.py 1.5.10 --no-share
 ```
-同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
+同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell
 cd ax-library-rs; cargo build --release
 ```

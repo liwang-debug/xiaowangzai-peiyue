@@ -10,7 +10,10 @@ with wave.open(str(music/'温暖 warm.wav'),'wb') as w:
 with socket.socket() as s:
  s.bind(('127.0.0.1',0))
  port=s.getsockname()[1]
-env=dict(os.environ,APPDATA=str(dir),AX_LIBRARY_PORT=str(port))
+with socket.socket() as s:
+ s.bind(('127.0.0.1',0))
+ bridge=s.getsockname()[1]
+env=dict(os.environ,APPDATA=str(dir),AX_LIBRARY_PORT=str(port),AX_BRIDGE_PORT=str(bridge))
 proc=subprocess.Popen([str(Path('library/AX曲库后台.exe').resolve()),'--headless'],cwd=dir,env=env,creationflags=subprocess.CREATE_NO_WINDOW)
 def api(path,data=None):
  c=http.client.HTTPConnection('127.0.0.1',port,timeout=4)
@@ -25,7 +28,7 @@ try:
    h=api('/health')
    break
   except OSError: time.sleep(.1)
- assert h['version']=='2.0.1-rust' and h['tracks']==0 and proc.poll() is None
+ assert h['version']=='2.1.0-rust' and h['tracks']==0 and proc.poll() is None
  assert api('/scan',dict(root=str(music)))['added']==1
  for name in ['温暖2.wav','反击英雄.wav']:
   (music/name).write_bytes((music/'温暖 warm.wav').read_bytes())
