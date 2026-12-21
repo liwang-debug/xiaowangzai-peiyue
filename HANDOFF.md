@@ -1,7 +1,13 @@
-# AX Suno 配乐 · 交接文档（1.5.17，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.18，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.17-Windows（安装包）.zip，内含后台 2.5.0（没变）。外壳 11，退出 PR 重装。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.18-Windows（安装包）.zip，内含后台 2.5.0（没变）。外壳 12，退出 PR 重装。未复制共享盘。
+用户反馈「剧情与音乐方向」「剧情点」框里的字显示不全：原来高度写死 72px。现在 `panel.js` 的 fitTexts 按字数和宽度估行数撑高（`tree.js` 的 textLines，不靠 UXP 的 scrollHeight），提示词框一起改；剧本输入框最高 520px。剧情点文字框不再折叠。
+验证：面板 38/38，Chrome 模拟 500 / 760 宽三个框都不裁字。真实 Premiere 未执行。
+下一步：用户装 1.5.18 看这几个框是否全显示，再按下面 1.5.17 的测试项重新分析第 37、39 集。
+
+### 1.5.17 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.17-Windows（安装包）.zip，内含后台 2.5.0（没变）。外壳 11，退出 PR 重装。未复制共享盘。
 用户反馈 1.5.15 把一集拆得太碎（真实第 37、39 集各 12 个点），要求只抓几个剧情点 / 节奏点，并按「SevenLcc 配乐与音效设计 skill v0.2.0」的方法做。
 实现：`lib/analyze.js` 的提问改成先看观众感受路线，再划连续音乐段落，再定剧情功能（skill 的 19 类）、表达变体、进入 / 变化 / 退出和音乐；约 45 秒一段，短剧 3–6 段（`lib/score.js` 的 beatLimit），给多了由 keepBeats 合并；本地库剧本分段同一规则。观众路线、变化、退出存在 marks 里，对照图按段分块显示。界面上「拐点」统一叫「剧情点」。顺带修好 `38. 第三十八集` 这种带序号的标题混进上一集末尾。
 没用到 skill 的部分：静态资产、拆分 U、曲库平台检索、音效建议、按段单独出 Suno 任务（仍是整集一条提示词）。
@@ -114,7 +120,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.17 --no-share
+python release_ax.py 1.5.18 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell

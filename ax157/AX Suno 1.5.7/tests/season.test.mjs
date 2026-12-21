@@ -51,6 +51,13 @@ test('拐点挂到剧本行，按时间递增，可改可删', () => {
   assert.deepEqual(tree.placeCues(tree.cueRows(text), lines, {}, 60).map((cue) => cue.row), [0, 1, 2]);
 });
 
+test('估算文字框行数', () => {
+  assert.equal(tree.textLines('', 100, 10), 1);
+  assert.equal(tree.textLines('一二三四五六七八九十甲', 100, 10), 2);
+  assert.equal(tree.textLines('ab\ncd', 100, 10), 2);
+  assert.equal(tree.textLines('x'.repeat(40), 100, 10), 3);
+});
+
 test('拆得太碎时并成几个剧情点', async () => {
   const cues = Array.from({ length: 12 }, (_, i) => ({ time: i * 18, line: i + 1, kind: 'build', function: '行动对抗', variant: '试探', event: `事${i}`, emotion: '紧', path: '观众从静到惊', music: 'm' }));
   const result = await analyze.analyzeEpisode({ ask: async () => JSON.stringify({ style: 's', avoid: 'no choir', cues }), duration: 226, synopsis: script });

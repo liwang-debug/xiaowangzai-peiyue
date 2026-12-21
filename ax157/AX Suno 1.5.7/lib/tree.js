@@ -74,9 +74,26 @@ function putCue(source, at, time, text) {
   return lines.join('\n').replace(/^\n+|\n+$/g, '');
 }
 
+// 估算文字在 width 像素宽的框里要几行：中文按一个字宽，英文按半个多一点，单词不拆开
+function textLines(text, width, size) {
+  const room = Math.max(size * 4, width);
+  let lines = 0;
+  for (const row of String(text ?? '').split('\n')) {
+    let used = 0;
+    lines++;
+    for (const word of row.match(/[\u2e80-\uffef]|[^\u2e80-\uffef\s]+|\s+/g) ?? []) {
+      const need = /^[\u2e80-\uffef]/.test(word) ? size : word.length * size * 0.57;
+      if (used && used + need > room && word.trim()) { lines++; used = 0; }
+      used += need;
+      while (used > room) { lines++; used -= room; }
+    }
+  }
+  return lines;
+}
+
 function readTime(value) {
   const m = String(value ?? '').trim().match(/^(?:(\d+):)?(\d+(?:\.\d+)?)$/);
   return m ? Number(m[1] || 0) * 60 + Number(m[2]) : NaN;
 }
 
-module.exports = { scriptRows, cueRows, placeCues, putCue, readTime, stamp };
+module.exports = { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines };

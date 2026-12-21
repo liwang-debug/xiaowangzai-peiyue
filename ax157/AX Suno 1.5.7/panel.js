@@ -13,7 +13,7 @@ const { clock, makePrompt, srtTimes } = require('./lib/score.js');
 const { bridgeEstimate, bridgeEstimateText } = require('./lib/estimate.js');
 const { analyzeEpisode, srtLines } = require('./lib/analyze.js');
 const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
-const { scriptRows, cueRows, placeCues, putCue, readTime, stamp } = require('./lib/tree.js');
+const { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines } = require('./lib/tree.js');
 const { timelineMark, timelineMusic, readSequence, tracks, playScore, putScore, importToEpisode, placeOnTrack, placeSegments } = require('./lib/premiere.js');
 const {
   MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
@@ -547,7 +547,23 @@ function part(tag, className, text) {
   return node;
 }
 
+// 文字框跟着内容变高，不把字藏在滚动条里。剧本太长，最高到 max
+const GROWING = [['brief', 72], ['cues', 72], ['prompt', 116], ['synopsis', 130, 520], ['local-script', 130, 520]];
+const fitted = new Map();
+function fitText(node, min, max = Infinity) {
+  const width = node.offsetWidth;
+  if (!width) return;   // 所在的页没显示，量不到宽度
+  const key = `${width}|${node.value}`;
+  if (fitted.get(node.id) === key) return;
+  if (node.id) fitted.set(node.id, key);
+  // 40：左右边距加滚动条；多留一行，字体有出入时也不裁字
+  node.style.height = `${Math.min(max, Math.max(min, (textLines(node.value, width - 40, 13) + 1) * 20 + 16))}px`;
+}
+function fitTexts() { for (const [id, min, max] of GROWING) fitText(byId(id), min, max); }
+setInterval(fitTexts, 800);   // 面板拉宽拉窄、程序写入文字都会跟上
+
 function renderTree() {
+  fitTexts();
   const seen = JSON.stringify([byId('synopsis').value, byId('cues').value, srtText, cueMarks, pickedCue, pickedRow, editingScript, episode?.id, episode?.duration]);
   if (seen === treeSeen) return;
   treeSeen = seen;
@@ -631,6 +647,7 @@ function drawCue(list, cue) {
   drop.addEventListener('click', () => changeCue(cue, 0, ''));
   edit.append(time, text, save, drop);
   list.append(edit);
+  setTimeout(() => fitText(text, 70), 0);
 }
 
 function changeCue(cue, time, text) {
@@ -675,11 +692,6 @@ function cuesChanged(message, next = null) {
 }
 
 on('edit-script', async () => { editingScript = !editingScript; });
-on('cues-text', async () => {
-  const hidden = byId('cues-field').style.display === 'none';
-  byId('cues-field').style.display = hidden ? 'block' : 'none';
-  byId('cues-text').textContent = hidden ? '收起剧情点文字版' : '展开剧情点文字版';
-});
 byId('synopsis').addEventListener('input', () => {
   editingScript = true;   // 打字时别切走输入框
   const text = byId('synopsis').value;
