@@ -1,12 +1,74 @@
 const mediaPath = (path) => path.replaceAll('\\', '/').toLowerCase();
 
+const seconds = async (item, name) => (await item[name]())?.seconds;
+
+// 画面剪到哪里。占位的彩条、音乐会把序列撑长，配乐只做到画面结束；没有视频时返回 0
+async function pictureEnd(ppro, sequence) {
+  let end = 0;
+  try {
+    for (let index = 0; index < await sequence.getVideoTrackCount(); index++) {
+      for (const item of await (await sequence.getVideoTrack(index)).getTrackItems(ppro.Constants.TrackItemType.CLIP, false)) {
+        const at = await seconds(item, 'getEndTime');
+        if (at > end) end = at;
+      }
+    }
+  } catch { return 0; }
+  return end;
+}
+
+// 真实剪辑：每个镜头的起止和素材名、没有同期声的空当、序列标记。读不到的部分留空，不影响分析
+async function readCut(ppro) {
+  const { sequence, duration } = await readSequence(ppro);
+  const CLIP = ppro.Constants.TrackItemType.CLIP;
+  const shots = [];
+  const sound = [];
+  const read = async (count, get, add) => {
+    try { for (let index = 0; index < await sequence[count](); index++) await add(await sequence[get](index), index); } catch { /* 这类轨道读不到就不提供 */ }
+  };
+  const clipsOf = async (track, each) => {
+    for (const item of await track.getTrackItems(CLIP, false)) {
+      const start = await seconds(item, 'getStartTime');
+      const end = Math.min(duration, await seconds(item, 'getEndTime'));
+      if (!(end - start > 0)) continue;
+      let name = '';
+      try { name = String((typeof item.getName === 'function' ? await item.getName() : (await item.getProjectItem())?.name) ?? ''); } catch { /* 没有名字 */ }
+      each({ start, end, name });
+    }
+  };
+  await read('getVideoTrackCount', 'getVideoTrack', (track, index) => clipsOf(track, (clip) => shots.push({ ...clip, track: index + 1 })));
+  await read('getAudioTrackCount', 'getAudioTrack', async (track) => {
+    if (musicTrack.test(await trackName(track))) return;
+    await clipsOf(track, (clip) => { if (!/bars and tone|彩条/i.test(clip.name)) sound.push(clip); });
+  });
+  shots.sort((a, b) => a.start - b.start || a.track - b.track);
+  const quiet = [];
+  let last = 0;
+  if (sound.length) {
+    for (const clip of [...sound.sort((a, b) => a.start - b.start), { start: duration, end: duration }]) {
+      if (clip.start - last >= 1.5) quiet.push([last, clip.start]);
+      last = Math.max(last, clip.end);
+    }
+  }
+  const markers = [];
+  try {
+    for (const marker of await (await ppro.Markers.getMarkers(sequence)).getMarkers()) {
+      const time = await seconds(marker, 'getStart');
+      const text = [await marker.getName(), await marker.getComments()].filter(Boolean).join(' ').trim();
+      if (text && time < duration) markers.push({ time, text });
+    }
+  } catch { /* 没有标记 */ }
+  return { shots, quiet, markers };
+}
+
 async function readSequence(ppro) {
   const project = await ppro.Project.getActiveProject();
   const sequence = project && await project.getActiveSequence();
   if (!sequence) throw new Error('请先打开需要配乐的 Premiere 序列。');
-  const duration = (await sequence.getEndTime()).seconds;
+  const whole = (await sequence.getEndTime()).seconds;
+  const picture = await pictureEnd(ppro, sequence);
+  const duration = picture > 0 ? Math.min(whole, picture) : whole;
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('当前序列没有可配乐的时长。');
-  return { project, sequence, duration, id: `${project.guid.toString()}/${sequence.guid.toString()}`, name: sequence.name };
+  return { project, sequence, duration, id: `${project.guid.toString()}/${sequence.guid.toString()}`, name: sequence.name, whole };
 }
 
 async function exportPreview(ppro, sequence, outputFile, presetFile) {
@@ -354,4 +416,4 @@ async function timelineMusic(ppro) {
   return [...found.values()];
 }
 
-module.exports = { timelineMark, timelineMusic, readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, binName };
+module.exports = { readCut, timelineMark, timelineMusic, readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, binName };

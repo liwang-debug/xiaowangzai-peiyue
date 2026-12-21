@@ -3,7 +3,7 @@
       <div class="brand brand-row">
         <div class="logo" aria-hidden="true">AX</div>
         <div class="brand">
-          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.25</span></h1>
+          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.26</span></h1>
           <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
         </div>
       </div>
@@ -61,7 +61,7 @@
           <label class="field">剧情点
             <textarea id="cues" placeholder="00:31 真相揭露，音乐抬起"></textarea>
           </label>
-          <button id="write-prompt" class="full">用方案编写提示词</button>
+          <button id="write-prompt" class="full">按音乐 skill 写提示词</button>
         </div>
         <div class="card">
           <h2>按类型套用提示词</h2>
@@ -95,20 +95,26 @@
             <p id="piece-hint" class="description note"></p>
             <div id="piece-field-1" style="display: none">
               <p id="piece-title-1" class="piece-title"></p>
+              <p id="piece-use-1" class="description note"></p>
               <textarea id="piece-1" class="prompt" maxlength="3000"></textarea>
               <button id="generate-1" class="full">单独生成第 1 首（扣 1 次积分，出 2 版）</button>
+              <div id="made-1"></div>
               <div id="shelf-1"></div>
             </div>
             <div id="piece-field-2" style="display: none">
               <p id="piece-title-2" class="piece-title"></p>
+              <p id="piece-use-2" class="description note"></p>
               <textarea id="piece-2" class="prompt" maxlength="3000"></textarea>
               <button id="generate-2" class="full">单独生成第 2 首（扣 1 次积分，出 2 版）</button>
+              <div id="made-2"></div>
               <div id="shelf-2"></div>
             </div>
             <div id="piece-field-3" style="display: none">
               <p id="piece-title-3" class="piece-title"></p>
+              <p id="piece-use-3" class="description note"></p>
               <textarea id="piece-3" class="prompt" maxlength="3000"></textarea>
               <button id="generate-3" class="full">单独生成第 3 首（扣 1 次积分，出 2 版）</button>
+              <div id="made-3"></div>
               <div id="shelf-3"></div>
             </div>
           </div>

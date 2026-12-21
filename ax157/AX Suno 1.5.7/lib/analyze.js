@@ -55,13 +55,45 @@ function numbered(script) {
   return scriptRows(script).map((row, i) => `${i + 1}| ${row.who ? `${row.who}：` : ''}${row.text}`).join('\n').slice(0, MAX_SCRIPT_CHARS);
 }
 
-function messages({ duration, name, lines, synopsis }) {
+// 真实剪辑写成几行给模型看：同一条素材连着的镜头并成一行
+function cutText(cut) {
+  const short = (value) => String(Math.round(value * 10) / 10);
+  const rows = [];
+  for (const shot of cut?.shots ?? []) {
+    const last = rows[rows.length - 1];
+    if (last && last.name === shot.name && last.track === shot.track && shot.start - last.end < 0.1) { last.end = shot.end; last.cuts.push(shot.start); } else rows.push({ ...shot, cuts: [] });
+  }
+  const out = rows.slice(0, 150).map((row) => `[${short(row.start)}–${short(row.end)}] ${row.track > 1 ? `V${row.track} 叠在上面 ` : ''}${row.name || '无名素材'}${row.cuts.length ? `（中间切点 ${row.cuts.map(short).join('、')}）` : ''}`);
+  if (rows.length > 150) out.push('…（后面的镜头太多已省略）');
+  if (cut?.quiet?.length) out.push(`没有同期声的地方：${cut.quiet.slice(0, 30).map(([from, to]) => `${short(from)}–${short(to)}`).join('、')}`);
+  if (cut?.markers?.length) out.push(`剪辑师打的标记：${cut.markers.slice(0, 40).map((mark) => `${short(mark.time)} ${mark.text.slice(0, 60)}`).join('；')}`);
+  return out.join('\n');
+}
+
+// 剧情点离切点 1 秒以内就落在切点上
+function snapToCut(time, cut) {
+  let best = time;
+  let near = 1;
+  for (const shot of cut?.shots ?? []) {
+    const gap = Math.abs(shot.start - time);
+    if (gap < near) { near = gap; best = shot.start; }
+  }
+  return best;
+}
+
+function messages({ duration, name, lines, synopsis, cut }) {
+  const timeline = cutText(cut);
   const system = [
     '你是短剧配乐导演。按下面的顺序想，最后只交结果：',
     '1. 通读本集，弄清观众从头到尾经历了什么：每一阶段他们从什么感受走到什么感受、还不知道什么。',
     '2. 按观众体验把本集划成几个连续的音乐段落。一段是一整段连续配乐（或明确的留白），不是一个镜头、一句台词或一个动作。',
     '3. 给每段定剧情功能和表达变体，再推导音乐：音色、节奏、动态、给对白留的空间，以及在哪件事上进入、变化、退出。',
     '所有时间都用「时间线时间」：从序列开头算起的秒数，范围 0 到序列总长，和下面字幕方括号里的时间一致。',
+    ...(timeline ? [
+      '下面的「真实时间线」是已经剪好的画面，时间以它为准，剧本只负责告诉你发生了什么。先把剧本对到时间线上：素材名里的段号（S01、S02、粗接 等）按剧本先后对应，再参考字幕、标记，以及台词量（英文约每秒 2.5 词）估每段演到剧本哪里。',
+      '- 剧本里有、时间线上没有放的内容（删掉的或还没剪到的）不写进剧情点，也不写进 brief；看不出演到哪里时按段号和台词量判断，confidence 写 review。',
+      '- 剧情点的 time 落在对应的切点或台词起点上，不要平均分；镜头密的地方戏在加速，长镜头和没有同期声的地方可以给音乐更多空间或留白。',
+    ] : []),
     '只输出一个 JSON 对象，不要任何其他文字，格式：',
     '{"brief":"中文 2–4 句：本集剧情走向、观众的情绪路线和整体音乐方向",',
     ' "style":"English, one sentence: era and genre, palette, pulse/tempo feel, overall arc",',
@@ -81,9 +113,10 @@ function messages({ duration, name, lines, synopsis }) {
   ].join('\n');
   const user = [
     `序列：${name || '本集'}，总长 ${duration.toFixed(1)} 秒（${clock(duration)}）。`,
+    timeline ? `真实时间线（秒，画面到 ${duration.toFixed(1)} 秒结束）：\n${timeline}` : '',
     synopsis ? `剧本 / 梗概（行号| 内容）：\n${numbered(synopsis)}` : '剧本 / 梗概：（未提供）',
     lines.length ? `对白字幕（时间线时间）：\n${transcript(lines)}` : '对白字幕：（未提供）',
-  ].join('\n\n');
+  ].filter(Boolean).join('\n\n');
   return [{ role: 'system', content: system }, { role: 'user', content: user }];
 }
 
@@ -98,7 +131,7 @@ function parsePlan(content) {
 const clean = (value, max) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '');
 
 // 校验并整理：时间夹在 0..duration，按时间排序去重，类型不认识的当 underlay
-function normalize(plan, duration) {
+function normalize(plan, duration, cut) {
   const style = clean(plan?.style, 400);
   const brief = clean(plan?.brief, 600);
   const avoid = clean(plan?.avoid, 200);
@@ -110,7 +143,7 @@ function normalize(plan, duration) {
       if (m) time = Number(m[1]) * 60 + Number(m[2]);
     }
     if (!Number.isFinite(time)) continue;
-    time = Math.min(Math.max(0, time), Math.max(0, duration - 0.5));
+    time = Math.min(Math.max(0, snapToCut(time, cut)), Math.max(0, duration - 0.5));
     const music = clean(cue.music, 220);
     if (!music) continue;
     const line = Number.isInteger(cue.line) && cue.line > 0 ? cue.line - 1 : undefined;
@@ -127,11 +160,11 @@ function normalize(plan, duration) {
 
 // 返回 { brief, cues（给「剧情点」框的中文行）, prompt（给 Suno 的英文提示词）, plan }
 // ask(messages, temperature) → 模型回复正文，由曲库后台去问
-async function analyzeEpisode({ ask, duration, name, srt, synopsis }) {
+async function analyzeEpisode({ ask, duration, name, srt, synopsis, cut }) {
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('请先读取序列。');
   const lines = srt ? srtLines(srt, duration) : [];
   if (!lines.length && !String(synopsis ?? '').trim()) throw new Error('请先载入对白 SRT，或粘贴本集剧本 / 梗概。');
-  const plan = normalize(parsePlan(await ask(messages({ duration, name, lines, synopsis }), 0.4)), duration);
+  const plan = normalize(parsePlan(await ask(messages({ duration, name, lines, synopsis, cut }), 0.4)), duration, cut);
   const { prompt } = compilePlan(duration, plan);
   const label = (cue) => `${cue.event} · ${cue.emotion}${cue.confidence === 'review' ? '（待确认）' : ''} — ${cue.music}`;
   const cues = plan.cues.map((cue) => `${stamp(cue.time)} ${label(cue)}`).join('\n');
@@ -140,4 +173,4 @@ async function analyzeEpisode({ ask, duration, name, srt, synopsis }) {
   return { brief, cues, prompt, plan, marks, lines: lines.length };
 }
 
-module.exports = { analyzeEpisode, srtLines, normalize, parsePlan };
+module.exports = { analyzeEpisode, srtLines, normalize, parsePlan, numbered, cutText };

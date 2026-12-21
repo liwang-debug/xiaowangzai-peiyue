@@ -18,9 +18,9 @@ function makePrompt(duration, brief, cues) {
   return prompt;
 }
 
-// 一集最多几个剧情点：约 45 秒一个，短剧 3–6 个，长片放宽到 10 个
+// 一集最多几个剧情点：约 30 秒一个，短剧 3–6 个，长片放宽到 10 个
 function beatLimit(duration) {
-  return Math.min(duration > 600 ? 10 : 6, Math.max(3, Math.ceil(duration / 45)));
+  return Math.min(duration > 600 ? 10 : 6, Math.max(3, Math.ceil(duration / 30)));
 }
 
 // 模型给多了或挨得太近时，把离上一个最近的并进上一段（开场不动），直到够少够开

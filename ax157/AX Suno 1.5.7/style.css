@@ -284,6 +284,14 @@ button.take-use { width: auto; min-height: 24px; padding: 2px 9px; margin: 0; fo
 .slot { flex: 1 1 0; display: flex; flex-direction: column; justify-content: center; height: 40px; padding: 0 1px; cursor: pointer; }
 .bar { width: 100%; border-radius: 1px; background: #4a5162; }
 .bar.on { background: #8f9dff; }
+/* 生成过程：三步加一条跳动的波纹。面板里 CSS 动画不可靠，高度由脚本改 */
+.making { margin: 6px 0; padding: 8px 10px; border: 1px solid #3d4680; border-radius: 8px; background: #11142a; }
+.making-steps { display: flex; flex-direction: row; align-items: center; }
+.making-step { margin-right: 14px; color: #6d7484; font-size: 11px; }
+.making-step.done { color: #7fd8a8; }
+.making-step.now { color: #c3caff; font-weight: 700; }
+.making-text { margin: 4px 0 0; color: #b9c0ce; font-size: 12px; }
+.making .bar { background: #7b8cff; }
 .take-note { margin: 4px 0 0; color: #8a91a0; font-size: 11px; }
 .shelf-row { display: flex; flex-direction: row; align-items: center; margin-top: 4px; }
 .shelf-row .take-title { margin-left: 0; width: 0; color: #b9c0ce; }

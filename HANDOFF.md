@@ -1,7 +1,16 @@
-# AX Suno 配乐 · 交接文档（1.5.25，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.26，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.25-Windows（安装包）.zip，内含后台 2.6.1（没变）。外壳 19，退出 PR 重装。未复制共享盘。**1.5.23、1.5.24 不要用**。
+推荐 dist/AX-Suno-Premiere-1.5.26-Windows（安装包）.zip，内含后台 2.6.1（没变）。外壳 20，退出 PR 重装。未复制共享盘。
+用户要求：提示词按他的音乐 skill 写；单独生成要有过程动画，完成后原地出波形；分析要根据时间线，不只看剧本。
+- lib/sunoPrompt.js：规则来自「音乐skill_20261016_v0.2.0」的 Suno 部分和剪辑版 skill 的 music-suno-module，写死在代码里，skill 更新要手动同步。每首独立成段、共用动机、不写时间码，不合规则重写一次，模型失败留草稿（piecePrompts）。
+- 时长按画面算（premiere.js pictureEnd）：用户工程里 A7/A15 铺了 226 秒的 Bars and Tone，EP39 画面只到 132 秒，以前一直按 226 秒分析。readCut 读镜头、空当、标记给模型，剧情点吸附到 1 秒内的切点。
+- 过程动画和波形：renderMade / drawMaking，高度由脚本改（面板 CSS 动画不可靠）。同一批两版都自动下载出波形。
+验证：面板 48/48；五套 Chrome 模拟（空框为 null、假 Suno）通过；真实 GPT 用 EP39、EP37 的真实剪辑和剧本跑过。真实 Suno、真实 Premiere 里读视频轨和标记未执行。
+下一步：用户装 1.5.26，刷新看时长是不是画面长度，重新「分析本集」，再单独生成一首。
+
+### 1.5.25 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.25-Windows（安装包）.zip，内含后台 2.6.1（没变）。外壳 19，退出 PR 重装。未复制共享盘。**1.5.23、1.5.24 不要用**。
 用户在 1.5.23 点「载入剧本」「检查热更新」都不弹窗口。原因（UXP 日志 `%APPDATA%/Adobe/Premiere Pro/Logs/UXPLogs_*`）：Premiere 里空文字框的 value 是 null，showFull 直接 .trim() 报错，启动中断；on() 里 refresh 在 try 外，busy 一直是 true。
 修法：读文字统一走 textOf；on() 的 refresh 放进 try；剧本被清空过的集切回来时用 source 原文补上。
 验证：Chrome 模拟把空框改成 null 后，1.5.24 卡死、1.5.25 五套全过（用打好的 ccx 又跑了三套）（含用户真实剧本数据的副本）；新增 tests/textfield.test.mjs。以后改面板用 null 模拟测。真实 Premiere 里还没装过。
@@ -170,7 +179,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.25 --no-share
+python release_ax.py 1.5.26 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell
