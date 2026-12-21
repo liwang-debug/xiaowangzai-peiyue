@@ -306,7 +306,8 @@ async function currentEpisode() {
   return current;
 }
 
-function schedulePoll() {
+// 生成完自动进候选。中途断网、登录过期不停下，隔一会儿自己接着查（只查询，不扣积分）
+function schedulePoll(failures = 0) {
   clearTimeout(pollTimer);
   if (!job || job.status !== 'generating') return;
   const active = job;
@@ -334,9 +335,11 @@ function schedulePoll() {
       refresh();
       schedulePoll();
     } catch (error) {
-      notice(`${error.message} 可点「查找本集任务」继续。`, true);
+      if (job !== active) return;
+      if (!failures) notice(`${error.message} 会自动重试，恢复后歌曲照样进候选落轨。`, true);
+      schedulePoll(failures + 1);
     }
-  }, 2000);
+  }, failures ? Math.min(30000, 3000 * failures) : 2000);
 }
 
 // ---------- 配乐方案 ----------
