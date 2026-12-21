@@ -1,7 +1,13 @@
-# AX Suno 配乐 · 交接文档（1.5.23，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.24，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.23-Windows（安装包）.zip，内含后台 2.6.1。外壳 17，退出 PR 重装。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.24-Windows（安装包）.zip，内含后台 2.6.1（没变）。外壳 18，退出 PR 重装。未复制共享盘。
+用户要求直接列出三首提示词、每首可以单独生成。autoPieces：有方案和剧情点但没有分段提示词时自动写好（旧的分析结果也能列）。generate-1..3：各自点两次确认、各扣一次；一首在生成时可以再生成别的；同一首再生成会追加版本。总按钮只生成还没生成过的那几首，全都有了才是三首重来。
+验证：面板 41/41，browser-local、四套 Chrome 模拟（假 Suno）通过；后台没改，联动测试沿用 1.5.23 的结果。真实 Suno 和真实 Premiere 未执行。
+下一步：用户装 1.5.24，先单独生成一首试听，再决定其余的。
+
+### 1.5.23 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.23-Windows（安装包）.zip，内含后台 2.6.1。外壳 17，退出 PR 重装。未复制共享盘。
 修两个用户在真实环境遇到的问题：
 1. 后台窗口显示「后台无响应」：后台开了两次时，后开的只有窗口，先开的退出后没人提供服务。现在后开的每秒试一次，端口空出来就接手（main.rs 的 begin）。
 2. 真实 Premiere 里 1.5.18 的撑高没生效（UXP 多行输入框不跟着 style.height 变，Chrome 模拟看不出来）。改成 showFull：平时用普通 div 显示全文，点一下换成输入框，点别处收回。以后不要靠 textarea 的高度。
@@ -157,7 +163,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.23 --no-share
+python release_ax.py 1.5.24 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell

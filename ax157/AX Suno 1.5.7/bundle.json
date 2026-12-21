@@ -1,7 +1,7 @@
 {
   "name": "AX Suno 配乐",
-  "version": "1.5.23",
-  "shell": 17,
+  "version": "1.5.24",
+  "shell": 18,
   "html": "app.html",
   "css": [
     "style.css"

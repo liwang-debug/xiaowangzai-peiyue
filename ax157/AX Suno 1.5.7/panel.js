@@ -776,19 +776,39 @@ const sendKeys = new Map();   // 没确认成功的提交留着原来的标识�
 const threeMode = () => byId('prompt-mode').value === 'three';
 const pieceSpan = (piece) => `${clock(piece.start)}–${clock(piece.end)}`;
 
+// 有剧情点但没有提示词（以前分析的、手写的）：直接写好列出来
+let autoTried = '';
+let autoError = '';
+function autoPieces() {
+  const cues = byId('cues').value;
+  if (!threeMode() || pieces.length || !episode || !byId('brief').value.trim() || !cueRows(cues).length) return;
+  const key = JSON.stringify([episode.duration, byId('brief').value, cues]);
+  if (key === autoTried) return;
+  autoTried = key;
+  autoError = '';
+  try { pieces = piecePrompts(episode.duration, byId('brief').value, cueRows(cues), cueMarks); } catch (error) { autoError = friendly(error); }
+}
+
+const partMaking = (n) => Boolean(job?.status === 'generating' && job.clips.some((clip) => clip.part === n && !clip.lib && !clip.completed && !clip.failed));
+
 function renderPieces() {
   const three = threeMode();
+  autoPieces();
   byId('whole-field').style.display = three ? 'none' : 'block';
   byId('pieces').style.display = three ? 'block' : 'none';
-  byId('piece-hint').textContent = !pieces.length ? '还没有分段提示词。先点「分析本集」，或写好剧情点后点「用方案编写提示词」。'
-    : `这一集分成 ${pieces.length} 首，按剧情走向在音乐该换气质的地方分开。可以直接改每一份。`;
+  byId('piece-hint').textContent = !pieces.length ? autoError || '还没有分段提示词。先点「分析本集」，或写好剧情点后点「用方案编写提示词」。'
+    : `这一集分成 ${pieces.length} 首，按剧情走向在音乐该换气质的地方分开。可以直接改，也可以每首单独生成。`;
   for (const n of PIECES) {
     const piece = pieces[n - 1];
     byId(`piece-field-${n}`).style.display = piece ? 'block' : 'none';
     if (!piece) continue;
     byId(`piece-title-${n}`).textContent = `第 ${n} 首 · ${pieceSpan(piece)}（${Math.round(piece.end - piece.start)} 秒）`;
     if (byId(`piece-${n}`).value !== piece.prompt) byId(`piece-${n}`).value = piece.prompt;
+    const making = partMaking(n) && job.sequence === episode?.id;
+    byId(`generate-${n}`).disabled = busy || making;
+    if (single?.n !== n) byId(`generate-${n}`).textContent = making ? `第 ${n} 首正在生成…` : singleLabel(n);
   }
+  byId('generate').style.display = three && !pieces.length ? 'none' : 'block';
   if (!confirmTimer) byId('generate').textContent = generateLabel();
 }
 
@@ -802,20 +822,22 @@ function writePieces(duration) {
   usePieces(piecePrompts(duration, byId('brief').value, cueRows(byId('cues').value), cueMarks));
 }
 
-// 上次有没提交成功的，而且提示词没动过：只补那几首
+// 按现在的分法已经生成过一部分：总按钮只管还没生成的那几首，不重复扣
 function unsentParts(current) {
-  if (!job?.parts || job.sequence !== current?.id || job.status === 'generating') return [];
-  const same = job.parts.length === pieces.length && job.parts.every((part, i) => part.prompt === pieces[i].prompt.trim() && part.start === pieces[i].start);
-  const missing = job.parts.filter((part) => !part.ids);
-  return same && missing.length < job.parts.length ? missing : [];
+  if (!current || !pieces.length || !sameSplit(current)) return [];
+  const missing = job.parts.filter((part) => !part.ids).map((part) => part.n);
+  return missing.length < job.parts.length ? missing : [];
 }
 
 function generateLabel() {
   if (!threeMode()) return '生成整集配乐（扣积分，出 2 版）';
   const missing = unsentParts(episode);
-  if (missing.length) return `补交${missing.map((part) => `第 ${part.n} 首`).join('、')}（扣积分）`;
+  if (missing.length) return `生成剩下的${missing.map((n) => `第 ${n} 首`).join('、')}（扣 ${missing.length} 次积分）`;
   return `同时生成 ${pieces.length || 3} 首（扣 ${pieces.length || 3} 次积分，每首出 2 版）`;
 }
+
+const singleLabel = (n) => (job?.sequence === episode?.id && job?.parts?.[n - 1]?.ids && sameSplit(episode)
+  ? `再生成一次第 ${n} 首（扣 1 次积分，再出 2 版）` : `单独生成第 ${n} 首（扣 1 次积分，出 2 版）`);
 
 async function sendPart(current, part) {
   const id = `${current.id}|${part.n}|${part.start}|${part.end}|${part.prompt}`;
@@ -830,40 +852,71 @@ async function sendPart(current, part) {
   }
 }
 
-// 检查能不能提交，返回这次要交的几首
-function partsToSend(current) {
+// 检查能不能提交，返回这次要交的几首；only 是单独生成的那一首
+function partsToSend(current, only) {
   if (!pieces.length) throw new Error('还没有分段提示词：先点「分析本集」或「用方案编写提示词」。');
   if (Math.abs(pieces[pieces.length - 1].end - current.duration) > 0.5) throw new Error('序列长度和写提示词时不一样了，请点「用方案编写提示词」重新分段。');
   const missing = unsentParts(current);
-  if (missing.length) return missing;
-  return pieces.map((piece, i) => {
+  const wanted = only ? [only] : missing.length ? missing : pieces.map((piece, i) => i + 1);
+  return wanted.map((n) => {
+    const piece = pieces[n - 1];
     const prompt = piece.prompt.trim();
-    if (!prompt || prompt.length > 3000) throw new Error(`第 ${i + 1} 首的提示词要在 1–3000 字符之间。`);
-    if (piece.end - piece.start > 360) throw new Error(`第 ${i + 1} 首超过 360 秒，请多加几个剧情点再分段。`);
-    return { n: i + 1, start: piece.start, end: piece.end, prompt };
+    if (!prompt || prompt.length > 3000) throw new Error(`第 ${n} 首的提示词要在 1–3000 字符之间。`);
+    if (piece.end - piece.start > 360) throw new Error(`第 ${n} 首超过 360 秒，请多加几个剧情点再分段。`);
+    return { n, start: piece.start, end: piece.end, prompt };
   });
 }
 
-async function generatePieces(current, sending) {
-  notice(`正在同时提交 ${sending.length} 首给 Suno…`);
+async function generatePieces(current, sending, only) {
+  notice(only ? `正在提交第 ${only} 首给 Suno…` : `正在同时提交 ${sending.length} 首给 Suno…`);
   const sent = await Promise.all(sending.map((part) => sendPart(current, part)));
   const good = sent.filter((part) => part.ids);
   const bad = sent.filter((part) => !part.ids);
   if (!good.length) throw new Error(`没有提交成功：${bad[0].error}`);   // 原来的候选不动
-  const again = sending.length < pieces.length;
-  const old = again ? job : undefined;
-  const kept = again ? [] : keptSongs(current);
-  const parts = again ? old.parts.map((part) => sent.find((item) => item.n === part.n) ?? part) : sent;
+  // 三首全部重来才换掉旧的；只生成其中几首时并进去，别的首不动
+  const old = sending.length < pieces.length && sameSplit(current) ? job : undefined;
+  const kept = old ? old.clips : keptSongs(current);
+  const parts = pieces.map((piece, i) => {
+    const before = old?.parts[i] ?? { n: i + 1, start: piece.start, end: piece.end, prompt: piece.prompt.trim() };
+    const now = sent.find((part) => part.n === i + 1);
+    if (!now) return before;
+    return now.ids ? { ...now, ids: [...(before.ids ?? []), ...now.ids] } : { ...before, error: now.error };
+  });
   job = {
     key: old?.key ?? `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration,
     prompt: byId('prompt').value, parts, picks: old?.picks ?? keptPicks(kept), status: 'generating', created: Date.now(),
-    clips: [...(old?.clips ?? kept), ...good.flatMap((part) => part.ids.map((id) => ({ id, part: part.n })))].sort(byPart),
+    clips: [...kept, ...good.flatMap((part) => part.ids.map((id) => ({ id, part: part.n })))].sort(byPart),
   };
   saveJob();
-  showView('results');
+  if (!only) showView('results');   // 单独生成时留在这页，方便接着点别的首
   schedulePoll();
   const lost = bad.map((part) => `第 ${part.n} 首没提交成功（${part.error}）`).join('；');
-  notice(`已提交 ${good.length} 首，一般 1–3 分钟出齐，每首 2 个版本。${lost ? `${lost}。出齐后回「配乐方案」点补交，只扣这几首。` : ''}`, Boolean(lost));
+  notice(only ? `第 ${only} 首已提交，一般 1–3 分钟出 2 个版本，会自动进「候选落轨」。可以接着生成别的首。`
+    : `已提交 ${good.length} 首，一般 1–3 分钟出齐，每首 2 个版本。${lost ? `${lost}。回「配乐方案」可以只生成剩下的，只扣这几首。` : ''}`, Boolean(lost));
+}
+
+// 单独生成一首：同样点两次才扣积分，中间改了提示词或换了集要重新确认
+let single;   // 等第二次点击的 { n, asking, timer }
+function endSingle() {
+  if (single) clearTimeout(single.timer);
+  single = undefined;
+}
+for (const n of PIECES) {
+  on(`generate-${n}`, async () => {
+    const current = await currentEpisode();
+    if (current.duration < 15) throw new Error('序列要在 15 秒以上才能生成。');
+    if (!await showConnection()) { showView('settings'); throw new Error(connectHint()); }
+    const sending = partsToSend(current, n);
+    const asking = JSON.stringify([current.id, sending]);
+    if (single?.asking !== asking) {
+      endSingle();
+      single = { n, asking, timer: setTimeout(() => { single = undefined; renderPieces(); }, 5000) };
+      byId(`generate-${n}`).textContent = `再点一次确认（只生成第 ${n} 首，扣 1 次积分）`;
+      return;
+    }
+    endSingle();
+    await generatePieces(current, sending, n);
+  });
 }
 
 // 每首用哪个版本：选过的优先，没选过用第一个完成的
