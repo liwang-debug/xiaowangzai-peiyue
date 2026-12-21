@@ -581,7 +581,49 @@ function fitText(node, min, max = Infinity) {
   // 40：左右边距加滚动条；多留一行，字体有出入时也不裁字
   node.style.height = `${Math.min(max, Math.max(min, (textLines(node.value, width - 40, 13) + 1) * 20 + 16))}px`;
 }
-function fitTexts() { for (const [id, min, max] of GROWING) fitText(byId(id), min, max); }
+// Premiere 里的多行输入框不跟着设的高度变，字会被截掉。所以平时用普通文字块显示全文，点一下才换成输入框
+const FULL_TEXT = ['brief', 'cues', 'prompt', 'piece-1', 'piece-2', 'piece-3'];
+let typing = '';   // 正在改的框
+function showFull(id) {
+  const node = byId(id);
+  let full = byId(`${id}-full`);
+  if (!full) {
+    full = part('div', 'full-text');
+    full.id = `${id}-full`;
+    full.title = '点一下修改';
+    full.addEventListener('click', () => {
+      typing = id;
+      showFull(id);
+      fitTexts();
+      try { node.focus(); } catch { /* 再点一下也能输入 */ }
+    });
+    node.parentNode.insertBefore(full, node);
+  }
+  const open = typing === id || !node.value.trim();   // 空的直接给输入框，能看到提示
+  if (!open && full.shown !== node.value) {
+    full.shown = node.value;
+    while (full.firstChild) full.removeChild(full.firstChild);
+    for (const line of node.value.split('\n')) full.append(part('div', 'full-line', line || ' '));
+  }
+  const want = open ? 'none' : 'block';
+  if (full.style.display !== want) full.style.display = want;
+  if (node.style.display !== (open ? 'block' : 'none')) node.style.display = open ? 'block' : 'none';
+}
+for (const id of FULL_TEXT) {
+  byId(id).addEventListener('focus', () => { typing = id; });
+  byId(id).addEventListener('blur', () => { if (typing === id) { typing = ''; showFull(id); } });
+}
+// 有的版本不发 blur：点了别处也算改完
+document.addEventListener('click', (event) => {
+  if (!typing || event.target === byId(typing) || byId(`${typing}-full`)?.contains(event.target)) return;
+  const id = typing;
+  typing = '';
+  showFull(id);
+});
+function fitTexts() {
+  for (const [id, min, max] of GROWING) fitText(byId(id), min, max);
+  for (const id of FULL_TEXT) showFull(id);
+}
 setInterval(fitTexts, 800);   // 面板拉宽拉窄、程序写入文字都会跟上
 
 function renderTree() {

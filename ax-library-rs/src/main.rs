@@ -58,6 +58,20 @@ fn fail(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// 真正起了服务之后要做的事。只有提供服务的这个进程管桥接，只开窗口的不管
+fn begin(app: &Arc<api::App>) {
+    let total = app.store.count().unwrap_or(0);
+    app.store.log(format!("AX 曲库后台 {} 已启动：http://127.0.0.1:{}/ ，库里 {total} 首，数据在 {}", api::VERSION, app.port, app.store.data_path()));
+    app.bridge.clone().watch();
+    app.bridge.clone().keep_login();
+    if app.bridge.auto_start() {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            if let Err(store::ApiError::Bad(e) | store::ApiError::Internal(e)) = app.bridge.start() { app.store.log(e); }
+        });
+    }
+}
+
 fn main() {
     let headless = std::env::args().any(|a| a == "--headless") || std::env::var("AX_LIBRARY_HEADLESS").as_deref() == Ok("1");
     let port: u16 = std::env::var("AX_LIBRARY_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(17881);
@@ -67,19 +81,7 @@ fn main() {
     let app = Arc::new(api::App { store, bridge, suno, port, started: Instant::now(), last_client: AtomicI64::new(0) });
 
     match api::serve(app.clone()) {
-        Ok(()) => {
-            let total = app.store.count().unwrap_or(0);
-            app.store.log(format!("AX 曲库后台 {} 已启动：http://127.0.0.1:{port}/ ，库里 {total} 首，数据在 {}", api::VERSION, app.store.data_path()));
-            // 只有真正起了服务的这个进程管桥接，重复打开的窗口不管
-            app.bridge.clone().watch();
-            app.bridge.clone().keep_login();
-            if app.bridge.auto_start() {
-                let app = app.clone();
-                std::thread::spawn(move || {
-                    if let Err(store::ApiError::Bad(e) | store::ApiError::Internal(e)) = app.bridge.start() { app.store.log(e); }
-                });
-            }
-        }
+        Ok(()) => begin(&app),
         // 端口被占：如果是另一个曲库后台在跑，就只开窗口连过去；否则报错
         Err(e) => {
             if !already_running(port) {
@@ -89,6 +91,12 @@ fn main() {
                 eprintln!("已有曲库后台在 {port} 端口运行，不再重复启动。");
                 return;
             }
+            // 先开的那个退出后由这个窗口接手，不然窗口还在、后台却没了
+            let app = app.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(1));
+                if api::serve(app.clone()).is_ok() { return begin(&app); }
+            });
         }
     }
 

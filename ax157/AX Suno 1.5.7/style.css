@@ -288,3 +288,8 @@ button.take-use { width: auto; min-height: 24px; padding: 2px 9px; margin: 0; fo
 .shelf-row { display: flex; flex-direction: row; align-items: center; margin-top: 4px; }
 .shelf-row .take-title { margin-left: 0; width: 0; color: #b9c0ce; }
 button.take-drop { width: auto; min-height: 24px; padding: 2px 9px; margin: 0 0 0 6px; font-size: 11px; }
+
+/* 全文显示的文字块，点一下换成输入框 */
+.full-text { margin-top: 6px; padding: 7px 8px; border: 1px solid #2a2e36; border-radius: 8px; background: #0d0e11; color: #eef0f4; cursor: text; }
+.full-text:hover { border-color: #4a5162; }
+.full-line { line-height: 1.5; font-size: 13px; font-weight: 400; }

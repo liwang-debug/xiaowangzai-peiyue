@@ -1,7 +1,15 @@
-# AX Suno 配乐 · 交接文档（1.5.22，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.23，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.22-Windows（安装包）.zip，内含后台 2.6.0（没变）。外壳 16，退出 PR 重装。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.23-Windows（安装包）.zip，内含后台 2.6.1。外壳 17，退出 PR 重装。未复制共享盘。
+修两个用户在真实环境遇到的问题：
+1. 后台窗口显示「后台无响应」：后台开了两次时，后开的只有窗口，先开的退出后没人提供服务。现在后开的每秒试一次，端口空出来就接手（main.rs 的 begin）。
+2. 真实 Premiere 里 1.5.18 的撑高没生效（UXP 多行输入框不跟着 style.height 变，Chrome 模拟看不出来）。改成 showFull：平时用普通 div 显示全文，点一下换成输入框，点别处收回。以后不要靠 textarea 的高度。
+验证：面板 41/41，七组后台联动（含新的 tests/takeover-flow.py，旧版 2.6.0 能重现、2.6.1 通过）、browser-local 和三套 Chrome 模拟通过。真实 Premiere 未执行。
+下一步：用户装 1.5.23，看文字是否显示全，再重新点「分析本集」试 1.5.17–1.5.22 的功能。
+
+### 1.5.22 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.22-Windows（安装包）.zip，内含后台 2.6.0（没变）。外壳 16，退出 PR 重装。未复制共享盘。
 用户要求歌曲库内容同步到配乐方案和候选落轨。理解为：现成的歌按类型推荐，和生成的版本一起选（来自语音，待用户确认）。
 实现：分析时让模型给每个剧情点标 moods（只能用 localLibrary 的类型 id），存进 marks；`pickSongs` / `songFit` 按类型、文字、能量打分，太短的不推荐。面板每 10 分钟最多读一次最近 100 首（只读），在每首提示词下面列最多三首。加入后是 job.clips 里带 lib: true 的一条，job.status 可为 library（只有歌曲库的歌、没生成过）；重新生成时按同样分法保留。下载走 fetchLocal（要额度时走桥接），点 ▶ 或落轨时才下。
 验证：面板 41/41，browser-local 和三套 Chrome 模拟通过；六组后台联动在加 moods 之前跑过（之后后台没改）；真实 GPT 对第 37、39 集给的类型合理。真实歌曲库、真实 Premiere 未执行。
@@ -149,7 +157,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.22 --no-share
+python release_ax.py 1.5.23 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell
