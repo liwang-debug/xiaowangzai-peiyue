@@ -126,6 +126,7 @@ const validId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(
 const song = (item) => ({
   id: item.id, status: item.status, created: item.created_at, page: item.song_url,
   style: typeof item.metadata?.style === 'string' ? item.metadata.style.slice(0, 160) : '',
+  prompt: typeof item.metadata?.style === 'string' ? item.metadata.style.trim().slice(0, 3000) : '',
   title: typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 120) : item.id,
   duration: typeof item.duration === 'number' ? item.duration : item.metadata?.duration,
 });

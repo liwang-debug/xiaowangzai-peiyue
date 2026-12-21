@@ -6,6 +6,7 @@
 mod api;
 mod bridge;
 mod moods;
+mod prompts;
 mod store;
 mod suno;
 

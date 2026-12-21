@@ -153,6 +153,7 @@ function work(item) {
     id, provider: 'sunocn',
     title: text(pick(item, 'title', 'name'), 120) || id,
     style: text(Array.isArray(tags) ? tags.join(', ') : tags, 160),
+    prompt: text(Array.isArray(tags) ? tags.join(', ') : tags, 3000),
     duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
     created: pick(item, 'createdAt', 'created_at', 'createTime', 'create_time'),
     status: String(pick(item, 'status', 'state') ?? '').toLowerCase(),

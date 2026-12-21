@@ -175,6 +175,12 @@ button.chip.active { background: #1f2340; border-color: #7b8cff; color: #c3caff;
 .song button { flex: 0 0 auto; min-height: 24px; margin: 0; padding: 2px 9px; font-size: 11px; border-radius: 6px; white-space: nowrap; }
 .song button.download { margin-left: 4px; }
 
+/* 歌曲类型：勾选后可改 */
+.song-tags { flex-wrap: wrap; align-items: center; margin-top: 4px; }
+.song-tags .types { color: #aab5ff; font-size: 11px; line-height: 1.4; margin-right: 8px; }
+.song-tags select.type-pick { width: 130px; min-height: 24px; margin: 2px 0 0; font-size: 11px; }
+.preset-text { max-height: 96px; overflow-y: auto; white-space: pre-wrap; }
+
 /* 1.5.4 交互细节 */
 .connection { cursor: pointer; }
 .connection:hover { border-color: #4a3434; }

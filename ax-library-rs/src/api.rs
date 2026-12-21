@@ -147,6 +147,7 @@ impl App {
             }
             "/bridge" => Ok(self.bridge.status()),
             "/suno" => Ok(self.suno.status()),
+            "/songs" => self.store.songs(),
             "/moods" => Ok(json!({"ok": true, "moods": moods::MOODS.iter().map(|m| json!({"id": m.id, "label": m.label, "energy": m.energy, "kinds": m.kinds})).collect::<Vec<_>>()})),
             "/logs" => Ok(json!({"ok": true, "lines": *self.store.log.lock().unwrap_or_else(|e| e.into_inner())})),
             "/status" => {
@@ -186,6 +187,10 @@ impl App {
                 let tags = self.store.set_tags(path, &strings(&body["tags"]), body["source"].as_str())?;
                 Ok(json!({"ok": true, "path": path, "tags": tags}))
             }
+            // Suno 歌曲的类型和提示词（面板勾选时调用）
+            "/songs" => self.store.save_songs(body["songs"].as_array().map(Vec::as_slice).unwrap_or(&[])),
+            "/songs/drop-prompt" => { self.store.drop_prompt(body["id"].as_str().unwrap_or(""))?; Ok(json!({"ok": true})) }
+            "/songs/file" => Ok(json!({"ok": true, "added": self.store.add_song_file(body["path"].as_str().unwrap_or(""))?})),
             "/tracks/tags" => {
                 let paths = strings(&body["paths"]);
                 if paths.is_empty() { return bad("先选中曲目。"); }

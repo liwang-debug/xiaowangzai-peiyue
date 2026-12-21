@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const AUDIO_EXT: &[&str] = &["mp3", "wav", "m4a", "aac", "aif", "aiff", "flac", "ogg", "wma"];
+pub const AUDIO_EXT: &[&str] = &["mp3", "wav", "m4a", "aac", "aif", "aiff", "flac", "ogg", "wma"];
 const MAX_TRACKS: usize = 20000;
 const MAX_DEPTH: usize = 8;
 const SKIP_DIRS: &[&str] = &[".git", "$recycle.bin", "system volume information", "node_modules", "__pycache__"];
@@ -44,7 +44,7 @@ fn panel_path(path: &str) -> String {
 pub struct Store {
     db_path: PathBuf,
     config_path: PathBuf,
-    lock: Mutex<()>,
+    pub lock: Mutex<()>,
     pub log: Mutex<Vec<String>>,
 }
 
@@ -66,7 +66,7 @@ impl Store {
         log.drain(..extra);
     }
 
-    fn open(&self) -> ApiResult<Connection> {
+    pub fn open(&self) -> ApiResult<Connection> {
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(15))?;
         conn.execute_batch(
@@ -75,6 +75,7 @@ impl Store {
                 tags TEXT, keywords TEXT, energy REAL, source TEXT, custom TEXT, updated INTEGER);
              CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);",
         )?;
+        conn.execute_batch(crate::prompts::TABLE)?;
         Ok(conn)
     }
 
@@ -238,25 +239,25 @@ impl Store {
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))))?;
             for row in rows.flatten() { existing.insert(row.0, row.1); }
         }
+        let songs = crate::prompts::notes(&tx)?;
         let (mut added, mut updated) = (0, 0);
         let stamp = now();
         for (full, name, dirs) in &found {
             let old = existing.get(full);
             let (custom, title, artist, genre, source, old_tags) = old.cloned().unwrap_or_default();
-            let text = [stem_of(name), title.clone(), artist.clone(), genre.clone(), dirs.replace('/', " "), custom.clone()]
-                .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-            let result = classify(&text);
+            let extra = [title.as_str(), &artist, &genre, &custom].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+            let (auto, result) = crate::prompts::auto_tags(&songs, name, dirs, &extra);
             // 自定义标签优先；LLM 打过的标签重扫时保留（旧版会被规则覆盖掉）
             let tags: Vec<String> = if !custom.is_empty() {
                 custom.split(',').filter(|s| !s.is_empty()).map(String::from).collect()
             } else if source == "llm" {
-                let mut merged = result.tags.clone();
+                let mut merged = auto.clone();
                 for t in old_tags.split(',').filter(|s| !s.is_empty()) {
                     if !merged.iter().any(|m| m == t) { merged.push(t.to_string()); }
                 }
                 merged
             } else {
-                result.tags.clone()
+                auto
             };
             if old.is_some() { updated += 1 } else { added += 1 }
             let new_source = if !custom.is_empty() { "custom" } else { "rule" };
@@ -322,10 +323,10 @@ impl Store {
         // 清空 = 恢复自动分类：按文件名重算一次
         if tags.is_empty() {
             let (name, dirs): (String, String) = conn.query_row("SELECT IFNULL(name,''), IFNULL(dirs,'') FROM tracks WHERE path=?1", [path], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let auto = classify(&format!("{} {}", stem_of(&name), dirs.replace('/', " ")));
+            let (tags, auto) = crate::prompts::auto_tags(&crate::prompts::notes(&conn)?, &name, &dirs, "");
             conn.execute("UPDATE tracks SET tags=?1, keywords=?2, energy=?3, custom='', source='rule', updated=?4 WHERE path=?5",
-                params![auto.tags.join(","), auto.keywords.join(","), auto.energy, now(), path])?;
-            return Ok(auto.tags);
+                params![tags.join(","), auto.keywords.join(","), auto.energy, now(), path])?;
+            return Ok(tags);
         }
         conn.execute("UPDATE tracks SET tags=?1, custom=?1, source='custom', updated=?2 WHERE path=?3", params![joined, now(), path])?;
         Ok(tags)

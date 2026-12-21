@@ -38,7 +38,7 @@ class Bridge {
   }
 
   // 提交下载任务，返回 taskId；失败返回 null。
-  async submit({ url, outDir, format = 'mp3' }) {
+  async submit({ url, outDir, format = 'wav' }) {
     try {
       const r = await this._post('/download', { url, outDir, format });
       return r && r.ok && r.taskId ? r.taskId : null;
@@ -81,7 +81,7 @@ class Bridge {
       return {
         ready: false,
         reason: 'no-ffmpeg',
-        hint: '桥接服务缺少 ffmpeg，无法转 mp3。运行 winget install Gyan.FFmpeg 安装，再重开曲库后台。',
+        hint: '桥接服务缺少 ffmpeg，无法转 WAV / MP3。运行 winget install Gyan.FFmpeg 安装，再重开曲库后台。',
       };
     }
     if (Object.prototype.hasOwnProperty.call(h, 'chrome') && !h.chrome) {
@@ -122,7 +122,7 @@ class Bridge {
   }
 
   // 一步到位：提交 + 等待。返回 { ok, files, message }。
-  async download({ url, outDir, format = 'mp3' }, waitOpts) {
+  async download({ url, outDir, format = 'wav' }, waitOpts) {
     const taskId = await this.submit({ url, outDir, format });
     if (!taskId) return { ok: false, message: '桥接服务没接受任务（服务离线或参数错误）。' };
     return this.wait(taskId, waitOpts);

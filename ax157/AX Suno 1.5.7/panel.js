@@ -562,6 +562,154 @@ function showBatchSource() {
   byId('batch-limit-field').style.display = source === 'ids' ? 'none' : 'block';
 }
 
+// 下载格式：Suno 官方默认 WAV；苏诺之音多数只给 MP3，默认 MP3。手动改过就各自记住
+const formatKey = () => `ax-download-format-${provider}`;
+const downloadFormat = () => byId('batch-format').value;
+function showFormat() {
+  let saved = '';
+  try { saved = localStorage.getItem(formatKey()) || ''; } catch { /* 用默认 */ }
+  const value = ['mp3', 'wav'].includes(saved) ? saved : provider === 'sunocn' ? 'mp3' : 'wav';
+  byId('batch-format').value = value;
+}
+const isFormat = (path, format) => String(path ?? '').toLowerCase().endsWith(`.${format}`);
+
+// 桥接按「歌手 - 歌名」存，同名的两版会互相覆盖；改成带歌曲编号的名字，刷新后也认得出
+async function keepBridgeFile(folder, item, path, format) {
+  const target = fileName(item, format);
+  try {
+    const entry = await folder.getEntry(path.split(/[\\/]/).pop());
+    if (entry.name === target) return entry.nativePath;
+    await entry.moveTo(folder, { newName: target, overwrite: true });
+    return (await folder.getEntry(target)).nativePath;
+  } catch { return path; }
+}
+
+// ---------- 歌曲类型和提示词：勾选就自动分类，并把风格描述存进后台 ----------
+let songNotes = new Map();   // id → { id, title, prompt, tags, custom }
+let noteQueue = Promise.resolve();
+const typeText = (note) => (note.tags.length ? note.tags.map((tag) => moodLabel(tag)).join('、') : '没认出来，请在右边选一个');
+
+async function loadSongNotes() {
+  const list = await libraryServer.songs();
+  if (list) songNotes = new Map(list.map((note) => [note.id, note]));
+  renderPresets();
+  return Boolean(list);
+}
+
+function renderSongTags(item) {
+  const line = item.tagLine;
+  if (!line) return;
+  while (line.firstChild) line.removeChild(line.firstChild);
+  const note = songNotes.get(item.id);
+  line.style.display = note ? 'flex' : 'none';
+  if (!note) return;
+  const text = document.createElement('span');
+  text.className = 'types';
+  text.textContent = `类型：${typeText(note)}${note.prompt ? ' · 提示词已存' : ''}`;
+  line.appendChild(text);
+  if (!item.checked) return;
+  const select = document.createElement('select');
+  select.className = 'type-pick';
+  setOptions(select, [...(note.tags.length ? [] : [{ value: '', label: '选类型' }]), ...MOODS.map((mood) => ({ value: mood.id, label: mood.label }))], '选类型');
+  if (note.tags[0]) { select.value = note.tags[0]; select.setAttribute('value', note.tags[0]); }
+  select.addEventListener('change', () => { if (select.value) void rememberSongs([item], select.value); });
+  line.appendChild(select);
+}
+
+// 排队存，连着勾选不会乱序；type 是手选的主类型
+function rememberSongs(items, type) {
+  noteQueue = noteQueue.then(async () => {
+    const batchItems = [];
+    for (const item of items) {
+      let prompt = item.prompt || songNotes.get(item.id)?.prompt || '';
+      // 列表没给风格描述时再问一次单曲详情（只读，不扣积分）
+      if (!prompt && !item.asked) {
+        item.asked = true;
+        try { prompt = (await (item.provider === 'sunocn' ? cn : suno).songById(item.id)).prompt || ''; item.prompt = prompt; } catch { /* 只按歌名分类 */ }
+      }
+      batchItems.push({ id: item.id, title: item.title, prompt, type });
+    }
+    const saved = await libraryServer.saveSongs(batchItems);
+    for (const note of saved) songNotes.set(note.id, note);
+    for (const item of songs) if (saved.some((note) => note.id === item.id)) renderSongTags(item);
+    renderPresets();
+    const stored = saved.filter((note) => note.prompt).length;
+    if (saved.length === 1) {
+      notice(`「${saved[0].title}」类型：${typeText(saved[0])}。${stored ? '提示词已存，可在「配乐方案」页按类型套用。' : 'Suno 没给这首歌的风格描述，没有可存的提示词。'}`);
+    } else if (saved.length) notice(`已给 ${saved.length} 首分好类型，存了 ${stored} 条提示词。`);
+  }).catch(async (error) => {
+    const online = Boolean(await libraryServer.health());
+    notice(online ? `标签没存上：${friendly(error)}` : '曲库后台没打开，这次没打标签、没存提示词。打开后重新勾选即可。', true);
+  });
+  return noteQueue;
+}
+
+// 下好的歌若在曲库文件夹里，带着类型直接入库
+async function fileSongs(paths) {
+  await noteQueue;
+  for (const path of paths) { try { await libraryServer.addSongFile(path); } catch { /* 后台没开，下次扫描再补 */ } }
+}
+
+// ---------- 按类型套用提示词（配乐方案页） ----------
+let presetBlock = '';   // 上次套用时加进去的那段，再套用就替换它
+function renderPresets() {
+  const ready = [...songNotes.values()].filter((note) => note.prompt);
+  const count = (id) => ready.filter((note) => note.tags.includes(id)).length;
+  const types = MOODS.filter((mood) => count(mood.id)).map((mood) => ({ value: mood.id, label: `${mood.label}（${count(mood.id)}）` }));
+  const loose = ready.filter((note) => !note.tags.length).length;
+  if (loose) types.push({ value: '_none', label: `未分类（${loose}）` });
+  setOptions(byId('preset-type'), types, '还没有存过');
+  renderPresetSongs();
+}
+
+function renderPresetSongs() {
+  const type = byId('preset-type').value;
+  const list = [...songNotes.values()].filter((note) => note.prompt && (type === '_none' ? !note.tags.length : note.tags.includes(type)));
+  setOptions(byId('preset-song'), list.map((note) => ({ value: note.id, label: note.title })), '—');
+  showPreset();
+}
+
+function showPreset() {
+  const note = songNotes.get(byId('preset-song').value);
+  byId('preset-text').textContent = note?.prompt || '在「歌曲库」勾选喜欢的歌，会自动分好类型，把它的风格描述存到这里。';
+  byId('preset-use').disabled = !note?.prompt;
+  byId('preset-drop').disabled = !note?.prompt;
+}
+
+byId('preset-type').addEventListener('change', renderPresetSongs);
+byId('preset-song').addEventListener('change', showPreset);
+
+on('preset-use', async () => {
+  const note = songNotes.get(byId('preset-song').value);
+  if (!note?.prompt) throw new Error('先选一条提示词。');
+  let rest = byId('prompt').value;
+  if (presetBlock && rest.startsWith(presetBlock)) rest = rest.slice(presetBlock.length);
+  rest = rest.trim();
+  // 已有本集方案就放在最前面当风格要求，不覆盖拐点
+  const block = rest ? `Style reference: ${note.prompt}\n\n` : note.prompt;
+  if ((block + rest).length > 3000) throw new Error('加上这条会超过 3000 字符，请先压缩下面的提示词。');
+  presetBlock = block;
+  byId('prompt').value = block + rest;
+  notice(`已套用「${note.title}」的风格，看一眼再点生成。`);
+});
+
+let dropping = '';
+on('preset-drop', async () => {
+  const note = songNotes.get(byId('preset-song').value);
+  if (!note) return;
+  if (dropping !== note.id) {
+    dropping = note.id;
+    setTimeout(() => { dropping = ''; }, 5000);
+    notice(`再点一次「删除这条」，删掉「${note.title}」存下的提示词。`);
+    return;
+  }
+  dropping = '';
+  await libraryServer.dropPrompt(note.id);
+  await loadSongNotes();
+  songs.forEach(renderSongTags);
+  notice('已删除这条提示词。');
+});
+
 const two = (n) => String(n).padStart(2, '0');
 function when(iso) {
   const date = new Date(iso);
@@ -578,7 +726,12 @@ function renderSongs() {
     box.type = 'checkbox';
     box.className = 'pick';
     box.checked = Boolean(item.checked);
-    box.addEventListener('change', () => { item.checked = box.checked; showCount(); });
+    box.addEventListener('change', () => {
+      item.checked = box.checked;
+      showCount();
+      renderSongTags(item);
+      if (item.checked) void rememberSongs([item]);
+    });
     const info = document.createElement('div');
     info.className = 'info';
     const title = document.createElement('div');
@@ -595,17 +748,22 @@ function renderSongs() {
     meta.textContent = item.style || '';
     info.appendChild(title);
     info.appendChild(meta);
+    item.tagLine = document.createElement('div');
+    item.tagLine.className = 'song-tags';
+    info.appendChild(item.tagLine);
+    renderSongTags(item);
     const play = document.createElement('button');
     play.className = 'quiet';
     play.textContent = '试听';
     play.addEventListener('click', () => void listen(item));
     const dl = document.createElement('button');
     dl.className = 'quiet download';
-    dl.textContent = item.local ? '导入素材箱' : '仅下载';
-    dl.title = item.local ? '导入「04 音乐 / 当前序列名」' : '保存到所选文件夹';
+    const ready = item.local && isFormat(item.local, downloadFormat());
+    dl.textContent = ready ? '导入素材箱' : `下载 ${downloadFormat().toUpperCase()}`;
+    dl.title = ready ? '导入「04 音乐 / 当前序列名」' : '保存到所选文件夹';
     dl.addEventListener('click', async () => {
       try {
-        if (item.local) await importLocalMusic([item.local]);
+        if (item.local && isFormat(item.local, downloadFormat())) await importLocalMusic([item.local]);
         else await downloadOnly(item);
       } catch (error) { notice(friendly(error), true); }
     });
@@ -692,31 +850,40 @@ on('lib-refresh', async () => {
     const files = await batchFolder.getEntries();
     const paths = new Map(files.map((file) => [file.name, file.nativePath]));
     for (const song of songs) {
-      song.local = paths.get(fileName(song, 'mp3')) ?? paths.get(fileName(song, 'wav'));
+      const [first, second] = downloadFormat() === 'wav' ? ['wav', 'mp3'] : ['mp3', 'wav'];
+      song.local = paths.get(fileName(song, first)) ?? paths.get(fileName(song, second));
     }
   }
+  await loadSongNotes();
   renderSongs();
   notice(`读到 ${songs.length} 首。勾选后可下载导入本集，点「试听」先听。`);
 });
 
-on('lib-all', async () => { songs.forEach((item) => { item.checked = true; }); renderSongs(); });
+on('lib-all', async () => {
+  songs.forEach((item) => { item.checked = true; });
+  renderSongs();
+  if (songs.length) await rememberSongs([...songs]);
+});
 on('lib-none', async () => { songs.forEach((item) => { item.checked = false; }); renderSongs(); });
 
 // 把一首歌保存到用户选定的目录，返回 { local, via }；
 // via='local' 已存在 / 'download' 直接下载 / 'bridge' 桥接录制 / null 需网页下载。
 // 试听和「仅下载」都走这里，区别只是下载后要不要播放。
-async function fetchLocal(item) {
+// anyFormat：试听时本机有哪种格式就放哪种，不重复下载
+async function fetchLocal(item, { anyFormat = false } = {}) {
+  const format = downloadFormat();
   const folder = await musicFolder();
   if (!folder) return null;
-  const name = fileName(item, 'mp3');
+  const name = fileName(item, format);
   const knownName = item.local?.split(/[\\/]/).pop();
-  for (const savedName of [knownName, name, fileName(item, 'wav')]) {
-    if (!savedName || !await exists(folder, savedName)) continue;
+  for (const savedName of [knownName, name, fileName(item, format === 'wav' ? 'mp3' : 'wav')]) {
+    if (!savedName || (!anyFormat && !isFormat(savedName, format)) || !await exists(folder, savedName)) continue;
     const local = (await folder.getEntry(savedName)).nativePath;
     if (item.local !== local) { item.local = local; renderSongs(); }
     return { local, via: 'local' };
   }
-  const migrated = await restoreCachedMusic(folder, name, 'preview', `${item.id}.mp3`);
+  // 旧版缓存只有 MP3
+  const migrated = (anyFormat || format === 'mp3') && await restoreCachedMusic(folder, fileName(item, 'mp3'), 'preview', `${item.id}.mp3`);
   if (migrated) {
     item.local = migrated;
     renderSongs();
@@ -724,7 +891,7 @@ async function fetchLocal(item) {
   }
   await ensureConnected();
   notice(`正在准备：${item.title}`);
-  const check = await client().probe(item.id, 'mp3');
+  const check = await client().probe(item.id, format);
   item.free = check.free;
   item.pending = check.pending;
   if (!check.free && item.provider === 'sunocn') { renderSongs(); notice(check.reason, true); return null; }
@@ -740,9 +907,9 @@ async function fetchLocal(item) {
         notice(`正在用本地桥接下载：${item.title}（${bridgeEstimate(item)}，不花额度）…`);
         const outDir = folder.nativePath;
         const page = item.page || `https://suno.com/song/${item.id}`;
-        const result = await bridge.download({ url: page, outDir, format: 'mp3' });
+        const result = await bridge.download({ url: page, outDir, format });
         if (result.ok && result.files.length) {
-          const local = result.files[0].path;
+          const local = await keepBridgeFile(folder, item, result.files[0].path, format);
           if (item.local !== local) { item.local = local; renderSongs(); }
           return { local, via: 'bridge' };
         }
@@ -763,7 +930,7 @@ async function fetchLocal(item) {
     notice(`「${item.title}」需要额度，已在浏览器打开 Suno 页面。下载到保存位置后会自动导入，${bridgeTail}。`, true);
     return null;
   }
-  await writeBytes(folder, name, await client().download(item.id, 'mp3'));
+  await writeBytes(folder, name, await client().download(item.id, format));
   const local = (await folder.getEntry(name)).nativePath;
   if (item.local !== local) { item.local = local; renderSongs(); }
   return { local, via: 'download' };
@@ -772,7 +939,7 @@ async function fetchLocal(item) {
 // 试听：下载到本机 + 在源监视器播放
 async function listen(item) {
   try {
-    const got = await fetchLocal(item);
+    const got = await fetchLocal(item, { anyFormat: true });
     if (!got) return;
     await playScore(ppro, got.local);
     notice(`源监视器正在播放${got.via === 'bridge' ? '（桥接下载，未花额度）' : ''}：${item.title}`);
@@ -786,6 +953,8 @@ async function downloadOnly(item) {
   try {
     const got = await fetchLocal(item);
     if (!got) return; // 需网页下载的已经打开页面，等自动导入
+    await rememberSongs([item]);
+    await fileSongs([got.local]);
     const via = got.via === 'bridge' ? '（桥接下载，未花额度）' : '';
     notice(`「${item.title}」已下到本机${via}：${got.local}。点「导入素材箱」后可从项目面板拖到时间线。`);
   } catch (error) {
@@ -839,8 +1008,9 @@ on('batch-start', async () => {
   const picked = songs.filter((item) => item.checked);
   if (!picked.length) throw new Error('请先在列表里勾选要下载的歌。');
   const folder = batchFolder;
+  const format = downloadFormat();
   batch = new Batch({
-    suno: client(), format: byId('batch-format').value, onChange: showBatch,
+    suno: client(), format, onChange: showBatch,
     files: { exists: (name) => exists(folder, name), write: (name, bytes) => writeBytes(folder, name, bytes) },
   });
   batch.useItems(picked);
@@ -879,12 +1049,13 @@ on('batch-start', async () => {
     for (const item of web) {
       const song = songs.find((entry) => entry.id === item.id) ?? item;
       const page = song.page || `https://suno.com/song/${item.id}`;
-      const result = await bridge.download({ url: page, outDir: folder.nativePath, format: 'mp3' });
+      const result = await bridge.download({ url: page, outDir: folder.nativePath, format });
       if (result.ok && result.files.length) {
-        bridgePaths.push(...result.files.map((f) => f.path));
+        const saved = await keepBridgeFile(folder, song, result.files[0].path, format);
+        bridgePaths.push(saved);
         bridged++;
         item._bridgeDone = true;
-        if (song) song.local = result.files[0].path;
+        song.local = saved;
       }
     }
     if (bridgePaths.length) {
@@ -892,6 +1063,8 @@ on('batch-start', async () => {
       if (r) imported = imported || r;
     }
   }
+  await fileSongs([...paths, ...bridgePaths]);
+  renderSongs();
   // 桥接没下成的（或没启用桥接）：打开 Suno 页面 + 监视保存位置自动导入
   const fallback = web.filter((item) => !item._bridgeDone);
   for (const item of fallback.slice(0, 10)) await openPage(songs.find((entry) => entry.id === item.id) ?? item);
@@ -950,7 +1123,7 @@ on('lib-place', async () => {
   const trackValue = byId('track').value;
   if (!trackValue) throw new Error('没有空音轨。请在 PR 加一条空轨后点「刷新」。');
   if (!batchFolder) throw new Error('请先选择保存位置。');
-  const format = byId('batch-format').value;
+  const format = downloadFormat();
   const name = fileName(first, format);
   let entryPath = first.local;
   if (!entryPath && await exists(batchFolder, name)) entryPath = (await batchFolder.getEntry(name)).nativePath;
@@ -996,6 +1169,10 @@ on('public-open', async () => {
 });
 
 byId('batch-source').addEventListener('change', showBatchSource);
+byId('batch-format').addEventListener('change', () => {
+  try { localStorage.setItem(formatKey(), downloadFormat()); } catch { /* 只影响下次默认 */ }
+  renderSongs();
+});
 
 // ---------- 设置：账号 ----------
 async function showAccount() {
@@ -1028,6 +1205,7 @@ function useProvider(next) {
   confirmTimer = undefined;
   byId('generate').textContent = generateLabel();
   songs = [];
+  showFormat();
   renderSongs();
 }
 
@@ -1085,7 +1263,7 @@ setInterval(async () => {
     const before = connectedNow;
     const wasOnline = sunoOnline;
     const connected = await showConnection();
-    if (sunoOnline !== wasOnline) await checkBackend();
+    if (sunoOnline !== wasOnline) { await checkBackend(); await loadSongNotes(); }
     if (connected !== before || sunoOnline !== wasOnline) await showAccount();
     if (connected && !before) notice('已用曲库后台的 Suno 登录。');
   } catch { /* 下一轮再看 */ } finally { watchingSuno = false; }
@@ -1778,6 +1956,8 @@ byId('connection').addEventListener('click', () => { showView('settings'); void 
 byId('clip').addEventListener('change', refresh);
 byId('track').addEventListener('change', refresh);
 showBatchSource();
+showFormat();
+renderPresets();
 byId('generate').textContent = generateLabel();
 byId('provider').value = provider;
 byId('llm-provider').value = llmProvider();
@@ -1794,6 +1974,7 @@ showBundle();
 
 void (async () => {
   await showConnection().catch(() => {});
+  await loadSongNotes().catch(() => {});
   try {
     const token = localStorage.getItem(folderPreference);
     if (token) { batchFolder = await fs.getEntryForPersistentToken(token); showFolderName(batchFolder); }

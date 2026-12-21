@@ -52,6 +52,19 @@ class LibraryClient {
     try { return await this._get('/suno', HEALTH_TIMEOUT_MS); } catch { return null; }
   }
 
+  // Suno 歌曲的类型和提示词；后台没开返回 null
+  async songs() {
+    try { return (await this._get('/songs', HEALTH_TIMEOUT_MS))?.songs ?? null; } catch { return null; }
+  }
+
+  // songs: [{ id, title, prompt, type? }] → 分好类型的同一批歌
+  async saveSongs(songs) { return (await this._post('/songs', { songs })).songs ?? []; }
+
+  async dropPrompt(id) { return this._post('/songs/drop-prompt', { id }); }
+
+  // 下好的文件如果在曲库文件夹里，直接带标签入库
+  async addSongFile(path) { return Boolean((await this._post('/songs/file', { path })).added); }
+
   async stats() {
     try { return await this._get('/stats'); } catch { return null; }
   }
