@@ -18,7 +18,7 @@ const { timelineMark, timelineMusic, readSequence, tracks, playScore, putScore, 
 const {
   MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
   parseCues, cueFromPlan, matchCues, serialize, deserialize, libraryStats,
-  tag: tagText, KIND_LABEL, scriptSegments, analyzeScript, musicCues, tagCounts,
+  tag: tagText, KIND_LABEL, scriptSegments, analyzeScript, musicCues, tagCounts, songFit, pickSongs,
 } = require('./lib/localLibrary.js');
 const { LibraryClient, DEFAULT_BASE } = require('./lib/libraryClient.js');
 const Hot = require('./lib/hot.js');
@@ -251,7 +251,7 @@ const jobKey = (sequence) => `ax-suno-job:${sequence}`;
 const saveJob = () => { try { if (job) localStorage.setItem(jobKey(job.sequence), JSON.stringify(job)); } catch { /* 只影响恢复 */ } };
 
 function refresh() {
-  const descriptions = { generating: `Suno 正在生成…`, ready: '候选音乐已完成', error: '任务出错' };
+  const descriptions = { generating: `Suno 正在生成…`, ready: '候选音乐已完成', error: '任务出错', library: '用歌曲库的歌，还没有生成新的' };
   const ready = (job?.clips ?? []).filter((clip) => clip.completed);
   const picks = partPicks();
   byId('job-status').textContent = job ? `${descriptions[job.status] ?? job.status}${job.message ? ` · ${job.message}` : ''}` : '暂无生成任务';
@@ -259,12 +259,13 @@ function refresh() {
   byId('import').disabled = busy || !ready.length || !byId('track').value || picks.some((pick) => !pick.clip);
   byId('import').textContent = picks.length ? `${picks.length} 首按时间放到时间线` : '处理并添加到时间线';
   byId('part-picks').textContent = picks.length
-    ? `将放入：${picks.map(({ part, version: at }) => `第 ${part.n} 首 ${at ? `版本 ${at}` : '生成中'}（${clock(part.start)} 起）`).join('，')}。点「用这版」换版本。` : '';
+    ? `将放入：${picks.map(({ part, clip, version: at }) => `第 ${part.n} 首 ${clip?.lib ? `「${clip.title}」` : at ? `版本 ${at}` : '生成中'}（${clock(part.start)} 起）`).join('，')}。点「用这版」换版本。` : '';
   byId('generate').disabled = busy || job?.status === 'generating';
   // 标签上直接看到候选进度，不用切过去
   byId('view-results').textContent = job?.status === 'generating' ? '候选落轨 …' : ready.length ? `候选落轨 · ${ready.length}` : '候选落轨';
   renderTakes();
   renderPieces();
+  renderShelf();
   renderTree();
 }
 
@@ -313,7 +314,7 @@ function schedulePoll(failures = 0) {
   pollTimer = setTimeout(async () => {
     try {
       // 一集三首时分开等，先好的先进候选
-      const groups = active.parts ? active.parts.filter((part) => part.ids).map((part) => part.ids) : [active.clips.map((clip) => clip.id)];
+      const groups = active.parts ? active.parts.filter((part) => part.ids).map((part) => part.ids) : [active.clips.filter((clip) => !clip.lib).map((clip) => clip.id)];
       const open = groups.filter((ids) => active.clips.some((clip) => ids.includes(clip.id) && !clip.completed && !clip.failed));
       const waits = await Promise.allSettled(open.map(async (ids) => {
         const clips = await suno.wait(ids);
@@ -326,7 +327,7 @@ function schedulePoll(failures = 0) {
       const broken = waits.find((item) => item.status === 'rejected');
       if (broken) throw broken.reason;
       if (active.clips.every((clip) => clip.completed || clip.failed)) {
-        active.status = active.clips.some((clip) => clip.completed) ? 'ready' : 'error';
+        active.status = active.clips.some((clip) => clip.completed && !clip.lib) ? 'ready' : 'error';
         active.message = active.status === 'error' ? 'Suno 未生成可用版本。' : undefined;
         notice(active.status === 'ready' ? '候选音乐已完成，可以试听。' : 'Suno 未生成可用版本。', active.status !== 'ready');
       }
@@ -809,11 +810,12 @@ async function generatePieces(current, sending) {
   if (!good.length) throw new Error(`没有提交成功：${bad[0].error}`);   // 原来的候选不动
   const again = sending.length < pieces.length;
   const old = again ? job : undefined;
+  const kept = again ? [] : keptSongs(current);
   const parts = again ? old.parts.map((part) => sent.find((item) => item.n === part.n) ?? part) : sent;
   job = {
     key: old?.key ?? `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration,
-    prompt: byId('prompt').value, parts, picks: old?.picks ?? {}, status: 'generating', created: Date.now(),
-    clips: [...(old?.clips ?? []), ...good.flatMap((part) => part.ids.map((id) => ({ id, part: part.n })))].sort((a, b) => a.part - b.part),
+    prompt: byId('prompt').value, parts, picks: old?.picks ?? keptPicks(kept), status: 'generating', created: Date.now(),
+    clips: [...(old?.clips ?? kept), ...good.flatMap((part) => part.ids.map((id) => ({ id, part: part.n })))].sort(byPart),
   };
   saveJob();
   showView('results');
@@ -824,7 +826,7 @@ async function generatePieces(current, sending) {
 
 // 每首用哪个版本：选过的优先，没选过用第一个完成的
 function partPicks() {
-  return (job?.parts ?? []).filter((part) => part.ids).map((part) => {
+  return (job?.parts ?? []).filter((part) => part.ids || job.clips.some((clip) => clip.part === part.n)).map((part) => {
     const ready = job.clips.filter((clip) => clip.part === part.n && clip.completed);
     const clip = ready.find((item) => item.id === job.picks?.[part.n]) ?? ready[0];
     return { part, clip, version: clip ? job.clips.filter((item) => item.part === part.n).indexOf(clip) + 1 : 0 };
@@ -926,7 +928,7 @@ let preparing = false;
 async function prepareTakes() {
   if (preparing || !batchFolder || !job) return;
   const owner = job;
-  const wanted = (job.parts ? partPicks().map((pick) => pick.clip) : [chosenClip()]).filter((clip) => clip && !clip.peaks && !takeState.has(clip.id));
+  const wanted = (job.parts ? partPicks().map((pick) => pick.clip) : [chosenClip()]).filter((clip) => clip && !clip.lib && !clip.peaks && !takeState.has(clip.id));
   if (!wanted.length) return;
   preparing = true;
   for (const clip of wanted) {
@@ -1012,6 +1014,11 @@ function drawTake(box, clip, title, picked) {
   play.addEventListener('click', () => toggleTake(clip));
   use.addEventListener('click', () => useTake(clip));
   head.append(play, part('span', 'take-title', title), time, use);
+  if (clip.lib) {
+    const drop = part('button', 'take-drop', '移除');
+    drop.addEventListener('click', () => dropFromResults(clip));
+    head.append(drop);
+  }
   const wave = part('div', `wave${clip.peaks ? '' : ' empty'}`);
   const bars = [];
   for (let i = 0; i < BARS; i++) {
@@ -1043,10 +1050,11 @@ function renderTakes() {
   for (const { part: piece, clip: picked } of picks) {
     box.append(part('p', 'piece-title', `第 ${piece.n} 首 · ${clock(piece.start)}–${clock(piece.end)}`));
     const all = job.clips.filter((clip) => clip.part === piece.n);
-    if (!all.some((clip) => clip.completed)) box.append(part('p', 'take-note', all.every((clip) => clip.failed) ? 'Suno 没生成出来' : '正在生成…'));
-    all.forEach((clip, i) => { if (clip.completed) drawTake(box, clip, `版本 ${i + 1}`, clip.id === picked?.id); });
+    const made = all.filter((clip) => !clip.lib);
+    if (made.length && !made.some((clip) => clip.completed)) box.append(part('p', 'take-note', made.every((clip) => clip.failed) ? 'Suno 没生成出来' : '正在生成…'));
+    all.forEach((clip, i) => { if (clip.completed) drawTake(box, clip, clip.lib ? `歌曲库 · ${clip.title}` : `版本 ${i + 1}`, clip.id === picked?.id); });
   }
-  if (!job?.parts) ready.forEach((clip, i) => drawTake(box, clip, `版本 ${i + 1}`, clip.id === chosenClip()?.id));
+  if (!job?.parts) ready.forEach((clip, i) => drawTake(box, clip, clip.lib ? `歌曲库 · ${clip.title}` : `版本 ${i + 1}`, clip.id === chosenClip()?.id));
   showSound();
   setTimeout(prepareTakes, 0);
 }
@@ -1099,7 +1107,8 @@ on('generate', async () => {
   notice('正在提交给 Suno…');
   const key = `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const ids = await suno.generate({ prompt, duration: current.duration, key });
-  job = { key, sequence: current.id, duration: current.duration, prompt, status: 'generating', clips: ids.map((id) => ({ id })), created: Date.now() };
+  const kept = keptSongs(current);
+  job = { key, sequence: current.id, duration: current.duration, prompt, status: 'generating', picks: keptPicks(kept), clips: [...ids.map((id) => ({ id })), ...kept], created: Date.now() };
   saveJob();
   showView('results');
   schedulePoll();
@@ -1154,6 +1163,8 @@ on('restore', async () => {
 // 返回 { folder, name, bytes, kind }。Suno 给的是 wav；旧任务可能存过 mp3（kind='mp3'，不能自动处理）
 async function sourceWav(clipId, quiet) {
   const { key } = job;
+  const shelf = job.clips.find((clip) => clip.id === clipId && clip.lib);
+  if (shelf) return shelfFile(shelf);
   const folder = await musicFolder();
   if (!folder) throw new Error('请选择保存位置后再下载。');
   for (const kind of ['wav', 'mp3']) {
@@ -1414,6 +1425,169 @@ on('preset-use', async () => {
   if (threeMode()) usePieces(pieces.map((piece, i) => ({ ...piece, prompt: made[i].text })));
   else byId('prompt').value = made[0].text;
   notice(`已套用「${note.title}」的风格，看一眼再点生成。`);
+});
+
+// ---------- 歌曲库 → 配乐方案、候选落轨：现成的歌按类型推荐，和生成的版本一起选 ----------
+let suggestSeen = '';
+let suggested = [];            // 每一首（整集一首时只有一项）对应的推荐 [{ song, reasons }]
+const songTracks = new Map();  // 歌曲 id → 打过标签的曲目，歌没变就不重算
+
+// 歌曲库里看得到的歌：最近生成的、列表里的、存过类型的，合成一份
+function shelfSongs() {
+  const all = new Map();
+  for (const song of [...songNotes.values(), ...recentSongs, ...songs]) all.set(song.id, { ...all.get(song.id), ...song });
+  const own = new Set((job?.clips ?? []).filter((clip) => !clip.lib).map((clip) => clip.id));
+  return [...all.values()].filter((song) => !own.has(song.id)).map((song) => ({ ...song, tags: songNotes.get(song.id)?.tags ?? [], prompt: song.prompt || songNotes.get(song.id)?.prompt || '' }));
+}
+
+function shelfTrack(song) {
+  const key = JSON.stringify([song.title, song.prompt, song.tags]);
+  const known = songTracks.get(song.id);
+  if (known?.key === key) return known.track;
+  const track = makeTrack({ path: 'song.wav', title: song.title, genre: song.prompt, llmTags: song.tags });
+  songTracks.set(song.id, { key, track });
+  return track;
+}
+
+// 每 10 分钟最多读一次最近 100 首（只读，不扣积分）
+let shelving = false;
+async function readShelf() {
+  if (shelving || busy || !connectedNow || !episode || Date.now() - recentAt < 600000 || !cueRows(byId('cues').value).length) return;
+  shelving = true;
+  recentAt = Date.now();
+  try { recentSongs = await suno.listSongs({ source: 'recent', limit: 100 }); renderShelf(); } catch { /* 先用存过类型的歌推荐 */ } finally { shelving = false; }
+}
+setInterval(readShelf, 3000);
+
+const spansNow = () => (threeMode() ? pieces.map((piece, i) => ({ n: i + 1, start: piece.start, end: piece.end })) : episode ? [{ start: 0, end: episode.duration }] : []);
+
+const withMark = (cue) => ({ ...cue, kind: cueMarks[cue.text]?.kind, moods: cueMarks[cue.text]?.moods });
+
+function findSuggested() {
+  const cues = cueRows(byId('cues').value);
+  const shelf = shelfSongs();
+  const spans = cues.length ? spansNow() : [];
+  const seen = JSON.stringify([spans, cues, cues.map((cue) => [cueMarks[cue.text]?.kind, cueMarks[cue.text]?.moods]), shelf.map((song) => [song.id, song.tags, song.duration, song.prompt.length])]);
+  if (seen === suggestSeen) return;
+  suggestSeen = seen;
+  const list = shelf.map((song) => ({ song, track: shelfTrack(song) }));
+  suggested = spans.map((span) => pickSongs(list, cues.filter((cue) => cue.time >= span.start && cue.time < span.end)
+    .map(withMark), span.end - span.start, threeMode() ? undefined : span.end - 0.7));   // 整集一首不能比序列短
+}
+
+function renderShelf() {
+  findSuggested();
+  const spans = spansNow();
+  for (const n of [0, ...PIECES]) {
+    const box = byId(`shelf-${n}`);
+    const at = threeMode() ? n - 1 : n === 0 ? 0 : -1;
+    const list = at >= 0 && spans[at] ? suggested[at] ?? [] : [];
+    const rows = list.map(({ song, reasons }) => [song, `${song.title}${Number.isFinite(song.duration) ? ` · ${clock(song.duration)}` : ''} · ${reasons.join('、')}`, Boolean(job?.clips.some((clip) => clip.id === song.id))]);
+    const seen = JSON.stringify(rows.map(([song, text, added]) => [song.id, text, added]));
+    if (box.shelfSeen === seen) continue;
+    box.shelfSeen = seen;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    if (!rows.length) continue;
+    box.append(part('p', 'take-note', '歌曲库里合适的（不用花积分生成）'));
+    for (const [song, text, added] of rows) {
+      const row = part('div', 'shelf-row');
+      const add = part('button', 'take-use', added ? '✓ 已加入' : '加入候选');
+      add.addEventListener('click', async () => {
+        if (busy || add.textContent !== '加入候选') return;
+        try { shelfNotice(addToResults(await currentEpisode(), [{ song, n: spansNow()[at]?.n }])); } catch (error) { notice(friendly(error), true); }
+      });
+      row.append(part('span', 'take-title', text), add);
+      box.append(row);
+    }
+  }
+  byId('shelf-all').style.display = suggested.some((list) => list.length) ? 'block' : 'none';
+}
+
+function shelfNotice(count) {
+  notice(count ? `已把歌曲库的 ${count} 首放进「候选落轨」，点 ▶ 试听，点「用这版」选用。` : '这些歌已经在「候选落轨」里了。');
+}
+
+const byPart = (a, b) => (a.part ?? 0) - (b.part ?? 0) || Number(Boolean(a.lib)) - Number(Boolean(b.lib));
+
+// 当前候选是不是按现在的分法来的
+function sameSplit(current) {
+  if (!job || job.sequence !== current.id || Math.abs(job.duration - current.duration) > 0.005) return false;
+  if (!threeMode()) return !job.parts;
+  return job.parts?.length === pieces.length && job.parts.every((item, i) => item.start === pieces[i].start && item.end === pieces[i].end);
+}
+
+// 重新生成时，已经放进来的歌曲库歌曲留着
+const keptSongs = (current) => (sameSplit(current) ? job.clips.filter((clip) => clip.lib) : []);
+const keptPicks = (kept) => Object.fromEntries(Object.entries(job?.picks ?? {}).filter(([, id]) => kept.some((clip) => clip.id === id)));
+
+// entries: [{ song, n }]，n 是第几首，整集一首时没有
+function addToResults(current, entries) {
+  if (threeMode() && !pieces.length) throw new Error('这一集还没分成三首：先在「配乐方案」点「分析本集」。');
+  if (!sameSplit(current)) {
+    if (job?.sequence === current.id && job.clips.some((clip) => !clip.lib)) throw new Error('候选里是按另一种分法生成的歌。先重新生成，或把「怎么生成」切回原来那种，再加歌曲库的歌。');
+    job = {
+      key: `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration, prompt: byId('prompt').value,
+      parts: threeMode() ? pieces.map((piece, i) => ({ n: i + 1, start: piece.start, end: piece.end, prompt: piece.prompt.trim() })) : undefined,
+      picks: {}, status: 'library', created: Date.now(), clips: [],
+    };
+  }
+  const fresh = entries.filter(({ song }, i) => !job.clips.some((clip) => clip.id === song.id) && entries.findIndex((item) => item.song.id === song.id) === i);
+  job.clips = [...job.clips, ...fresh.map(({ song, n }) => ({ id: song.id, part: n, title: song.title, duration: song.duration, page: song.page, completed: true, lib: true }))].sort(byPart);
+  saveJob();
+  refresh();
+  return fresh.length;
+}
+
+function dropFromResults(clip) {
+  if (sound?.id === clip.id) stopSound();
+  job.clips = job.clips.filter((item) => item.id !== clip.id);
+  if (job.picks?.[clip.part ?? 0] === clip.id) delete job.picks[clip.part ?? 0];
+  if (!job.clips.length && job.status === 'library') { try { localStorage.removeItem(jobKey(job.sequence)); } catch { /* 只影响恢复 */ } job = undefined; } else saveJob();
+  refresh();
+}
+
+// 歌曲库的歌走歌曲库自己的下载：本机有就用，要额度时走桥接
+async function shelfFile(clip) {
+  const got = await fetchLocal(songs.find((song) => song.id === clip.id) ?? clip, { anyFormat: true });
+  if (!got) throw new Error('这首要到 Suno 网页下载，已打开页面。下到保存位置后再点 ▶。');
+  const folder = await musicFolder();
+  const name = got.local.split(/[\\/]/).pop();
+  return { folder, name, kind: /\.wav$/i.test(name) ? 'wav' : 'mp3', bytes: await readBytes(folder, name) };
+}
+
+// 每一首各放一首最合适的，同一首歌不重复用
+on('shelf-all', async () => {
+  const current = await currentEpisode();
+  findSuggested();
+  const used = new Set();
+  const entries = [];
+  spansNow().forEach((span, i) => {
+    const best = (suggested[i] ?? []).find(({ song }) => !used.has(song.id));
+    if (best) { used.add(best.song.id); entries.push({ song: best.song, n: span.n }); }
+  });
+  const count = addToResults(current, entries);
+  showView('results');
+  shelfNotice(count);
+});
+
+// 歌曲库页：勾选的歌各自放到最合适的那一首下面
+on('lib-results', async () => {
+  const current = await currentEpisode();
+  const picked = songs.filter((song) => song.checked);
+  if (!picked.length) throw new Error('请先在列表里勾选歌曲。');
+  if (threeMode() && !pieces.length) throw new Error('这一集还没分成三首：先在「配乐方案」点「分析本集」。');
+  await noteQueue;
+  const cues = cueRows(byId('cues').value);
+  const spans = spansNow();
+  const shelf = new Map(shelfSongs().map((song) => [song.id, song]));
+  const entries = picked.filter((song) => shelf.has(song.id)).map((song) => {
+    const item = { song, track: shelfTrack(shelf.get(song.id)) };
+    const fits = spans.map((span) => songFit(item, cues.filter((cue) => cue.time >= span.start && cue.time < span.end).map(withMark), span.end - span.start).score);
+    return { song, n: spans[fits.indexOf(Math.max(...fits))]?.n };
+  });
+  const count = addToResults(current, entries);
+  showView('results');
+  shelfNotice(count);
 });
 
 let dropping = '';

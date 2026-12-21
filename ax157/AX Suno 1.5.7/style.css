@@ -285,3 +285,6 @@ button.take-use { width: auto; min-height: 24px; padding: 2px 9px; margin: 0; fo
 .bar { width: 100%; border-radius: 1px; background: #4a5162; }
 .bar.on { background: #8f9dff; }
 .take-note { margin: 4px 0 0; color: #8a91a0; font-size: 11px; }
+.shelf-row { display: flex; flex-direction: row; align-items: center; margin-top: 4px; }
+.shelf-row .take-title { margin-left: 0; width: 0; color: #b9c0ce; }
+button.take-drop { width: auto; min-height: 24px; padding: 2px 9px; margin: 0 0 0 6px; font-size: 11px; }

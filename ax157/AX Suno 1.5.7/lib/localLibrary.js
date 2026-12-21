@@ -227,6 +227,28 @@ function scoreTrack(track, cue, { used = 0 } = {}) {
   return { score: total, reasons: [...new Set(reasons)].slice(0, 4), energyFit: Math.round(fit * 100) / 100 };
 }
 
+// 一首歌配一段戏合不合适：按这段的剧情点取平均分，类型和分析给的 moods 对上的最优先；带人声、比这段短的往后排
+function songFit({ song, track }, cues, length) {
+  const each = cues.map((cue) => {
+    const base = scoreTrack(track, cue);
+    if (!cue.moods?.length) return base;
+    const same = cue.moods.filter((id) => track.tags.includes(id));
+    // 分析给了类型就以类型为准，文字碰巧对上的不算理由
+    return { score: base.score + same.length * 8, reasons: same.map((id) => MOOD_BY_ID.get(id).label) };
+  });
+  let score = avg(each.map((item) => item.score));
+  if (track.tags.includes('vocal')) score -= 4;
+  if (Number.isFinite(song.duration) && song.duration < length - 2) score -= 3;
+  return { score, reasons: [...new Set(each.flatMap((item) => item.reasons))].slice(0, 3) };
+}
+
+// items: [{ song, track }] → 最合适的几首 [{ song, reasons }]。类型一个都对不上的、短于 shortest 秒的不推荐
+function pickSongs(items, cues, length, shortest = length * 0.6, count = 3) {
+  if (!cues.length) return [];
+  return items.filter(({ song }) => !Number.isFinite(song.duration) || song.duration >= shortest).map((item) => ({ song: item.song, ...songFit(item, cues, length) })).filter((item) => item.reasons.length && item.score > 0)
+    .sort((a, b) => b.score - a.score).slice(0, count);
+}
+
 // cues × tracks → [{ cue, track, score, reasons, weak }]，greedy 按分数挑，默认不重复用同一首。
 // ban(cue, track) 返回 true 表示这首不能用于该拐点（界面上「换一首」）。
 function matchCues(cues, tracks, { reuse = false, minScore = 0, ban } = {}) {
@@ -464,6 +486,7 @@ function libraryStats(tracks) {
 }
 
 module.exports = {
+  songFit, pickSongs,
   AUDIO_EXT, MAX_TRACKS, MAX_DEPTH, MOODS, MOOD_BY_ID, KIND_LABEL, KIND_ENERGY,
   extOf, isAudio, baseName, stemOf, dirNames, tag, makeTrack, mergeTags,
   parseCues, cueFromPlan, cueText, scoreTrack, matchCues,

@@ -4,6 +4,7 @@ import season from '../lib/season.js';
 import tree from '../lib/tree.js';
 import analyze from '../lib/analyze.js';
 import score from '../lib/score.js';
+import library from '../lib/localLibrary.js';
 
 const { splitSeason, episodeOfName, carryOver, sameShow } = season;
 const keys = (text) => splitSeason(text).map((item) => item.key).join();
@@ -69,6 +70,19 @@ test('剧情点并成三首，各写一份提示词', () => {
   assert.match(made[2].prompt, /dark strings[\s\S]*Avoid: no choir\nFinish/);
   assert.ok(!made[0].prompt.includes('剧情') && /End open/.test(made[0].prompt));
   assert.throws(() => score.piecePrompts(226, '', cues, {}));
+});
+
+test('歌曲库按剧情推荐', () => {
+  const item = (id, prompt, duration, tags = []) => ({ song: { id, duration }, track: library.makeTrack({ path: 'song.wav', title: id, genre: prompt, llmTags: tags }) });
+  const items = [item('a', 'tense suspense thriller', 120), item('b', 'calm peaceful acoustic', 120), item('c', 'tense suspense thriller', 20), item('d', '', 120), item('e', 'tense suspense thriller vocal', 120, ['vocal'])];
+  const ids = (cues) => library.pickSongs(items, cues, 60).map((hit) => hit.song.id);
+  const tense = ids([{ text: '危险逼近 — tense thriller pulse', kind: 'build' }]);
+  assert.equal(tense[0], 'a');
+  assert.ok(!tense.includes('b') && !tense.includes('c') && !tense.includes('d'));
+  assert.equal(ids([{ text: '重逢 — calm peaceful guitar', kind: 'underlay' }])[0], 'b');
+  assert.deepEqual(ids([]), []);
+  assert.deepEqual(ids([{ text: '危险逼近 — cold drones', kind: 'build', moods: ['tension'] }]).slice(0, 1), ['a']);
+  assert.deepEqual(ids([{ text: 'tense', kind: 'build', moods: ['christmas'] }]), []);
 });
 
 test('估算文字框行数', () => {

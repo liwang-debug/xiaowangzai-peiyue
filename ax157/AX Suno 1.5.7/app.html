@@ -3,7 +3,7 @@
       <div class="brand brand-row">
         <div class="logo" aria-hidden="true">AX</div>
         <div class="brand">
-          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.21</span></h1>
+          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.22</span></h1>
           <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
         </div>
       </div>
@@ -89,22 +89,27 @@
             <label class="field">整集提示词
               <textarea id="prompt" class="prompt" maxlength="3000" placeholder="可以直接粘贴写好的英文提示词"></textarea>
             </label>
+            <div id="shelf-0"></div>
           </div>
           <div id="pieces">
             <p id="piece-hint" class="description note"></p>
             <div id="piece-field-1" style="display: none">
               <p id="piece-title-1" class="piece-title"></p>
               <textarea id="piece-1" class="prompt" maxlength="3000"></textarea>
+              <div id="shelf-1"></div>
             </div>
             <div id="piece-field-2" style="display: none">
               <p id="piece-title-2" class="piece-title"></p>
               <textarea id="piece-2" class="prompt" maxlength="3000"></textarea>
+              <div id="shelf-2"></div>
             </div>
             <div id="piece-field-3" style="display: none">
               <p id="piece-title-3" class="piece-title"></p>
               <textarea id="piece-3" class="prompt" maxlength="3000"></textarea>
+              <div id="shelf-3"></div>
             </div>
           </div>
+          <button id="shelf-all" class="full" style="display: none">用歌曲库的：每首放一首最合适的进候选</button>
           <button id="generate" class="primary full">同时生成 3 首（扣 3 次积分，每首出 2 版）</button>
         </div>
       </div>
@@ -158,6 +163,7 @@
             <button id="lib-none" class="quiet small">全不选</button>
           </div>
           <div id="lib-list" class="song-list"></div>
+          <button id="lib-results" class="full">把勾选的歌放进「候选落轨」</button>
         </div>
         <div class="card">
           <h2>下载勾选的歌到本集</h2>

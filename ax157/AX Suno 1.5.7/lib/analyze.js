@@ -2,6 +2,7 @@
 // 模型由曲库后台统一设置和调用（本机已登录的 GPT、OpenAI 或 DeepSeek），这里只管拼提问、校验结果。
 'use strict';
 const { compilePlan, clock, beatLimit, keepBeats } = require('./score.js');
+const { MOODS, MOOD_BY_ID } = require('./localLibrary.js');
 const { scriptRows } = require('./tree.js');
 
 const KINDS = ['underlay', 'build', 'accent', 'silence', 'release'];
@@ -68,8 +69,9 @@ function messages({ duration, name, lines, synopsis }) {
     ' "cues":[{"time":秒数(数字),"line":剧本行号(整数),"kind":"underlay|build|accent|silence|release",',
     '  "function":"剧情功能","variant":"表达变体，中文 8 字以内","event":"中文 16 字以内：这个剧情点发生了什么，也就是音乐进入的事件","emotion":"中文 10 字以内：观众此刻的感受",',
     '  "path":"中文一句：观众从……到……，还不知道……","change":"中文 30 字以内：这段里音乐在哪件事上怎么变，没有就写延续","exit":"中文 24 字以内：在哪件事上怎么退出或接到下一段（延续、减薄、硬切、交叉淡化、留白）",',
-    '  "music":"English, under 200 characters: palette, pulse, dynamics and development of the whole passage","piece":第几首音乐(1–3),"confidence":"sure|review"}]}',
+    '  "music":"English, under 200 characters: palette, pulse, dynamics and development of the whole passage","piece":第几首音乐(1–3),"moods":["最贴近的 1–2 个音乐类型 id"],"confidence":"sure|review"}]}',
     '整集一共用 3 首音乐：把这些段落按顺序归成 3 首（piece 写 1、2、3），在整体气质最该换的地方换首，每首至少 15 秒，长短不要太悬殊；段落不足 3 段时才少于 3 首。',
+    `moods 只能从这些 id 里选，用来在现成歌曲里找合适的：${MOODS.map((mood) => `${mood.id}=${mood.label}`).join('、')}。`,
     `剧情功能从这里选，都不合适再自拟：${FUNCTIONS}。`,
     `段落要求：整集最多 ${beatLimit(duration)} 段，宁少勿多，按时间排序，第一段 time 为 0。`,
     '只有观众的认知、局面或情绪大方向变了才换段（来了威胁、答案揭晓、局势反转、做出决定、结尾悬念）。同一场冲突里你来我往、连续几个动作都在一段里；一次重音、短暂停顿写进 change，不另开一段。',
@@ -113,7 +115,7 @@ function normalize(plan, duration) {
     if (!music) continue;
     const line = Number.isInteger(cue.line) && cue.line > 0 ? cue.line - 1 : undefined;
     cues.push({ time, line, kind: KINDS.includes(cue.kind) ? cue.kind : 'underlay', music, event: [[clean(cue.function, 12), clean(cue.variant, 12)].filter(Boolean).join('·'), clean(cue.event, 40)].filter(Boolean).join('：') || '开场',
-      piece: Number.isInteger(cue.piece) ? cue.piece : undefined, path: clean(cue.path, 90), change: clean(cue.change, 60), exit: clean(cue.exit, 60), emotion: clean(cue.emotion, 40) || '—',
+      piece: Number.isInteger(cue.piece) ? cue.piece : undefined, moods: (Array.isArray(cue.moods) ? cue.moods : []).filter((id) => MOOD_BY_ID.has(id)).slice(0, 2), path: clean(cue.path, 90), change: clean(cue.change, 60), exit: clean(cue.exit, 60), emotion: clean(cue.emotion, 40) || '—',
       confidence: cue.confidence === 'review' ? 'review' : 'sure' });
   }
   cues.sort((a, b) => a.time - b.time);
@@ -133,7 +135,7 @@ async function analyzeEpisode({ ask, duration, name, srt, synopsis }) {
   const { prompt } = compilePlan(duration, plan);
   const label = (cue) => `${cue.event} · ${cue.emotion}${cue.confidence === 'review' ? '（待确认）' : ''} — ${cue.music}`;
   const cues = plan.cues.map((cue) => `${stamp(cue.time)} ${label(cue)}`).join('\n');
-  const marks = Object.fromEntries(plan.cues.map((cue) => [label(cue), { line: cue.line, kind: cue.kind, piece: cue.piece, path: cue.path, change: cue.change, exit: cue.exit }]));   // 左右对照图用
+  const marks = Object.fromEntries(plan.cues.map((cue) => [label(cue), { line: cue.line, kind: cue.kind, piece: cue.piece, moods: cue.moods, path: cue.path, change: cue.change, exit: cue.exit }]));   // 左右对照图用
   const brief = [plan.brief, `风格：${plan.style}`, plan.avoid && `避开：${plan.avoid}`].filter(Boolean).join('\n');
   return { brief, cues, prompt, plan, marks, lines: lines.length };
 }
