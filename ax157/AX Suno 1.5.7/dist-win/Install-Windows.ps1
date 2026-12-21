@@ -1,11 +1,46 @@
-param([switch]$CheckOnly, [switch]$PackageOnly, [string]$LogDirectory)
+param([switch]$CheckOnly, [switch]$PackageOnly, [string]$LogDirectory, [switch]$BackendOnly, [string]$BackendName = 'AX曲库后台')
 # AX Suno 配乐 · Windows 安装脚本（流程同小旺仔导出）：
-# 校验 CCX → 用 Adobe 官方 UPIA 安装 → 读 Adobe 注册列表确认装上。
+# 校验 CCX → 用 Adobe 官方 UPIA 安装 → 读 Adobe 注册列表确认装上 → 关掉旧的曲库后台，打开新的。
+# -BackendOnly 只换后台；-BackendName 给测试用，避免碰到正在用的后台。
 $ErrorActionPreference = 'Stop'
 $taskResultCode = 1
 $taskPrefix = 'AX-Suno-Premiere-'
 $taskPluginId = 'com.ax.premiere.suno-native'
 $taskMinPremiere = '25.6.0'
+
+# 关掉别的文件夹里开着的曲库后台，再打开这个包里的。这一步出错只提醒，不影响插件的安装结果
+function Switch-Backend {
+    $taskNewExe = Join-Path $PSScriptRoot ('library\' + $BackendName + '.exe')
+    if (!(Test-Path -LiteralPath $taskNewExe -PathType Leaf)) { Write-Output 'BACKEND_SKIP: 这个包里没有曲库后台。'; return }
+    $taskNewExe = (Get-Item -LiteralPath $taskNewExe).FullName
+    $taskRunning = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -eq ($BackendName + '.exe') -or ($BackendName -eq 'AX曲库后台' -and $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -match 'library_server\.py')
+    })
+    $taskOld = @($taskRunning | Where-Object { $_.ExecutablePath -ne $taskNewExe })
+    foreach ($taskItem in $taskOld) {
+        $taskProcess = Get-Process -Id $taskItem.ProcessId -ErrorAction SilentlyContinue
+        if (!$taskProcess) { continue }
+        try {
+            # 先当作点了右上角的叉，让它自己收尾；没有窗口或 5 秒没退就结束它
+            if (!($taskProcess.CloseMainWindow() -and $taskProcess.WaitForExit(5000))) {
+                $taskProcess.Kill()
+                $null = $taskProcess.WaitForExit(5000)
+            }
+        } catch { }
+        if (Get-Process -Id $taskItem.ProcessId -ErrorAction SilentlyContinue) {
+            Write-Output ('BACKEND_WARN: 旧后台关不掉，请自己关掉它，再打开 ' + $taskNewExe)
+            return
+        }
+        Write-Output ('BACKEND_CLOSED: 已关掉旧后台 ' + $taskItem.ExecutablePath)
+    }
+    if ($taskRunning.Count -gt $taskOld.Count) { Write-Output 'BACKEND_OK: 新后台已经开着。'; return }
+    Start-Process -FilePath $taskNewExe -WorkingDirectory (Split-Path -Parent $taskNewExe)
+    Write-Output ('BACKEND_OK: 已打开新后台 ' + $taskNewExe)
+}
+
+if ($BackendOnly) {
+    try { Switch-Backend; exit 0 } catch { Write-Output ('BACKEND_WARN: ' + $_.Exception.Message); exit 1 }
+}
 try {
     $taskPackages = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter ($taskPrefix + '*.ccx') -File)
     if ($taskPackages.Count -ne 1) { throw '安装脚本旁边必须正好有一个 CCX。请先把整个 ZIP 解压出来再运行。' }
@@ -151,6 +186,7 @@ try {
     if ($taskNameRows.Count -gt 1) { throw ('安装完成，但注册表里仍有 ' + $taskNameRows.Count + ' 条同名插件记录。请到 Creative Cloud > 管理插件 里删掉多余的条目。') }
     Write-Output ('INSTALL_VERIFIED: plugin registered.' + $(if ($taskNameRows.Count -eq 1) { ' 菜单里只有一个入口。' } else { '' }))
     $taskResultCode = 0
+    try { Switch-Backend } catch { Write-Output ('BACKEND_WARN: 没有换成新后台，请关掉旧的，再打开 library 里的后台。' + $_.Exception.Message) }
 } catch {
     Write-Output ('INSTALL_NOT_VERIFIED: ' + $_.Exception.Message)
 }

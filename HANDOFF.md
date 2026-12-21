@@ -1,7 +1,13 @@
-# AX Suno 配乐 · 交接文档（1.5.15，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.16，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.15-Windows（安装包）.zip，内含后台 2.5.0；面板和后台必须一起换。外壳 9，退出 PR 重装，不能热更新。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.16-Windows（安装包）.zip，内含后台 2.5.0（没变）。外壳 10。未复制共享盘。
+按用户要求：安装脚本确认插件装好后，自动关掉旧的曲库后台（先正常关窗，5 秒不退再结束），再打开包里的新后台；安装失败不动旧后台。功能和界面与 1.5.15 相同。
+验证：`python tests/switch-flow.py` 6 项（改名副本、隔离端口），面板 36/36。完整的 Install-Windows.cmd 未执行。
+下一步：用户开着旧后台装 1.5.16，看输出里的 BACKEND_CLOSED / BACKEND_OK；再按下面 1.5.15 的测试项试分集和对照图。
+
+### 1.5.15 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.15-Windows（安装包）.zip，内含后台 2.5.0；面板和后台必须一起换。外壳 9，退出 PR 重装，不能热更新。未复制共享盘。
 按用户要求参照 ScriptSync 1.5.13 做分集：载入整部剧本自动拆成每集，切换时间线按名字跳集（EP12 / 第12集 / E12），每集的方案分开存在面板数据目录 `season-<工程>.json`；「自动分析本集」和「配乐方案」并成左右对照图，左边剧本逐行，右边拐点用竖线连着挂在对应的行。
 实现：`src/script.rs` 只取正文（docx / pdf / fdx / 文本，GB18030 也行）；`lib/season.js` 拆集和换新版剧本；`lib/tree.js` 剧本分行、拐点定位。拐点仍以「配乐拐点」文字为准（提示词和本地库都读它），行号和类型另存在 marks，按拐点文字对应；模型分析时给剧本编号，返回 line。
 验证：`python tests/script-flow.py` 7 项（含真实 PDF），`tests/season.test.mjs` 6 项，面板 36/36，Rust 14/14，其余联动测试通过；整面板 Chrome 模拟载入、跟随、改拐点、换剧本再换回无报错；真实本机 GPT 的 10 个拐点都落在正确的行。真实 Premiere 里的界面和跳集未执行；没用真实剧本文件试过。
@@ -100,7 +106,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.15 --no-share
+python release_ax.py 1.5.16 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell
