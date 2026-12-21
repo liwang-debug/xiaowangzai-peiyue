@@ -404,25 +404,11 @@ function parseScriptResponse(content, duration) {
 }
 
 // 大模型分析剧本：返回 [{ time, text, kind, tags }]
-async function analyzeScript({ fetch: fetcher, url, key, model, script, duration }) {
-  if (!url) throw new Error('不认识的分析模型。');
+async function analyzeScript({ ask, script, duration }) {
   const source = String(script ?? '').trim();
   if (!source) throw new Error('先把剧本粘贴进来。');
-  const response = await fetcher(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${String(key).trim()}` },
-    body: JSON.stringify({
-      model: model || undefined, temperature: 0.3, response_format: { type: 'json_object' },
-      messages: [{ role: 'system', content: SCRIPT_SYSTEM(duration) }, { role: 'user', content: source.slice(0, 14000) }],
-    }),
-  });
-  let data = null;
-  try { data = JSON.parse(await response.text()); } catch { /* 下面按状态码报错 */ }
-  if (!response.ok) {
-    const detail = data?.error?.message ? `：${String(data.error.message).slice(0, 160)}` : '';
-    throw new Error(`剧本分析失败（HTTP ${response.status}）${detail}`);
-  }
-  const segments = parseScriptResponse(data?.choices?.[0]?.message?.content, duration);
+  const content = await ask([{ role: 'system', content: SCRIPT_SYSTEM(duration) }, { role: 'user', content: source.slice(0, 14000) }], 0.3);
+  const segments = parseScriptResponse(content, duration);
   if (!segments.length) throw new Error('模型没给出可用的段落，请再点一次分析。');
   return segments;
 }

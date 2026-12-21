@@ -334,16 +334,6 @@ impl Store {
 
     // ---------- LLM 打标签（只发文件名） ----------
     pub fn tag_with_llm(&self, only_untagged: bool) -> ApiResult<usize> {
-        let cfg = self.load_config();
-        let provider = cfg.get("apiProvider").and_then(Value::as_str).unwrap_or("deepseek").to_string();
-        let key = cfg.get("apiKey").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        if key.is_empty() { return bad("还没在「设置」里填 API Key。"); }
-        let (url, default_model) = if provider == "openai" {
-            ("https://api.openai.com/v1/chat/completions", "gpt-4.1-mini")
-        } else {
-            ("https://api.deepseek.com/chat/completions", "deepseek-chat")
-        };
-        let model = cfg.get("apiModel").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_model).to_string();
         let menu = moods::MOODS.iter().map(|m| format!("{}（{}）", m.id, m.label)).collect::<Vec<_>>().join("、");
         let system = format!(
             "你是影视配乐选曲师。给你一批本地音乐文件名（可能含中文关键词），给每一条打情绪/场景标签。\n标签只能从这里选，可多选：{menu}。\n\
@@ -361,19 +351,10 @@ impl Store {
                 .collect()
         };
         if targets.is_empty() { return Ok(0); }
-        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(120))).build());
         let mut done = 0;
         for (batch_index, chunk) in targets.chunks(50).enumerate() {
             let list = chunk.iter().enumerate().map(|(i, t)| format!("{i}. {}", t.1)).collect::<Vec<_>>().join("\n");
-            let payload = json!({"model": model, "temperature": 0.1, "response_format": {"type": "json_object"},
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": list}]});
-            let response = agent.post(url).header("Authorization", &format!("Bearer {key}")).send_json(&payload);
-            let body: Value = match response {
-                Ok(mut r) => r.body_mut().read_json().map_err(|e| ApiError::Internal(format!("LLM 返回读不了：{e}")))?,
-                Err(ureq::Error::StatusCode(code)) => return bad(format!("LLM 接口返回 HTTP {code}，检查 Key 和模型名。")),
-                Err(e) => return Err(ApiError::Internal(format!("LLM 请求失败：{e}"))),
-            };
-            let content = body["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
+            let content = self.ask(&[json!({"role": "system", "content": system}), json!({"role": "user", "content": list})], 0.1)?;
             let items = match (content.find('{'), content.rfind('}')) {
                 (Some(a), Some(b)) if b > a => serde_json::from_str::<Value>(&content[a..=b]).ok().and_then(|v| v["items"].as_array().cloned()).unwrap_or_default(),
                 _ => { self.log("这批打标结果不是 JSON，跳过"); continue; }

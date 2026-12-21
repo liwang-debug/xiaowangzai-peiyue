@@ -3,7 +3,7 @@
       <div class="brand brand-row">
         <div class="logo" aria-hidden="true">AX</div>
         <div class="brand">
-          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.13</span></h1>
+          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.14</span></h1>
           <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
         </div>
       </div>
@@ -29,7 +29,7 @@
       <div id="page-score" class="page">
         <div class="card">
           <h2>自动分析本集</h2>
-          <p class="description note">读对白 SRT 和剧本 / 梗概，交给 DeepSeek 或 GPT 写剧情方向和配乐拐点。拐点一律按时间线时间（从序列开头算）。</p>
+          <p class="description note">读对白 SRT 和剧本 / 梗概，交给后台设好的模型写剧情方向和配乐拐点。拐点一律按时间线时间（从序列开头算）。</p>
           <p id="subtitles" class="description note">载入对白 SRT 后，落轨时对白处自动压低配乐。</p>
           <button id="srt" class="full">载入对白 SRT</button>
           <label class="field">剧本 / 梗概（选填，和 SRT 至少有一个）
@@ -170,7 +170,7 @@
           <label class="field">剧情来源
             <select id="local-source">
               <option value="script">上面粘贴的剧本</option>
-              <option value="auto">没剧本：自动分析本集（字幕 + 设置里的模型）</option>
+              <option value="auto">没剧本：自动分析本集（字幕 + 后台的模型）</option>
               <option value="cues">没剧本：用「配乐方案」页的拐点</option>
               <option value="srt">没剧本：按对白密度均分</option>
             </select>
@@ -179,7 +179,7 @@
             <input id="local-span" type="text" inputmode="numeric" maxlength="3" value="25">
           </label>
           <button id="local-analyze" class="primary full">分析剧本，找出需要的情绪</button>
-          <p id="local-script-status" class="description note" role="status">填了「设置 → 剧情分析模型」的 Key 会用模型分段打标签，没填就按关键词粗分。</p>
+          <p id="local-script-status" class="description note" role="status">曲库后台开着会用模型分段打标签，没有可用模型就按关键词粗分。</p>
           <div id="local-segments" class="song-list"></div>
         </div>
         <div class="card">
@@ -208,7 +208,7 @@
           <button id="local-folder" class="full">选择音乐库文件夹</button>
           <p id="local-path" class="description note">还没选音乐库。</p>
           <p id="local-stats" class="description note">扫描后显示曲目数、已归类数量和主要分类。</p>
-          <button id="local-tag" class="full">用 DeepSeek / GPT 给文件名打标签</button>
+          <button id="local-tag" class="full">用 AI 给文件名打标签</button>
           <p id="local-tag-status" class="description note">文件名看不出情绪时再点这个：只发文件名，不发音频。</p>
         </div>
         <div class="card">
@@ -224,54 +224,19 @@
 
       <div id="page-settings" class="page" style="display: none">
         <div class="card">
-          <h2>生成平台</h2>
-          <label class="field">生成和歌曲库使用
-            <select id="provider">
-              <option value="suno">Suno 官方（suno.com）</option>
-              <option value="sunocn">苏诺之音（suno.cn）</option>
-            </select>
-          </label>
-          <p id="account" class="description note"></p>
-          <button id="suno-login" class="primary full" style="display: none">去后台登录</button>
-          <button id="suno-tools" class="quiet full" style="display: none">查看 Suno 全部工具（只读，不扣积分）</button>
-          <p id="suno-tools-list" class="description note batch-list"></p>
-          <p class="description note">两个平台的账号和积分互相独立。苏诺之音是第三方平台，生成前会先报价，你确认后才扣它的积分。</p>
-        </div>
-        <div class="card">
-          <h2>剧情分析模型</h2>
-          <label class="field field-first">用哪个分析
-            <select id="llm-provider">
-              <option value="deepseek">DeepSeek</option>
-              <option value="openai">GPT（OpenAI）</option>
-            </select>
-          </label>
-          <label class="field">API Key
-            <input id="llm-key" type="password" placeholder="sk-…（只存在本机 Premiere 加密存储里）">
-          </label>
-          <label class="field">模型名（留空用默认）
-            <input id="llm-model" type="text" placeholder="deepseek-chat / gpt-4.1-mini">
-          </label>
-          <button id="llm-save" class="full">保存</button>
-          <p id="llm-status" class="description note">DeepSeek Key 在 platform.deepseek.com 申请；GPT 用 platform.openai.com 的 API Key（ChatGPT 账号登录不对第三方插件开放）。</p>
-        </div>
-        <div class="card">
           <div class="line">
-            <h2>本地音乐库后台</h2>
+            <h2>曲库后台</h2>
             <button id="local-backend-open" class="quiet">打开后台页面</button>
           </div>
           <p id="local-backend" class="description note">正在检查后台…</p>
+          <p id="account" class="description note"></p>
+          <button id="suno-login" class="primary full" style="display: none">去后台登录 Suno</button>
+          <p id="llm-status" class="description note"></p>
           <label class="field">后台地址
             <input id="local-backend-url" type="text" value="http://127.0.0.1:17881">
           </label>
           <button id="local-backend-connect" class="full">连接后台</button>
-          <p class="description note">双击插件目录里的 library\AX曲库后台.exe 打开后台窗口（没有 exe 时用 start-library-server.bat）。后台负责扫描、分类、改标签；「本地库」页优先用后台的标签。后台没开时本地库用面板自己的扫描。</p>
-        </div>
-        <div class="card">
-          <h2>连接苏诺之音（只需一次）</h2>
-          <p class="description note">点下面按钮，在浏览器登录苏诺之音并点「同意授权」，面板会自动完成连接，不用复制地址。</p>
-          <button id="cn-login" class="primary full">连接苏诺之音</button>
-          <p id="cn-account" class="description note"></p>
-          <button id="cn-logout" class="quiet full">断开苏诺之音</button>
+          <p class="description note">双击插件目录里的 library\AX曲库后台.exe 打开后台窗口（没有 exe 时用 start-library-server.bat）。Suno 登录和剧情分析模型都在后台设置。后台负责扫描、分类、改标签；「本地库」页优先用后台的标签。后台没开时本地库用面板自己的扫描。</p>
         </div>
         <div class="card">
           <div class="line">

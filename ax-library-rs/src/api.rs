@@ -148,12 +148,13 @@ impl App {
             "/bridge" => Ok(self.bridge.status()),
             "/suno" => Ok(self.suno.status()),
             "/songs" => self.store.songs(),
+            "/llm" => Ok(self.store.llm_status(false)),
             "/moods" => Ok(json!({"ok": true, "moods": moods::MOODS.iter().map(|m| json!({"id": m.id, "label": m.label, "energy": m.energy, "kinds": m.kinds})).collect::<Vec<_>>()})),
             "/logs" => Ok(json!({"ok": true, "lines": *self.store.log.lock().unwrap_or_else(|e| e.into_inner())})),
             "/status" => {
                 let last = self.last_client.load(Ordering::Relaxed);
                 Ok(json!({"ok": true, "version": VERSION, "port": self.port, "uptime": self.started.elapsed().as_secs(),
-                          "lastClient": last, "now": crate::store::now()}))
+                          "lastClient": last, "revision": self.store.revision()?, "now": crate::store::now()}))
             }
             _ => bad("没有这个接口。"),
         }
@@ -189,6 +190,13 @@ impl App {
             }
             // Suno 歌曲的类型和提示词（面板勾选时调用）
             "/songs" => self.store.save_songs(body["songs"].as_array().map(Vec::as_slice).unwrap_or(&[])),
+            "/llm/ask" => {
+                let messages = body["messages"].as_array().filter(|m| !m.is_empty()).ok_or_else(|| ApiError::Bad("没有要分析的内容。".into()))?;
+                crate::llm::submit(self.store.clone(), messages.clone(), body["temperature"].as_f64().unwrap_or(0.3))
+            }
+            "/llm/result" => crate::llm::result(body["id"].as_str().unwrap_or("")),
+            "/llm/check" => Ok(self.store.llm_status(true)),
+            "/timeline" => self.store.add_timeline(body["items"].as_array().map(Vec::as_slice).unwrap_or(&[])),
             "/songs/drop-prompt" => { self.store.drop_prompt(body["id"].as_str().unwrap_or(""))?; Ok(json!({"ok": true})) }
             "/songs/file" => Ok(json!({"ok": true, "added": self.store.add_song_file(body["path"].as_str().unwrap_or(""))?})),
             "/tracks/tags" => {
@@ -272,8 +280,12 @@ impl App {
             let head = |name: &'static str| request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
             let local = head("Host").map_or(false, |h| h == format!("127.0.0.1:{}", self.port) || h == format!("localhost:{}", self.port));
             let mcp = path == "/suno/mcp";
-            if (path.starts_with("/bridge/") || path.starts_with("/suno/")) && !(local && (from_page || ((mcp || path == "/bridge/renew") && head("X-AX-Panel").is_some()))) {
+            if (path.starts_with("/bridge/") || path.starts_with("/suno/") || path.starts_with("/llm/")) && !(local && (from_page || ((mcp || path == "/bridge/renew" || path == "/llm/ask" || path == "/llm/result") && head("X-AX-Panel").is_some()))) {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作。"}));
+            }
+            // 能把曲库外的文件记进来，只认面板
+            if path == "/timeline" && !(local && head("X-AX-Panel").is_some()) {
+                return respond_json(request, 403, &json!({"ok": false, "error": "只能从 Premiere 面板收录。"}));
             }
             if mcp {
                 let reply = self.suno.forward(&raw, head("MCP-Session-Id"), head("MCP-Protocol-Version"));

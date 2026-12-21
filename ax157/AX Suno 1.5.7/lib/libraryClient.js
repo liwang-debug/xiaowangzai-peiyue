@@ -52,6 +52,23 @@ class LibraryClient {
     try { return await this._get('/suno', HEALTH_TIMEOUT_MS); } catch { return null; }
   }
 
+  // 剧情分析用的模型状态 { ready, label, message }；后台没开或版本太旧返回 null
+  async llm() {
+    try { const status = await this._get('/llm', 5000); return status?.message ? status : null; } catch { return null; }
+  }
+
+  // 让后台去问模型，返回正文
+  async ask(messages, temperature, { wait = 1000 } = {}) {
+    const panel = { 'X-AX-Panel': '1' };
+    const { id } = await this._post('/llm/ask', { messages, temperature }, panel);
+    for (const end = Date.now() + 8 * 60_000; Date.now() < end;) {
+      const reply = await this._post('/llm/result', { id }, panel);
+      if (reply.done) return reply.content;
+      await new Promise((done) => setTimeout(done, wait));
+    }
+    throw new Error('模型太久没有回复，请再试一次。');
+  }
+
   // 下载登录到期时让后台换新；登录窗口没开会自动打开
   async renewLogin() { return this._post('/bridge/renew', { open: true }, { 'X-AX-Panel': '1' }); }
 
@@ -67,6 +84,9 @@ class LibraryClient {
 
   // 下好的文件如果在曲库文件夹里，直接带标签入库
   async addSongFile(path) { return Boolean((await this._post('/songs/file', { path })).added); }
+
+  // 时间线上的音乐入库并分类。items: [{ path, id? }] → { added:[{name,tags}], updated }
+  async addTimeline(items) { return this._post('/timeline', { items }, { 'X-AX-Panel': '1' }); }
 
   async stats() {
     try { return await this._get('/stats'); } catch { return null; }

@@ -111,6 +111,62 @@ impl Store {
     }
 }
 
+impl Store {
+    /// 时间线上的音乐入库并分类，文件留在原处。items: [{ path, id? }]，id 是对应的 Suno 歌曲。
+    /// 已在库里的不重复收；手动或 AI 打过的标签不动。返回新收的文件名、类型
+    pub fn add_timeline(&self, items: &[Value]) -> ApiResult<Value> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.open()?;
+        let songs = notes(&conn)?;
+        let root: String = conn.query_row("SELECT v FROM meta WHERE k='root'", [], |r| r.get(0)).optional()?.unwrap_or_default();
+        let prefix = format!("{}\\", root.replace('/', "\\").trim_end_matches('\\').to_lowercase());
+        let tx = conn.transaction()?;
+        let (mut added, mut updated, mut missing) = (Vec::new(), 0, 0);
+        for item in items.iter().take(500) {
+            let path = item["path"].as_str().unwrap_or("").trim().replace('/', "\\");
+            let file = std::path::Path::new(&path);
+            let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+            if !file.is_absolute() || path.split('\\').any(|p| p == "..") || !crate::store::AUDIO_EXT.contains(&ext.as_str()) { continue; }
+            if !file.is_file() { missing += 1; continue; }
+            let key = item["id"].as_str().unwrap_or("").chars().take(8).collect::<String>().to_lowercase();
+            // 曲库里的文件照常显示目录；别处的只标「时间线」，工程目录名（常含剧名）不参与分类
+            let inside = prefix.len() > 1 && path.to_lowercase().starts_with(&prefix);
+            let dirs = if inside {
+                let rel: Vec<&str> = path.get(prefix.len()..).unwrap_or("").split('\\').collect();
+                let folders = &rel[..rel.len().saturating_sub(1)];
+                folders[folders.len().saturating_sub(3)..].join("/")
+            } else { "时间线".to_string() };
+            let (mut tags, auto) = auto_tags(&songs, &name, &dirs, "");
+            if let Some(song) = songs.get(&key).filter(|s| !s.tags.is_empty()) { tags = song.tags.clone(); }
+            let old: Option<(String, String, String, String)> = tx.query_row(
+                "SELECT path, IFNULL(tags,''), IFNULL(custom,''), IFNULL(source,'') FROM tracks WHERE path=?1 COLLATE NOCASE", [&path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+            if let Some((saved, old_tags, custom, source)) = old {
+                // 原来没认出来、现在对上了 Suno 歌曲，补上类型
+                if old_tags.is_empty() && custom.is_empty() && source != "llm" && !tags.is_empty() {
+                    tx.execute("UPDATE tracks SET tags=?1, updated=?2 WHERE path=?3", params![tags.join(","), now(), saved])?;
+                    updated += 1;
+                }
+                continue;
+            }
+            tx.execute("INSERT INTO tracks(path,name,root,dirs,title,artist,genre,tags,keywords,energy,source,custom,updated)
+                VALUES(?1,?2,?3,?4,'','','',?5,?6,?7,'rule','',?8)",
+                params![path, name, if inside { root.as_str() } else { "" }, dirs, tags.join(","), auto.keywords.join(","), auto.energy, now()])?;
+            added.push(json!({"name": name, "tags": tags}));
+        }
+        tx.commit()?;
+        if !added.is_empty() { self.log(format!("从 Premiere 时间线收录 {} 首", added.len())); }
+        Ok(json!({"ok": true, "added": added, "updated": updated, "missing": missing}))
+    }
+
+    /// 曲目有没有变过，后台页面据此自动刷新
+    pub fn revision(&self) -> ApiResult<String> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(self.open()?.query_row("SELECT COUNT(*) || '-' || IFNULL(MAX(updated),0) FROM tracks", [], |r| r.get(0))?)
+    }
+}
+
 /// 曲库文件的自动分类：认得出是哪首 Suno 歌就用那首歌的类型，否则按文件名和目录
 pub fn auto_tags(songs: &HashMap<String, SongNote>, name: &str, dirs: &str, extra: &str) -> (Vec<String>, moods::Classified) {
     let song = song_key(name).and_then(|k| songs.get(&k));

@@ -302,4 +302,56 @@ async function placeSegments(ppro, index, placements, expected) {
   return { bin: imported.bin, placed: done.length, done, failed, items: imported.items };
 }
 
-module.exports = { readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, binName };
+// 音效、对白等轨道不看；其余轨道里挑音乐
+const musicTrack = /^(mx|bgm|music)([^a-z]|$)|音乐|配乐/i;
+const otherTrack = /^(dx|dia|sfx|fx|vo|amb)([^a-z]|$)|对白|旁白|音效|环境/i;
+// 面板下载或处理过的 Suno 文件：「歌名 (编号).wav」「MX-Suno-….wav」
+const sunoFile = /\([0-9a-z_-]{8}\)\.[a-z0-9]+$|^MX-Suno-/i;
+
+async function binPaths(ppro, folder, found = new Set(), depth = 0) {
+  for (const item of folder ? await folder.getItems() : []) {
+    const sub = ppro.FolderItem?.cast ? ppro.FolderItem.cast(item) : item;
+    if (sub && typeof sub.getItems === 'function') { if (depth < 4) await binPaths(ppro, sub, found, depth + 1); continue; }
+    const path = await clipPath(ppro, item);
+    if (path) found.add(path);
+  }
+  return found;
+}
+
+// 当前序列各音轨的片段数，用来便宜地判断时间线有没有变
+async function timelineMark(ppro) {
+  const { sequence, id } = await readSequence(ppro);
+  const counts = [];
+  for (let index = 0; index < await sequence.getAudioTrackCount(); index++) {
+    counts.push((await (await sequence.getAudioTrack(index)).getTrackItems(ppro.Constants.TrackItemType.CLIP, false)).length);
+  }
+  return `${id}:${counts.join(',')}`;
+}
+
+// 当前序列里的音乐文件：音乐轨（MX / BGM / 音乐 / 配乐）上的音频全算；
+// 其他轨只认「04 音乐」素材箱里的和 Suno 文件，免得把对白、音效收进来。返回原始路径，去重
+async function timelineMusic(ppro) {
+  const { sequence } = await readSequence(ppro);
+  const found = new Map();
+  let bin;
+  for (let index = 0; index < await sequence.getAudioTrackCount(); index++) {
+    const track = await sequence.getAudioTrack(index);
+    const name = await trackName(track);
+    if (otherTrack.test(name)) continue;
+    const isMusic = musicTrack.test(name);
+    for (const item of await track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false)) {
+      let path = '';
+      try { path = await ppro.ClipProjectItem.cast(await item.getProjectItem())?.getMediaFilePath() || ''; } catch { /* 合成等没有文件的片段 */ }
+      const key = mediaPath(path);
+      if (!/\.(mp3|wav|m4a|aac|aiff?|flac|ogg|wma)$/.test(key) || found.has(key)) continue;
+      if (!isMusic && !sunoFile.test(path.split(/[\\/]/).pop())) {
+        bin ??= await binPaths(ppro, await resolveBin(ppro, [musicBin]));
+        if (!bin.has(key)) continue;
+      }
+      found.set(key, path);
+    }
+  }
+  return [...found.values()];
+}
+
+module.exports = { timelineMark, timelineMusic, readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, binName };

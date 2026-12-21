@@ -307,15 +307,16 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
       </div>
 
       <div class="view" id="view-settings">
-        <h1>设置与日志</h1><p class="sub">AI 补标签只把<b>文件名</b>发给模型，不上传音频。</p>
+        <h1>设置与日志</h1><p class="sub">AI 补标签只把<b>文件名</b>发给模型；面板的剧情分析会发送剧本和字幕。都不上传音频。</p>
         <div class="card" style="margin-top:14px">
           <div class="field"><label>音乐文件夹</label>
             <div class="inrow"><input class="in" id="cfg-root" placeholder="例如 D:\配乐素材"><button class="btn" id="btn-pick2">浏览…</button></div></div>
           <div class="inrow">
-            <div class="field" style="flex:1"><label>AI 平台</label><select class="in" id="cfg-provider"><option value="deepseek">DeepSeek</option><option value="openai">OpenAI</option></select></div>
+            <div class="field" style="flex:1"><label>AI 模型（剧情分析、补标签）</label><select class="in" id="cfg-provider"><option value="codex">GPT · 用本机已登录的账号（免 Key）</option><option value="deepseek">DeepSeek</option><option value="openai">GPT · 用 OpenAI API Key</option></select></div>
             <div class="field" style="flex:1"><label>模型（留空用默认）</label><input class="in" id="cfg-model" placeholder="deepseek-chat"></div>
           </div>
-          <div class="field"><label>API Key <span id="cfg-keytail" class="sub"></span></label><input class="in" id="cfg-key" type="password" placeholder="留空不改" autocomplete="off"></div>
+          <div class="inrow" style="margin-bottom:12px"><span class="dot" id="llm-dot"></span><span class="sub" id="llm-info" style="flex:1">正在检查…</span><button class="btn" id="btn-llm-check">重新检测</button></div>
+          <div class="field" id="cfg-key-field"><label>API Key <span id="cfg-keytail" class="sub"></span></label><input class="in" id="cfg-key" type="password" placeholder="留空不改" autocomplete="off"></div>
           <div class="inrow"><span class="sub" id="cfg-data" style="flex:1"></span><button class="btn pri" id="btn-save">保存设置</button></div>
         </div>
         <div class="card"><div class="cardhead"><h2>运行日志</h2><button class="link" id="btn-log">刷新</button></div><pre class="log" id="log"></pre></div>
@@ -504,15 +505,19 @@ async function loadTracks() {
 async function reloadAll() { stats = await api('/stats'); renderStats(); await loadTracks(); }
 async function loadConfig() {
   const c = await api('/config');
-  $('cfg-root').value = c.root || ''; $('cfg-provider').value = c.apiProvider || 'deepseek'; $('cfg-model').value = c.apiModel || '';
-  $('cfg-model').placeholder = c.apiProvider === 'openai' ? 'gpt-4.1-mini' : 'deepseek-chat';
+  $('cfg-root').value = c.root || ''; $('cfg-provider').value = c.hasKey ? c.apiProvider : 'codex'; $('cfg-model').value = c.apiModel || '';
+  showProvider();
   $('cfg-keytail').textContent = c.hasKey ? `（已保存，尾号 ${c.apiKeyTail}）` : '（未填写）';
   $('cfg-data').textContent = '数据保存在 ' + (c.dataDir || '');
   return c;
 }
+let revision = '';
 async function poll() {
   try {
     const s = await api('/status');
+    // 面板收进新歌时列表自动跟上；正在播放和选中的不受影响
+    if (revision && revision !== s.revision) await reloadAll();
+    revision = s.revision;
     $('svc-dot').className = 'dot ok'; $('svc-title').textContent = '后台运行中';
     $('svc-info').textContent = `127.0.0.1:${s.port} · v${s.version} · 已运行 ${s.uptime < 3600 ? Math.round(s.uptime / 60) + ' 分钟' : Math.round(s.uptime / 3600) + ' 小时'}`;
     const d = s.lastClient ? s.now - s.lastClient : -1;
@@ -531,7 +536,7 @@ function showView(name) {
   if (name === 'untagged') { state.tag = '_none'; state.limit = 200; state.checked.clear(); loadTracks(); }
   else if (name === 'library' && state.tag === '_none') { state.tag = ''; loadTracks(); }
   if (name === 'bridge') loadBridge();
-  if (name === 'settings') { loadConfig().catch(() => {}); loadLog(); }
+  if (name === 'settings') { loadConfig().catch(() => {}); loadLlm().catch(() => {}); loadLog(); }
 }
 function filterTag(tag) { state.tag = tag; state.limit = 200; state.checked.clear(); showView('library'); renderStats(); loadTracks(); }
 document.querySelectorAll('.nav').forEach((n) => n.onclick = () => showView(n.dataset.view));
@@ -697,13 +702,26 @@ $('btn-scan').onclick = () => busy($('btn-scan'), '扫描中…', async () => {
 $('hero-open').onclick = () => { if (tracks[0]) api('/reveal', { path: tracks[0].path }).catch(() => {}); };
 $('btn-llm').onclick = () => busy($('btn-llm'), 'AI 打标中…', async () => {
   const c = await loadConfig();
-  if (!c.hasKey) { showView('settings'); $('cfg-key').focus(); toast('先在这里填 DeepSeek 或 OpenAI 的 API Key'); return; }
+  const llm = await loadLlm();
+  if (!llm.ready) { showView('settings'); toast(llm.message, { err: true }); return; }
   const r = await api('/tag', {}); toast(r.tagged ? `AI 补了 ${r.tagged} 首的标签` : '没有需要 AI 补标签的曲目'); await reloadAll();
 });
-$('cfg-provider').onchange = () => { $('cfg-model').placeholder = $('cfg-provider').value === 'openai' ? 'gpt-4.1-mini' : 'deepseek-chat'; };
+function showProvider() {
+  const name = $('cfg-provider').value;
+  $('cfg-model').placeholder = { codex: '默认模型', openai: 'gpt-4.1-mini', deepseek: 'deepseek-chat' }[name];
+  $('cfg-key-field').style.display = name === 'codex' ? 'none' : 'block';
+}
+async function loadLlm(fresh) {
+  const s = await (fresh ? api('/llm/check', {}) : api('/llm'));
+  setDot('llm-dot', s.ready ? 'ok' : 'warn'); $('llm-info').textContent = s.message;
+  return s;
+}
+// 换平台时清掉上一个平台的模型名
+$('cfg-provider').onchange = () => { $('cfg-model').value = ''; showProvider(); };
+$('btn-llm-check').onclick = () => busy($('btn-llm-check'), '检测中…', () => loadLlm(true));
 $('btn-save').onclick = () => busy($('btn-save'), '保存中…', async () => {
   await api('/config', { root: $('cfg-root').value.trim(), apiProvider: $('cfg-provider').value, apiModel: $('cfg-model').value.trim(), apiKey: $('cfg-key').value.trim() });
-  $('cfg-key').value = ''; await loadConfig(); toast('设置已保存');
+  $('cfg-key').value = ''; await loadConfig(); const llm = await loadLlm(true); toast(llm.ready ? '设置已保存' : llm.message, { err: !llm.ready });
 });
 async function loadLog() { try { const lines = (await api('/logs')).lines; $('log').textContent = lines.slice().reverse().join('\n') || '（暂无）'; } catch {} }
 $('btn-log').onclick = loadLog;
@@ -847,7 +865,7 @@ $('btn-match').onclick = () => busy($('btn-match'), '匹配中…', async () => 
   } catch (e) { toast('读取曲库失败：' + e.message, { err: true }); }
   poll(); setInterval(poll, 5000);
   loadBridge(); setInterval(loadBridge, 5000);
-  if (location.hash === '#bridge') showView('bridge');
+  if (['#bridge', '#settings'].includes(location.hash)) showView(location.hash.slice(1));
 })();
 </script>
 </body></html>

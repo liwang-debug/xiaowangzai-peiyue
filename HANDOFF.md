@@ -1,7 +1,15 @@
-# AX Suno 配乐 · 交接文档（1.5.13，2026-12-21）
+# AX Suno 配乐 · 交接文档（1.5.14，2026-12-21）
 
 ## 当前状态
-推荐 dist/AX-Suno-Premiere-1.5.13-Windows（安装包）.zip，内含后台 2.3.1；面板和后台必须一起换。外壳 7，退出 PR 重装，不能热更新。未复制共享盘。
+推荐 dist/AX-Suno-Premiere-1.5.14-Windows（安装包）.zip，内含后台 2.4.0；面板和后台必须一起换。外壳 8，退出 PR 重装，不能热更新。未复制共享盘。
+按用户要求：时间线上的音乐自动进后台「全部曲目」并分类；面板去掉「生成平台」和苏诺之音（`lib/sunocn.js` 已删，Git 里有）；剧情分析模型改在后台设置，GPT 自动用本机已登录的账号。
+实现：面板每 8 秒比较各音轨片段数，有变化才读路径（`premiere.js` 的 `timelineMusic`）：MX / BGM / 音乐 / 配乐轨全收，DX / SFX 等不看，其他轨只收「04 音乐」素材箱和 Suno 文件；送后台 `/timeline`，曲库外的文件目录只标「时间线」，不让工程目录名影响分类。`src/llm.rs`：没填 Key 就调用本机 Codex 命令行（只读、空目录、不带用户配置），不读它的登录文件；面板走 `/llm/ask` 提交再轮询 `/llm/result`。
+验证：`python tests/timeline-flow.py` 17 项（假 Codex），面板 30/30，Rust 13/13，其余联动测试通过，整面板 Chrome 模拟无报错；真实本机 GPT 跑通整集分析（41 秒）和剧本分段（15 秒）。真实 Premiere 时间线读取未执行。
+限制：同一轨上换成另一首、片段数不变时不会马上发现，要等片段数变化或切换序列。面板里以前存的 DeepSeek Key 不会带到后台。
+下一步：用户装 1.5.14，往 MX 轨拖一首歌，约 10 秒后看后台「全部曲目」有没有出现并分好类；再点一次「分析本集」。
+
+### 1.5.13 历史交付
+当时推荐 dist/AX-Suno-Premiere-1.5.13-Windows（安装包）.zip，内含后台 2.3.1；面板和后台必须一起换。外壳 7，退出 PR 重装，不能热更新。未复制共享盘。
 修复：下载登录到期（黄点）时下载被拦。原因一，面板体检见到期就拦，走不到桥接里的续期；原因二，登录窗口最小化后网页冻结，`__session` 过期被浏览器丢掉，桥接续期只读到不能用的 `__client`。
 实现：`ax-library-rs/assets/wake_login.py` 清掉快过期的 `__session` 并刷新 suno.com 页面换新；`bridge.rs` 的 `keep_login` 每 20 秒检查，剩不到 5 分钟就续，失败隔 10 分钟再试；`/bridge/renew` 对面板开放（需 X-AX-Panel），面板 `bridgeReady()` 下载前先续。bridge/ 原脚本未改。
 验证：用真实登录窗口和隔离数据目录，放入过期凭证，后台 17 秒内自动续好且桥接登录校验通过；面板 Chrome 模拟到期后下载成功、续期失败有提示；面板 29/29，Rust 13/13，三套联动测试通过。真实歌曲下载、关掉登录窗口后由面板自动打开、Premiere 内操作未执行。
@@ -44,7 +52,7 @@
 
 ## 这是什么
 Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6，纯 JS），配一个 Rust 写的 Windows 曲库后台。
-功能：Suno / 苏诺之音生成配乐、歌曲库下载导入、MusicBuddy 网页下载自动导入、按剧本从本地曲库匹配并铺轨。
+功能：Suno 生成配乐、歌曲库下载导入、MusicBuddy 网页下载自动导入、按剧本从本地曲库匹配并铺轨。
 
 ## 目录
 - `ax157/AX Suno 1.5.7/`：面板源码
@@ -58,7 +66,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 - `release_ax.py`：发版脚本；`成品/`：1.5.7 安装包、热更新包，以及单独的曲库后台包
 
 ## 主要链路
-- 本地库页：① 粘贴剧本拆段并打情绪标签（有 DeepSeek / GPT Key 用模型，没有用关键词）→ ② 按标签筛选 → ③ 每段只在自己的标签里选歌，选不到才放宽到全库 → 点两次铺轨。
+- 本地库页：① 粘贴剧本拆段并打情绪标签（后台有可用模型就用，没有用关键词）→ ② 按标签筛选 → ③ 每段只在自己的标签里选歌，选不到才放宽到全库 → 点两次铺轨。
 - 后台：`127.0.0.1:17881`，数据在 `%APPDATA%\AX-Suno-Bridge\library.db`。后台离线时面板自己扫描。连接入口在面板「设置」。
 - Suno 下载桥接：端口 17832，由曲库后台内嵌并管理（`ax-library-rs/src/bridge.rs`）。运行包 `ax-library-rs/assets/bridge-runtime.zip` 由 `make_bridge_runtime.py` 生成。Suno 改版时可在 exe 旁建 `bridge-override/` 放 4 个脚本临时替换。
 - 热更新：设置 → 插件更新 → 检查热更新，选共享文件夹，点两次安装并重载；坏包自动退回自带版本。
@@ -84,7 +92,7 @@ Premiere Pro 的 UXP 面板（id `com.ax.premiere.suno-native`，最低 PR 25.6�
 
 ## 命令（在本目录运行）
 ```powershell
-python release_ax.py 1.5.13 --no-share
+python release_ax.py 1.5.14 --no-share
 ```
 同步版本号、跑测试，在 `dist/` 出 ccx、热更新包、安装包和单独的曲库后台包。去掉 `--no-share` 会同时复制到 `S:\Editor_Materials\LW\测试`。
 ```powershell

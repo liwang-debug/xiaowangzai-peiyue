@@ -42,10 +42,10 @@ pub struct Bridge {
 }
 
 // ---------- Windows 作业对象 ----------
-struct Job(windows_sys::Win32::Foundation::HANDLE);
+pub struct Job(windows_sys::Win32::Foundation::HANDLE);
 unsafe impl Send for Job {}
 impl Job {
-    fn holding(child: &Child) -> Result<Job, String> {
+    pub fn holding(child: &Child) -> Result<Job, String> {
         use windows_sys::Win32::System::JobObjects::*;
         unsafe {
             let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());

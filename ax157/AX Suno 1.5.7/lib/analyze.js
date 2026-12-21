@@ -1,12 +1,8 @@
 // 本集剧情分析：对白 SRT（按时间线时间）+ 剧本/梗概 → 大模型 → 配乐方案（风格 + 时间线拐点）→ Suno 提示词。
-// 支持 DeepSeek 和 OpenAI（GPT），都是 OpenAI 兼容的 chat/completions 接口，用户自己的 API Key。纯 fetch，UXP 和 Node 都能跑。
+// 模型由曲库后台统一设置和调用（本机已登录的 GPT、OpenAI 或 DeepSeek），这里只管拼提问、校验结果。
 'use strict';
 const { compilePlan, clock } = require('./score.js');
 
-const PROVIDERS = {
-  deepseek: { label: 'DeepSeek', url: 'https://api.deepseek.com/chat/completions', model: 'deepseek-chat' },
-  openai: { label: 'GPT', url: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4.1-mini' },
-};
 const KINDS = ['underlay', 'build', 'accent', 'silence', 'release'];
 const MAX_SRT_CHARS = 14000;
 
@@ -104,33 +100,16 @@ function normalize(plan, duration) {
 }
 
 // 返回 { brief, cues（给「配乐拐点」框的中文行）, prompt（给 Suno 的英文提示词）, plan }
-async function analyzeEpisode({ fetch: fetcher, provider = 'deepseek', key, model, duration, name, srt, synopsis }) {
-  const conf = PROVIDERS[provider];
-  if (!conf) throw new Error('不认识的分析模型。');
-  if (!key || !String(key).trim()) throw new Error(`请先在「设置」里填 ${conf.label} 的 API Key。`);
+// ask(messages, temperature) → 模型回复正文，由曲库后台去问
+async function analyzeEpisode({ ask, duration, name, srt, synopsis }) {
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('请先读取序列。');
   const lines = srt ? srtLines(srt, duration) : [];
   if (!lines.length && !String(synopsis ?? '').trim()) throw new Error('请先载入对白 SRT，或粘贴本集剧本 / 梗概。');
-  const response = await fetcher(conf.url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${String(key).trim()}` },
-    body: JSON.stringify({ model: (model && String(model).trim()) || conf.model, temperature: 0.4, response_format: { type: 'json_object' },
-      messages: messages({ duration, name, lines, synopsis }) }),
-  });
-  let data = null;
-  try { data = JSON.parse(await response.text()); } catch { /* 下面按状态码报错 */ }
-  if (!response.ok) {
-    const detail = data?.error?.message ? `：${String(data.error.message).slice(0, 160)}` : '';
-    if (response.status === 401) throw new Error(`${conf.label} API Key 无效或已过期${detail}`);
-    if (response.status === 402 || response.status === 429 && /quota|balance|insufficient/i.test(detail)) throw new Error(`${conf.label} 余额或额度不足${detail}`);
-    if (response.status === 404 || response.status === 400 && /model/i.test(detail)) throw new Error(`${conf.label} 模型名不可用，请在设置里改模型名${detail}`);
-    throw new Error(`${conf.label} 返回 HTTP ${response.status}${detail}`);
-  }
-  const plan = normalize(parsePlan(data?.choices?.[0]?.message?.content), duration);
+  const plan = normalize(parsePlan(await ask(messages({ duration, name, lines, synopsis }), 0.4)), duration);
   const { prompt } = compilePlan(duration, plan);
   const cues = plan.cues.map((cue) => `${stamp(cue.time)} ${cue.event} · ${cue.emotion}${cue.confidence === 'review' ? '（待确认）' : ''} — ${cue.music}`).join('\n');
   const brief = [plan.brief, `风格：${plan.style}`].filter(Boolean).join('\n');
   return { brief, cues, prompt, plan, lines: lines.length };
 }
 
-module.exports = { analyzeEpisode, srtLines, normalize, parsePlan, PROVIDERS };
+module.exports = { analyzeEpisode, srtLines, normalize, parsePlan };
