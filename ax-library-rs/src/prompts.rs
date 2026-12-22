@@ -5,8 +5,45 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-pub const TABLE: &str = "CREATE TABLE IF NOT EXISTS songs(
+pub const TABLE: &str = "CREATE TABLE IF NOT EXISTS timeline_copies(
+    placed TEXT PRIMARY KEY COLLATE NOCASE, saved TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS songs(
     id TEXT PRIMARY KEY, title TEXT, prompt TEXT, tags TEXT, custom INTEGER, updated INTEGER);";
+// 只复制成功落轨的原曲，按内容去重。后台目录由程序决定，不接受外部传入的目标路径。
+fn archive_source(dir: &str, input: &std::path::Path, ext: &str) -> ApiResult<String> {
+    use sha2::{Digest,Sha256};
+    use std::io::{Read,Write};
+    use crate::store::ApiError;
+    let io_error=|e:std::io::Error|ApiError::Internal(format!("原曲副本未保存：{e}"));
+    let mut file=std::fs::File::open(input).map_err(io_error)?;
+    let size=file.metadata().map_err(io_error)?.len();
+    if !(44..=300*1024*1024).contains(&size) {return bad("原曲大小异常");}
+    let mut bytes=Vec::with_capacity(size as usize);
+    Read::by_ref(&mut file).take(size+1).read_to_end(&mut bytes).map_err(io_error)?;
+    if bytes.len() as u64 != size { return bad("原曲还在写入，请稍后重试"); }
+    if !match ext {
+        "wav"=> bytes.starts_with(b"RIFF") && &bytes[8..12]==b"WAVE",
+        "mp3"=> bytes.starts_with(b"ID3") || (bytes[0]==255 && bytes[1]&224==224),
+        _=>false
+    } {return bad("仅收录有效的 WAV 和 MP3 音源");}
+    let hash=Sha256::digest(&bytes).iter().map(|n|format!("{n:02x}")).collect::<String>();
+    let folder=std::path::Path::new(dir).join("TimelineMusic");
+    std::fs::create_dir_all(&folder).map_err(io_error)?;
+    for n in 0..10 {
+        let target=folder.join(format!("{hash}-{n}.{ext}"));
+        if target.exists() {
+            if std::fs::metadata(&target).map_err(io_error)?.len()==size &&
+               std::fs::read(&target).map_err(io_error)?==bytes { return Ok(target.display().to_string()); }
+            continue;
+        }
+        let mut out=std::fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(io_error)?;
+        out.write_all(&bytes).map_err(io_error)?;
+        out.sync_all().map_err(io_error)?;
+        return Ok(target.display().to_string());
+    }
+    bad("原曲备份文件冲突")
+}
+
 const MAX_TAGS: usize = 3;
 const MAX_PROMPT: usize = 3000;
 
@@ -121,6 +158,7 @@ impl Store {
         let root: String = conn.query_row("SELECT v FROM meta WHERE k='root'", [], |r| r.get(0)).optional()?.unwrap_or_default();
         let prefix = format!("{}\\", root.replace('/', "\\").trim_end_matches('\\').to_lowercase());
         let tx = conn.transaction()?;
+        let mut archived=0;
         let (mut added, mut updated, mut missing) = (Vec::new(), 0, 0);
         for item in items.iter().take(500) {
             let path = item["path"].as_str().unwrap_or("").trim().replace('/', "\\");
@@ -129,10 +167,26 @@ impl Store {
             let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
             if !file.is_absolute() || path.split('\\').any(|p| p == "..") || !crate::store::AUDIO_EXT.contains(&ext.as_str()) { continue; }
             if !file.is_file() { missing += 1; continue; }
+            let copying=item["archive"]==true;
+            let path=if copying {
+                let saved=archive_source(&self.data_path(), file, &ext)?;
+                let placed=item["placed"].as_str().unwrap_or(&path).replace('/',"\\");
+                tx.execute("INSERT INTO timeline_copies(placed,saved) VALUES(?1,?2) ON CONFLICT(placed) DO UPDATE SET saved=excluded.saved",params![placed,saved])?;
+                archived+=1;
+                saved
+            } else {
+                let saved:Option<String>=tx.query_row("SELECT saved FROM timeline_copies WHERE placed=?1", [&path],|r|r.get(0)).optional()?;
+                if saved.is_some_and(|s|std::path::Path::new(&s).is_file()) {continue;}
+                path
+            };
+            let name=if copying {
+                let title=item["title"].as_str().unwrap_or("").trim();
+                if title.is_empty() { name } else { format!("{}.{}",title.chars().take(120).collect::<String>(),ext) }
+            } else { name };
             let key = item["id"].as_str().unwrap_or("").chars().take(8).collect::<String>().to_lowercase();
             // 曲库里的文件照常显示目录；别处的只标「时间线」，工程目录名（常含剧名）不参与分类
             let inside = prefix.len() > 1 && path.to_lowercase().starts_with(&prefix);
-            let dirs = if inside {
+            let dirs = if copying { "时间线/原曲".to_string() } else if inside {
                 let rel: Vec<&str> = path.get(prefix.len()..).unwrap_or("").split('\\').collect();
                 let folders = &rel[..rel.len().saturating_sub(1)];
                 folders[folders.len().saturating_sub(3)..].join("/")
@@ -157,7 +211,7 @@ impl Store {
         }
         tx.commit()?;
         if !added.is_empty() { self.log(format!("从 Premiere 时间线收录 {} 首", added.len())); }
-        Ok(json!({"ok": true, "added": added, "updated": updated, "missing": missing}))
+        Ok(json!({"ok": true, "added": added, "updated": updated, "missing": missing, "archived": archived}))
     }
 
     /// 曲目有没有变过，后台页面据此自动刷新

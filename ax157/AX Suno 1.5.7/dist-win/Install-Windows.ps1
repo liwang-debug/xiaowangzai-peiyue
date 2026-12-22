@@ -1,4 +1,4 @@
-param([switch]$CheckOnly, [switch]$PackageOnly, [string]$LogDirectory, [switch]$BackendOnly, [string]$BackendName = 'AX曲库后台')
+﻿param([switch]$CheckOnly, [switch]$PackageOnly, [string]$LogDirectory, [switch]$BackendOnly, [string]$BackendName = 'AX曲库后台')
 # AX Suno 配乐 · Windows 安装脚本（流程同小旺仔导出）：
 # 校验 CCX → 用 Adobe 官方 UPIA 安装 → 读 Adobe 注册列表确认装上 → 关掉旧的曲库后台，打开新的。
 # -BackendOnly 只换后台；-BackendName 给测试用，避免碰到正在用的后台。
@@ -97,94 +97,46 @@ try {
     Write-Output ('CHECK_OK: Adobe UPIA and Premiere Pro ' + $taskCompatible[0].Groups[1].Value + ' detected.')
     if ($CheckOnly) { exit 0 }
 
-    # ================= 清理旧版本 =================
-    # 1.5.6 及以前用「一键安装.bat」直接把插件复制进 External 并手工登记；
-    # 这些旧登记和 UPIA 装的新版本同一个 ID，会在「UXP 增效工具」菜单里重复出现，这里先全部删掉。
-    $taskLegacyIds = @($taskPluginId)
+    # 已安装版本交给 Adobe 管理，不预先删除插件文件或改写其他插件的登记。
     $taskPluginHome = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Adobe\UXP'
     $taskRegistryPath = Join-Path $taskPluginHome 'PluginsInfo\v1\premierepro.json'
     $taskPluginsRoot = Join-Path $taskPluginHome 'Plugins\External'
-
-    $taskRegistry = $null
-    if (Test-Path -LiteralPath $taskRegistryPath -PathType Leaf) {
-        try { $taskRegistry = Get-Content -LiteralPath $taskRegistryPath -Raw -Encoding UTF8 | ConvertFrom-Json }
-        catch { $taskRegistry = $null }
-    }
-    $taskLegacyEntries = @()
-    if ($taskRegistry -and $taskRegistry.plugins) {
-        $taskLegacyEntries = @($taskRegistry.plugins | Where-Object { $taskLegacyIds -contains ([string]$_.pluginId) })
-    }
-    $taskLegacyFolders = @()
-    if (Test-Path -LiteralPath $taskPluginsRoot -PathType Container) {
-        $taskLegacyFolders = @(Get-ChildItem -LiteralPath $taskPluginsRoot -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $taskFolderName = $_.Name; @($taskLegacyIds | Where-Object { $taskFolderName -eq $_ -or $taskFolderName.StartsWith($_ + '_') }).Count -gt 0 } |
-            ForEach-Object { $_.FullName })
-    }
-    if (($taskLegacyEntries.Count -gt 0 -or $taskLegacyFolders.Count -gt 0) -and (Get-Process -Name 'Adobe Premiere Pro' -ErrorAction SilentlyContinue)) {
-        throw '检测到旧版本插件，但 Premiere Pro 正在运行，无法删除。请完全退出 Premiere Pro（任务管理器确认没有 Adobe Premiere Pro 进程）后再运行本安装程序。'
-    }
-    $taskRemoved = @()
-    if ($taskLegacyEntries.Count -gt 0 -or $taskLegacyFolders.Count -gt 0) {
-        $taskKeep = @()
-        foreach ($taskEntry in @($taskRegistry.plugins)) {
-            $taskId = [string]$taskEntry.pluginId
-            if ($taskLegacyIds -notcontains $taskId) { $taskKeep += $taskEntry; continue }
-            Write-Output ('CLEANUP: removing old plugin ' + $taskId + ' ' + [string]$taskEntry.versionString)
-            $null = Invoke-AdobeInstaller ('/remove "' + $taskId + '"')
-            $taskRemoved += ([string]$taskEntry.name + ' ' + [string]$taskEntry.versionString)
+    $taskInstalledPath = Join-Path $taskPluginsRoot ($taskPluginId + '_' + $taskTargetVersion)
+    function Test-AXInstalled {
+        if (!(Test-Path -LiteralPath $taskRegistryPath -PathType Leaf)) {return $false}
+        $taskRegistry = Get-Content -LiteralPath $taskRegistryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $taskEntries = @($taskRegistry.plugins | Where-Object { $_.pluginId -eq $taskPluginId })
+        foreach ($entry in $taskEntries) {
+            if ([version]$entry.versionString -gt [version]$taskTargetVersion) {throw '已有更新版本，已停止降级。'}
         }
-        foreach ($taskFolder in $taskLegacyFolders) {
-            Remove-Item -LiteralPath $taskFolder -Recurse -Force -ErrorAction SilentlyContinue
-            if (!(Test-Path -LiteralPath $taskFolder)) { Write-Output ('CLEANUP: deleted ' + $taskFolder) }
-        }
-        # 兜底：注册表里指向的旧目录（路径可能是 $localPlugins\External\xxx 形式）
-        foreach ($taskEntry in $taskLegacyEntries) {
-            $taskPath = [string]$taskEntry.path
-            if (!$taskPath) { continue }
-            if ($taskPath.StartsWith('$localPlugins\')) {
-                $taskPath = Join-Path $taskPluginsRoot ($taskPath -replace '^\$localPlugins\\External\\', '')
+        if ($taskEntries.Count -ne 1 -or $taskEntries[0].versionString -ne $taskTargetVersion) {return $false}
+        $expected = '$localPlugins\External\' + $taskPluginId + '_' + $taskTargetVersion
+        if ($taskEntries[0].path -ne $expected -and $taskEntries[0].path -ne $taskInstalledPath) {return $false}
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive=[IO.Compression.ZipFile]::OpenRead($taskPackage)
+        try {
+            foreach ($file in $archive.Entries) {
+                if (!$file.Name) {continue}
+                $path = [IO.Path]::GetFullPath((Join-Path $taskInstalledPath $file.FullName))
+                if (!$path.StartsWith($taskInstalledPath + '\') -or !(Test-Path -LiteralPath $path -PathType Leaf)) {return $false}
+                $stream=$file.Open()
+                try {$expectedHash=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash} finally {$stream.Dispose()}
+                if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expectedHash) {return $false}
             }
-            if (Test-Path -LiteralPath $taskPath) { Remove-Item -LiteralPath $taskPath -Recurse -Force -ErrorAction SilentlyContinue }
-        }
-        if ($taskRegistry) {
-            # 改写前留一份备份
-            Copy-Item -LiteralPath $taskRegistryPath -Destination ($taskRegistryPath + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) -ErrorAction SilentlyContinue
-            $taskJson = '{"plugins":[' + ((@($taskKeep) | ForEach-Object { $_ | ConvertTo-Json -Depth 12 -Compress }) -join ',') + ']}'
-            try { [IO.File]::WriteAllText($taskRegistryPath, $taskJson, (New-Object Text.UTF8Encoding($false))) }
-            catch { Write-Output ('CLEANUP_WARN: 无法改写插件注册表：' + $_.Exception.Message) }
-        }
-        Write-Output ('CLEANUP_OK: 已删除旧版本 ' + $taskRemoved.Count + ' 条登记' + $(if ($taskRemoved.Count) { '（' + ($taskRemoved -join '、') + '）' } else { '' }))
-    } else {
-        Write-Output 'CLEANUP_OK: 没有发现旧版本，跳过。'
+        } finally {$archive.Dispose()}
+        return $true
     }
-
-    # ================= 安装 =================
-    $taskInstall = Invoke-AdobeInstaller ('/install "' + $taskPackage + '"')
-    $taskInstallOk = ($taskInstall.ExitCode -eq 0 -and $taskInstall.Text -match '(?i)Installation Successful')
-    $taskInstall.Text | Set-Content -LiteralPath (Join-Path $taskLogRoot 'last-install.log') -Encoding UTF8
-    Write-Output $taskInstall.Text
-    if ($taskInstall.ExitCode -ne 0 -or $taskInstall.Text -match '(?i)ExManinit failed|installation failed|failed to install') { throw ('Adobe 安装失败。退出码：' + $taskInstall.ExitCode + '。日志：' + (Join-Path $taskLogRoot 'last-install.log')) }
-    $taskVerify = Invoke-AdobeInstaller '/list all'
-    $taskVerify.Text | Set-Content -LiteralPath (Join-Path $taskLogRoot 'last-list.log') -Encoding UTF8
-    # 名称/ID 命中，或者 Enabled 行带着这个版本号，都算登记成功
-    $taskLines = @($taskVerify.Text -split '[\r\n]+')
-    $taskNameHit = @($taskLines | Where-Object { ($_ -match [regex]::Escape($taskPluginId) -or $_ -match 'AX Suno') -and $_ -match [regex]::Escape($taskTargetVersion) })
-    $taskVersionPattern = '(?im)^\s*Enabled\s+.+\s' + [regex]::Escape($taskTargetVersion) + '\s*$'
-    $taskVersionHit = @($taskLines | Where-Object { $_ -match $taskVersionPattern })
-    $taskRegistration = @($taskNameHit) + @($taskVersionHit)
-    if ($taskVerify.ExitCode -ne 0 -or !$taskInstallOk -or !$taskRegistration.Count) { throw ('Adobe 返回了，但查不到插件登记。请到 Creative Cloud > 管理插件 查看。日志：' + (Join-Path $taskLogRoot 'last-list.log')) }
-    # 同名插件必须只剩一条，否则菜单里还会出现两个一样的入口
-    $taskNameRows = @()
-    try {
-        $taskAfter = Get-Content -LiteralPath $taskRegistryPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $taskMine = @($taskAfter.plugins | Where-Object { ([string]$_.pluginId) -eq $taskPluginId })
-        if ($taskMine.Count -ge 1) {
-            $taskMyName = [string]$taskMine[0].name
-            $taskNameRows = @($taskAfter.plugins | Where-Object { [string]$_.name -eq $taskMyName })
-        }
-    } catch { $taskNameRows = @() }
-    if ($taskNameRows.Count -gt 1) { throw ('安装完成，但注册表里仍有 ' + $taskNameRows.Count + ' 条同名插件记录。请到 Creative Cloud > 管理插件 里删掉多余的条目。') }
-    Write-Output ('INSTALL_VERIFIED: plugin registered.' + $(if ($taskNameRows.Count -eq 1) { ' 菜单里只有一个入口。' } else { '' }))
+    if (Test-AXInstalled) {
+        Write-Output 'INSTALL_VERIFIED: 同版本已安装，文件及登记一致，跳过重复安装。'
+    } else {
+        if (Get-Process -Name 'Adobe Premiere Pro' -ErrorAction SilentlyContinue) {throw '请保存工程并退出 Premiere 后再安装。'}
+        $taskInstall = Invoke-AdobeInstaller ('/install "' + $taskPackage + '"')
+        $taskInstall.Text | Set-Content -LiteralPath (Join-Path $taskLogRoot 'last-install.log') -Encoding UTF8
+        Write-Output $taskInstall.Text
+        if ($taskInstall.ExitCode -ne 0 -or $taskInstall.Text -match '(?i)ExManinit failed|installation failed|failed to install') {throw 'Adobe 安装失败，请查看 last-install.log。'}
+        if (!(Test-AXInstalled)) {throw 'Adobe 未完成本地登记或插件文件缺失，未修改其他插件。请检查 Creative Cloud 管理插件。'}
+        Write-Output 'INSTALL_VERIFIED: 已验证 Premiere 登记及插件文件。'
+    }
     $taskResultCode = 0
     try { Switch-Backend } catch { Write-Output ('BACKEND_WARN: 没有换成新后台，请关掉旧的，再打开 library 里的后台。' + $_.Exception.Message) }
 } catch {

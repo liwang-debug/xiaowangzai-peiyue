@@ -385,6 +385,23 @@ mod scan_tests {
     use super::*;
 
     #[test]
+    fn timeline_archive_is_independent() {
+        let dir=std::env::current_dir().unwrap().join(format!("target/track-test-{}-{}",std::process::id(),now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store=Store{db_path:dir.join("test.db"),config_path:dir.join("test.json"),lock:Mutex::new(()),log:Mutex::new(vec![])};
+        let src=dir.join("source.wav"); let placed=dir.join("edit.wav");
+        let mut data=vec![0u8;100];data[..4].copy_from_slice(b"RIFF");data[8..12].copy_from_slice(b"WAVE");
+        std::fs::write(&src,&data).unwrap();std::fs::write(&placed,&data[..50]).unwrap();
+        let entry=json!({"path":src,"placed":placed,"archive":true,"title":"Test"});
+        for _ in 0..2 { assert_eq!(store.add_timeline(&[entry.clone()]).ok().unwrap()["archived"],1); }
+        assert_eq!(store.add_timeline(&[json!({"path":placed})]).ok().unwrap()["added"].as_array().unwrap().len(),0);
+        let conn=store.open().ok().unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM tracks",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        let saved:String=conn.query_row("SELECT path FROM tracks",[],|r|r.get(0)).unwrap();
+        assert_ne!(saved,src.to_string_lossy());assert_eq!(std::fs::read(saved).unwrap(),data);
+    }
+
+    #[test]
     fn windows_paths() {
         assert_eq!(panel_path(r"\\?\UNC\server\share\音乐"), r"\\server\share\音乐");
         assert_eq!(panel_path(r"\\?\D:\音乐"), r"D:\音乐");

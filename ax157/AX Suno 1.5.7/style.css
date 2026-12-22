@@ -197,13 +197,7 @@ button.half-last { margin-right: 0; }
 .list-tools .description { flex: 1; min-width: 0; margin: 0 8px 0 0; }
 button.small { min-height: 26px; padding: 2px 9px; font-size: 11px; margin-left: 6px; }
 
-/* MusicBuddy 卡片：绿色强调，和 Suno 区分 */
-.buddy-card { border-color: #1f3b30; background: #121a17; }
-.buddy-card h2 { border-left-color: #3ccf8e; }
-.buddy-card button.primary { background: #3ccf8e; border-color: #3ccf8e; color: #06140e; }
-.buddy-card button.primary:hover { background: #5ad9a1; border-color: #5ad9a1; }
-.tag { flex: 0 0 auto; padding: 0 7px; border-radius: 8px; background: #16281f; color: #7fe0b2; font-size: 10px; line-height: 17px; }
-#buddy-status { color: #9fe8c4; }
+
 
 /* 本地库：4 个标签页在 340–400px 宽的面板里也放得下 */
 button.tab { font-size: 12px; padding: 5px 2px; letter-spacing: -0.2px; }
@@ -292,8 +286,18 @@ button.take-use { width: auto; min-height: 24px; padding: 2px 9px; margin: 0; fo
 .making-step.now { color: #c3caff; font-weight: 700; }
 .making-text { margin: 4px 0 0; color: #b9c0ce; font-size: 12px; }
 .making .bar { background: #7b8cff; }
+.placement-error { color: #ffa489; }
+.placement-done { color: #78ddb2; }
+.placement-pending { color: #a8baff; }
 .take-note { margin: 4px 0 0; color: #8a91a0; font-size: 11px; }
+.shelf-seek { flex-direction: row; align-items: center; height: 28px; margin: 1px 0 5px; }
+.shelf-rail { display: flex; flex: 1 1 0; height: 26px; justify-content: center; flex-direction: column; cursor: pointer; padding: 0 6px; }
+.shelf-track { display: flex; flex-direction: row; align-items: center; height: 5px; border-radius: 3px; background: #34394c; }
+.shelf-fill { height: 5px; border-radius: 3px; background: #899bff; flex-shrink: 0; }
+.shelf-thumb { width: 11px; height: 11px; flex-shrink: 0; margin-left: -5px; border-radius: 6px; background: #c4cdff; }
+.shelf-clock { width: 98px; text-align: right; font-size: 11px; color: #c4cdff; }
 .shelf-row { display: flex; flex-direction: row; align-items: center; margin-top: 4px; }
+button.shelf-listen { margin-right: 6px; color: #bbc6ff; }
 .shelf-row .take-title { margin-left: 0; width: 0; color: #b9c0ce; }
 button.take-drop { width: auto; min-height: 24px; padding: 2px 9px; margin: 0 0 0 6px; font-size: 11px; }
 

@@ -56,17 +56,19 @@ test('拐点挂到剧本行，按时间递增，可改可删', () => {
 test('剧情点并成三首，各写一份提示词', () => {
   const cues = [0, 49, 102, 143, 204].map((time, i) => ({ time, text: `事${i} — music ${i}` }));
   const spans = (marks, list = cues, duration = 226) => score.splitPieces(list, marks, duration).map((piece) => [piece.start, piece.end, piece.cues.length]);
-  assert.deepEqual(spans({}), [[0, 49, 1], [49, 143, 2], [143, 226, 2]]);
+  assert.deepEqual(spans({}), [[0,49,1],[49,102,1],[102,143,1],[143,204,1],[204,226,1]]);
   const marks = Object.fromEntries(cues.map((cue, i) => [cue.text, { piece: [1, 1, 2, 3, 3][i], kind: 'build' }]));
   assert.deepEqual(spans(marks), [[0, 102, 2], [102, 143, 1], [143, 226, 2]]);
+  const three = JSON.parse(JSON.stringify(marks));
+  for (const tag of Object.values(three)) delete tag.kind;
   marks['事1 — music 1'].piece = undefined;
   assert.deepEqual(spans(marks), spans({}));
   assert.deepEqual(spans({}, cues.slice(0, 2)), [[0, 49, 1], [49, 226, 1]]);
   assert.deepEqual(spans({}, [{ time: 0, text: 'a' }, { time: 5, text: 'b' }, { time: 9, text: 'c' }], 20), [[0, 20, 3]]);
-  const made = score.piecePrompts(226, '剧情\n风格：dark strings\n避开：no choir', cues, {});
+  const made = score.piecePrompts(226, '剧情\n风格：dark strings\n避开：no choir', cues, three);
   assert.equal(made.length, 3);
-  assert.match(made[1].prompt, /about 94 seconds.*part 2 of 3/);
-  assert.match(made[1].prompt, /00:00 music — music 1\n00:53 music — music 2/);
+  assert.match(made[1].prompt, /about 41 seconds.*part 2 of 3/);
+  assert.match(made[1].prompt, /00:00 music — music 2/);
   assert.match(made[2].prompt, /dark strings[\s\S]*Avoid: no choir\nFinish/);
   assert.ok(!made[0].prompt.includes('剧情') && /End open/.test(made[0].prompt));
   assert.throws(() => score.piecePrompts(226, '', cues, {}));
@@ -108,4 +110,16 @@ test('分析时给剧本编号，回来的行号对得上', async () => {
   const result = await analyze.analyzeEpisode({ ask, duration: 60, synopsis: script });
   assert.match(asked, /7\| △警报响起/);
   assert.deepEqual(tree.placeCues(tree.cueRows(result.cues), tree.scriptRows(script), result.marks, 60).map((cue) => [cue.row, cue.kind, cue.guess]), [[0, 'underlay', false], [6, 'accent', false]]);
+});
+
+test('服从转折点，一至五首和短段合并',()=>{
+ assert.ok(score.beatLimit(80)>=5);
+ const cues=[0,16,53,72,130].map((time,i)=>({time,text:'c'+i}));
+ const split=ns=>score.splitPieces(cues,Object.fromEntries(cues.map((c,i)=>[c.text,{piece:ns[i]}])),150).map(c=>c.start);
+ assert.deepEqual(split([1,1,1,1,1]),[0]);
+ assert.deepEqual(split([1,2,2,2,2]),[0,16]);
+ assert.deepEqual(split([1,2,2,3,4]),[0,16,72,130]);
+ assert.deepEqual(split([1,2,3,4,5]),[0,16,53,72,130]);
+ cues[1].time=7;
+ assert.deepEqual(split([1,2,3,4,5]),[0,53,72,130]);
 });

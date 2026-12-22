@@ -1,6 +1,6 @@
 {
   "name": "AX Suno 配乐",
-  "version": "1.5.27",
+  "version": "1.5.41",
   "shell": 21,
   "html": "app.html",
   "css": [
@@ -19,7 +19,6 @@
     "lib/estimate.js",
     "lib/wav.js",
     "lib/suno.js",
-    "lib/publicSong.js",
     "lib/premiere.js",
     "lib/localLibrary.js",
     "lib/libraryClient.js",

@@ -3,7 +3,7 @@
       <div class="brand brand-row">
         <div class="logo" aria-hidden="true">AX</div>
         <div class="brand">
-          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.27</span></h1>
+          <h1>Suno 配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.41</span></h1>
           <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
         </div>
       </div>
@@ -15,9 +15,13 @@
         <p class="eyebrow">当前序列</p>
         <p id="sequence">请在 Premiere 中打开序列</p>
       </div>
+      <button id="save-progress" class="quiet" style="display:none">重试保存</button>
+      <button id="listen-mode" class="quiet" title="切换网页试听方式，切换时将重新连接一次">试听 · 波形模式</button>
       <button id="read-sequence" class="quiet">刷新</button>
     </div>
 
+    <p class="description note" id="warm-warning" style="display:none"></p>
+    <p id="save-info" class="description note">打开序列后自动保存配乐进度</p>
     <div class="navigation">
       <button id="view-score" class="tab active">配乐方案</button>
       <button id="view-results" class="tab">候选落轨</button>
@@ -50,6 +54,10 @@
             <button id="srt" class="half">载入对白 SRT</button>
             <button id="analyze" class="primary half half-last">分析本集</button>
           </div>
+          <div id="analysis-progress" style="display:none">
+            <p id="analysis-label" class="description"></p>
+            <div style="height:5px;background-color:#35394a"><div id="analysis-fill" style="height:5px;background-color:#8295ff;width:0%"></div></div>
+          </div>
           <label id="synopsis-field" class="field">本集剧本 / 梗概（和 SRT 至少有一个）
             <textarea id="synopsis" class="script-box" placeholder="粘贴本集剧本、分场或几句梗概。粘贴整部剧本会自动拆成一集一集。"></textarea>
           </label>
@@ -81,7 +89,7 @@
           <h2>发送给 Suno 的提示词</h2>
           <label class="field">怎么生成
             <select id="prompt-mode">
-              <option value="three">一集三首：三份提示词，同时生成</option>
+              <option value="three">按剧情转折分段（1–5 首）</option>
               <option value="whole">整集一首</option>
             </select>
           </label>
@@ -89,6 +97,7 @@
             <label class="field">整集提示词
               <textarea id="prompt" class="prompt" maxlength="3000" placeholder="可以直接粘贴写好的英文提示词"></textarea>
             </label>
+            <div id="made-0"></div>
             <div id="shelf-0"></div>
           </div>
           <div id="pieces">
@@ -117,9 +126,25 @@
               <div id="made-3"></div>
               <div id="shelf-3"></div>
             </div>
+            <div id="piece-field-4" style="display: none">
+              <p id="piece-title-4" class="piece-title"></p>
+              <p id="piece-use-4" class="description note"></p>
+              <textarea id="piece-4" class="prompt" maxlength="3000"></textarea>
+              <button id="generate-4" class="full">单独生成第 4 首（扣 1 次积分，出 2 版）</button>
+              <div id="made-4"></div>
+              <div id="shelf-4"></div>
+            </div>
+            <div id="piece-field-5" style="display: none">
+              <p id="piece-title-5" class="piece-title"></p>
+              <p id="piece-use-5" class="description note"></p>
+              <textarea id="piece-5" class="prompt" maxlength="3000"></textarea>
+              <button id="generate-5" class="full">单独生成第 5 首（扣 1 次积分，出 2 版）</button>
+              <div id="made-5"></div>
+              <div id="shelf-5"></div>
+            </div>
           </div>
           <button id="shelf-all" class="full" style="display: none">用歌曲库的：每首放一首最合适的进候选</button>
-          <button id="generate" class="primary full">同时生成 3 首（扣 3 次积分，每首出 2 版）</button>
+          <button id="generate" class="primary full">分析后按分段生成</button>
         </div>
       </div>
 
@@ -127,20 +152,21 @@
         <div class="card">
           <div class="line">
             <h2>候选音乐</h2>
+            <p class="description note">「导入时间线」只写入当前曲目，按剧情起点放到目标音乐轨。底部按钮可批量导入已选版本。换版请回「配乐方案」。</p>
             <button id="restore" class="quiet">查找本集任务</button>
           </div>
           <p id="job-status" class="description" role="status">暂无生成任务</p>
           <div id="takes"></div>
           <p id="part-picks" class="description note"></p>
-          <button id="preview" class="full" disabled>在 PR 源监视器打开选中的版本</button>
+          <button id="preview" class="full" disabled>在 PR 源监视器打开（需本地音频）</button>
         </div>
         <div class="card">
           <h2>写入时间线</h2>
-          <label class="field">目标空音轨（优先 MX 1）
+          <label class="field">目标音乐轨（优先 MX 1）
             <select id="track"><option value="">请先刷新序列</option></select>
           </label>
           <button id="import" class="primary full" disabled>处理并添加到时间线</button>
-          <p class="description note">裁好长度、首尾渐变、对白处压低，导入「04 音乐」素材箱。整集一首从 0 秒放；一集三首按各自的时间放到同一条轨。可在 PR 里撤销。</p>
+          <p class="description note">裁好长度、首尾渐变、对白处压低，导入「04 音乐」素材箱。整集一首从 0 秒放；多首按剧情起点放到同一条轨。可在 PR 里撤销。</p>
         </div>
       </div>
 
@@ -188,29 +214,10 @@
             <button id="lib-import-local" class="half">导入已下载文件</button>
             <button id="lib-place" class="half half-last" title="把勾选的第一首放到「候选落轨」里所选的空轨，从 0 秒开始">第一首放到空轨</button>
           </div>
-          <p class="description note">试听、下载和候选落轨共用上面的保存位置。导入后的歌曲在项目面板「04 音乐 / 当前序列名」，从那里拖到时间线。Premiere 27.0 起也可从插件面板直接拖。</p>
+          <p class="description note">候选卡片支持在线播放，正式下载和落轨使用上面的保存位置。导入后的歌曲在项目面板「04 音乐 / 当前序列名」，从那里拖到时间线。Premiere 27.0 起也可从插件面板直接拖。</p>
           <p id="batch-status" class="status" role="status"></p>
           <p id="batch-list" class="description note batch-list"></p>
           <p id="watch-status" class="description note"></p>
-        </div>
-        <div class="card">
-          <h2>公开歌链接下载</h2>
-          <p class="description note">粘贴公开的 Suno 歌曲链接（每行一个），插件会自己抓取音频并导入本集素材箱——不用开网页、不用手动点下载、不占下载额度。仅支持公开歌，私有/未发布的歌请用上面的额度下载。</p>
-          <label class="field">公开歌链接（每行一个）
-            <textarea id="public-links" placeholder="https://suno.com/song/…"></textarea>
-          </label>
-          <button id="public-open" class="full">下载公开歌并导入</button>
-        </div>
-        <div class="card buddy-card">
-          <div class="line">
-            <h2>用 MusicBuddy 创作</h2>
-            <span class="tag">腾讯音乐人</span>
-          </div>
-          <p class="description note">在浏览器里用对话写词、作曲、编曲。网页下载的歌存进保存位置后，面板会在 30 分钟内自动导入本集素材箱。需要你自己的 MusicBuddy 账号（平台内测中）。</p>
-          <button id="buddy-open" class="primary full">打开 MusicBuddy，等待下载</button>
-          <p id="buddy-folder" class="description note">还没选保存位置，点上面按钮时会先让你选。建议选浏览器的下载文件夹。</p>
-          <button id="buddy-folder-pick" class="quiet full">更换保存位置</button>
-          <p id="buddy-status" class="description note" role="status"></p>
         </div>
       </div>
 
@@ -302,6 +309,11 @@
           <p id="hot-folder-name" class="description note">还没选更新文件夹</p>
         </div>
       </div>
+    </div>
+    <div id="preview-retry" class="notice error" role="alertdialog" aria-labelledby="retry-title" aria-describedby="retry-info" style="display:none">
+      <div class="line"><h2 id="retry-title">暂时无法播放</h2><button class="quiet" id="retry-close">关闭</button></div>
+      <p id="retry-info" aria-live="polite"></p>
+      <div class="line"><button class="primary" id="retry-check">重新连接</button><button class="quiet" id="retry-play">继续试听</button></div>
     </div>
     <p id="notice" class="notice" role="status" aria-live="polite">打开一条序列开始配乐。</p>
   </div>

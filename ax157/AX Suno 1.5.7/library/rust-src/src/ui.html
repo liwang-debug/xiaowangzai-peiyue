@@ -522,7 +522,9 @@ async function poll() {
     $('svc-info').textContent = `127.0.0.1:${s.port} · v${s.version} · 已运行 ${s.uptime < 3600 ? Math.round(s.uptime / 60) + ' 分钟' : Math.round(s.uptime / 3600) + ' 小时'}`;
     const d = s.lastClient ? s.now - s.lastClient : -1;
     $('panel-dot').className = 'dot' + (d >= 0 && d < 120 ? ' ok' : d >= 0 ? ' warn' : '');
-    $('panel-info').textContent = d < 0 ? 'Premiere 面板还没连过' : d < 120 ? 'Premiere 面板已连接' : `面板 ${Math.round(d / 60)} 分钟前访问过`;
+    $('panel-info').textContent = s.panel
+      ? (s.panel.age < 90 ? 'PR 配乐插件已连接 · v' : 'PR 配乐插件上次连接版本 · v') + s.panel.version
+      : d < 0 ? 'Premiere 面板还没连过' : d < 120 ? 'Premiere 面板已连接 · 未上报版本' : `面板 ${Math.round(d / 60)} 分钟前访问过`;
   } catch { $('svc-dot').className = 'dot warn'; $('svc-title').textContent = '后台无响应'; }
 }
 

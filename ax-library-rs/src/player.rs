@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use windows_sys::Win32::Media::Multimedia::{mciGetErrorStringW, mciSendStringW};
 
-struct Order { action: String, path: String, at: f64, reply: Sender<Result<Value, String>> }
+struct Order { action: String, path: String, at: f64, end: Option<f64>, reply: Sender<Result<Value, String>> }
 
 fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain([0]).collect() }
 
@@ -23,13 +23,13 @@ fn mci(command: &str) -> Result<String, String> {
 /// MP3 解成 16 位 PCM：(采样率, 声道数, 样本)。系统播放器按第一帧码率估 MP3 时长，会差一倍，所以一律转成 WAV 再放
 fn decode_mp3(path: &str) -> Result<(u32, u16, Vec<i16>), String> {
     use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
-    let fail = |e: Error| format!("这个 MP3 解不开：{e}");
+    let fail = |e: Error| format!("试听音频解码失败：{e}");
     let file = std::fs::File::open(path).map_err(|e| format!("读不了试听文件：{e}"))?;
     let mut hint = Hint::new();
-    hint.with_extension("mp3");
+    hint.with_extension(Path::new(path).extension().and_then(|s| s.to_str()).unwrap_or("mp3"));
     let options = FormatOptions { enable_gapless: true, ..Default::default() };
     let mut format = symphonia::default::get_probe().format(&hint, MediaSourceStream::new(Box::new(file), Default::default()), &options, &MetadataOptions::default()).map_err(fail)?.format;
-    let track = format.default_track().ok_or("这个 MP3 里没有声音。")?.clone();
+    let track = format.tracks().iter().find(|t| matches!(t.codec_params.codec, symphonia::core::codecs::CODEC_TYPE_MP3 | symphonia::core::codecs::CODEC_TYPE_AAC)).ok_or("未找到 MP3 或 AAC 音轨。")?.clone();
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(fail)?;
     let (mut rate, mut channels, mut samples) = (0, 0, Vec::new());
     while let Ok(packet) = format.next_packet() {
@@ -46,7 +46,7 @@ fn decode_mp3(path: &str) -> Result<(u32, u16, Vec<i16>), String> {
             Err(e) => return Err(fail(e)),
         }
     }
-    if samples.is_empty() { return Err("这个 MP3 里没有声音。".into()); }
+    if samples.is_empty() { return Err("文件没有可解码的音频。".into()); }
     Ok((rate, channels, samples))
 }
 
@@ -89,11 +89,11 @@ impl Deck {
         let copy = data_dir().join("preview.wav");
         match kind.as_str() {
             "wav" => { std::fs::copy(path, &copy).map_err(|e| format!("读不了试听文件：{e}"))?; }
-            "mp3" => {
+            "mp3" | "mp4" | "m4a" => {
                 let (rate, channels, samples) = decode_mp3(path)?;
                 std::fs::write(&copy, wav_bytes(rate, channels, &samples)).map_err(|e| format!("写不了试听文件：{e}"))?;
             }
-            _ => return Err("只能试听 WAV 和 MP3。".into()),
+            _ => return Err("支持 WAV、MP3、MP4 和 M4A。".into()),
         }
         self.copy = Some(copy.clone());
         let opened = mci(&format!("open \"{}\" type waveaudio alias ax", copy.display()))
@@ -113,7 +113,8 @@ impl Deck {
                 if self.path != order.path { self.open(&order.path)?; }
                 let from = (order.at.max(0.0) * 1000.0) as u64;
                 let from = if from >= self.length { 0 } else { from };
-                mci(&format!("play ax from {from}")).map_err(|e| format!("放不出来：{e}"))?;
+                let to=order.end.filter(|end|end.is_finite() && *end>order.at).map(|end|format!(" to {}",((end*1000.) as u64).min(self.length))).unwrap_or_default();
+                mci(&format!("play ax from {from}{to}")).map_err(|e| format!("放不出来：{e}"))?;
             }
             "pause" => { if self.playing() { let _ = mci("pause ax"); } }
             "stop" => self.close(),
@@ -147,11 +148,20 @@ fn deck() -> &'static Mutex<Sender<Order>> {
 /// { action: play|pause|stop|status, path, at } → { playing, position, length }，单位秒；{ action: peaks, path, count } → { peaks }
 pub fn handle(body: &Value) -> ApiResult<Value> {
     let text = |key: &str| body[key].as_str().unwrap_or("").to_string();
+    let action = text("action");
+    if action=="play" { crate::online::stop(); }
+    if action=="stream" {
+        let (reply, _) = channel();
+        let _=deck().lock().unwrap().send(Order{action:"stop".into(),path:String::new(),at:0.,end:None,reply});
+    }
+    if matches!(action.as_str(),"warm-status"|"warm"|"stream"|"pause"|"stop"|"status") {
+        if let Some(result)=crate::online::control(&action,body) {return result;}
+    }
     let (reply, answer) = channel();
-    let order = Order { action: text("action"), path: text("path"), at: body["at"].as_f64().unwrap_or(0.0), reply };
+    let order = Order { action: text("action"), path: text("path"), at: body["at"].as_f64().unwrap_or(0.0), end:body["end"].as_f64(), reply };
     if order.action == "play" && !Path::new(&order.path).is_file() { return bad("试听文件不在了，请重新下载。"); }
     if order.action == "peaks" {
-        if !order.path.to_lowercase().ends_with(".mp3") || !Path::new(&order.path).is_file() { return bad("只能分析 MP3。"); }
+        if ![".mp3",".mp4",".m4a"].iter().any(|ext| order.path.to_lowercase().ends_with(*ext)) || !Path::new(&order.path).is_file() { return bad("只能分析 MP3、MP4 或 M4A。"); }
         return match peaks(&order.path, body["count"].as_u64().unwrap_or(64).clamp(1, 400) as usize) { Ok(p) => Ok(json!({"ok": true, "peaks": p})), Err(e) => bad(e) };
     }
     if deck().lock().unwrap_or_else(|e| e.into_inner()).send(order).is_err() { return bad("播放器没有响应。"); }
@@ -159,5 +169,17 @@ pub fn handle(body: &Value) -> ApiResult<Value> {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(message)) => bad(message),
         Err(_) => bad("播放器没有响应。"),
+    }
+}
+
+#[test]
+fn preview_audio_formats() {
+    if let Ok(folder) = std::env::var("AX_TEST_MEDIA") {
+        for ext in ["mp3","mp4","m4a"] {
+            let p = Path::new(&folder).join(format!("tone.{ext}"));
+            let wave = peaks(p.to_str().unwrap(), 64).unwrap();
+            assert_eq!(wave.len(),64);
+            assert!(wave.iter().any(|v| *v > 0));
+        }
     }
 }

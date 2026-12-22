@@ -122,7 +122,7 @@ def main():
     # ---------- Windows 安装包目录 ----------
     dist = out / f"{NAME}-{version}-Windows"
     if dist.exists():
-        shutil.rmtree(dist)
+        fail("拒绝覆盖已有安装目录")
     dist.mkdir()
     shutil.copy2(ccx, dist / ccx.name)
     shutil.copy2(out / (ccx.name + ".sha256"), dist / (ccx.name + ".sha256"))
@@ -173,7 +173,12 @@ def main():
     back_name = "AX曲库后台-" + re.search(r'^version = "([^"]+)"', cargo, re.M).group(1) + "-Windows"
     back_zip = out / (back_name + ".zip")
     note = (tree / "dist-win" / "后台使用说明.txt").read_text(encoding="utf-8").replace("\r\n", "\n").replace("\n", "\r\n")
-    write_zip(back_zip, [(f"{back_name}/AX曲库后台.exe", (lib_src / "AX曲库后台.exe").read_bytes()),
+    if back_zip.exists():
+        with zipfile.ZipFile(back_zip) as previous:
+            if previous.testzip() or previous.read(f"{back_name}/AX曲库后台.exe") != (lib_src / "AX曲库后台.exe").read_bytes():
+                raise RuntimeError("同版本后台包与当前程序不一致，请检查版本")
+    else:
+        write_zip(back_zip, [(f"{back_name}/AX曲库后台.exe", (lib_src / "AX曲库后台.exe").read_bytes()),
                          (f"{back_name}/使用说明.txt", b"\xef\xbb\xbf" + note.encode("utf-8"))])
     print(f"[OK] {back_zip.name}  sha256 {sha256(back_zip)}")
 
@@ -185,6 +190,9 @@ def main():
     write_zip(package, entries)
     print(f"[OK] {package.name}  {len(entries)} 个文件  sha256 {sha256(package)}")
 
+    if hot.resolve().is_relative_to((HERE / 'dist').resolve()):
+        from ax_hot_sync import sync_hot
+        sync_hot(hot)
     if not share:
         print("[OK] --no-share：没有复制到共享目录")
     elif SHARE.is_dir():

@@ -136,6 +136,7 @@ class Suno {
     this.fetch = fetcher;
     this.auth = new BackendAuth(backend);
     this.mcp = new SunoMcp({ fetch: fetcher, auth: this.auth });
+    this.previewUrls = new Map();
     this.retryDelay = 1200;
   }
 
@@ -161,6 +162,7 @@ class Suno {
   async wait(ids) {
     const data = await this.mcp.call('audio-wait', { ids, until: 'complete' });
     const clips = Array.isArray(data.clips) ? data.clips : [data];
+    for (const clip of clips) if (ids.includes(clip.id)) this.rememberPreview(clip);
     return clips.filter((clip) => ids.includes(clip.id)).map((clip) => ({
       ...song(clip),
       completed: clip.status === 'complete' || clip.status === 'completed',
@@ -186,6 +188,50 @@ class Suno {
       if (!cursor) break;
     }
     return songs.slice(0, wanted);
+  }
+
+  // 临时播放地址只留在内存，不能写到剧集记录。
+  rememberPreview(item) {
+    const url = [item.preview_url, item.audio_url, item.stream_url, item.media?.audio_url, item.metadata?.audio_url, item.audio?.url, ...(Array.isArray(item.media) ? item.media.map(m => m?.audio_url || m?.url) : [])].find(value =>
+      typeof value === 'string' && /^(?:[a-z0-9-]+\.)*suno\.(ai|com)$/i.test(hostOf(value) || ''));
+    if (url) this.previewUrls.set(item.id, url);
+  }
+
+  async preview(id) {
+    if (!validId(id)) throw new SunoError('歌曲编号无效。');
+    const failures = [];
+    const read = async url => {
+      try {
+      const data = await this.bytes(url);
+      const tag = String.fromCharCode(...data.slice(0, 3));
+      if (data.length < 128 || !(String.fromCharCode(...data.slice(4,8)) === 'ftyp' || tag === 'ID3' || (data[0] === 255 && (data[1] & 224) === 224))) {
+        throw new SunoError('试听音频格式不可用。');
+      }
+      return data;
+      } catch (error) {
+        failures.push(String(error.message).match(/HTTP \d{3}/)?.[0] || (error instanceof SunoError ? '媒体格式不支持' : '媒体请求失败'));
+        throw error;
+      }
+    };
+    const cached = this.previewUrls.get(id);
+    if (cached) {
+      try { return await read(cached); } catch { this.previewUrls.delete(id); }
+    }
+    try {
+      const item = await this.mcp.call('audio-retrieve', { id });
+      if (item?.id !== id) throw new Error();
+      this.rememberPreview(item);
+    } catch { throw new SunoError('暂时无法获取试听信息，请检查 Suno 连接后点 ▶ 重试。'); }
+    const url = this.previewUrls.get(id);
+    if (url && url !== cached) {
+      try { return await read(url); } catch { this.previewUrls.delete(id); }
+    }
+    // 只为已经由当前账户查询到的歌曲尝试普通播放器 MP3，不请求正式下载。
+    if (/^[a-f0-9-]{36}$/i.test(id)) {
+      try { return await read(`https://cdn1.suno.ai/${id}.mp3`); } catch { /* 等待音频就绪 */ }
+    }
+    const reason = [...new Set(failures)].join('、') || '歌曲没有返回播放地址';
+    throw new SunoError(`试听未就绪（${reason}），点 ▶ 重试，无需重新生成。`);
   }
 
   async songById(id) {

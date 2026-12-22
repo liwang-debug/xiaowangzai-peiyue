@@ -136,3 +136,49 @@ if (process.env.AX_TEST_LIBRARY_PORT) test('面板与隔离 Rust 后台全流程
   assert.equal(health.tracks,3);
   await workflow(server,[]);
 });
+
+test('单首直接落轨，同一音乐轨续写、重复检测、冲突保护',async()=>{
+ const {ppro,writes,clips}=fixture('',false,10);
+ const current=await premiere.readSequence(ppro);
+ const slot={label:'A1',records:[],id:'B',start:10,end:20};
+ const add=async(path)=>premiere.placeSegments(ppro,0,[{path,seconds:slot.start,end:slot.end}],current,slot);
+ const b=await add('b.wav');
+ slot.records.push({...b.done[0],at:10,until:20,id:'B'});
+ assert.equal(await premiere.checkMusicSlot(ppro,current.sequence,0,slot),true);
+ assert.equal((await premiere.tracks(ppro,current.sequence,{0:slot.records})).length,1);
+ assert.equal((await premiere.tracks(ppro,current.sequence)).length,0);
+ await assert.rejects(add('b.wav'),/已在/);
+ slot.id='C';
+ await assert.rejects(add('c.wav'),/已有配乐/);
+ slot.start=0;slot.end=10;slot.raw=true;
+ await assert.rejects(add('c.mp3'),/MP3/);
+ slot.raw=false;
+ assert.equal((await add('c.wav')).done.length,1);
+ assert.deepEqual(writes,[['b.wav',10,0],['c.wav',0,0]]);
+ clips[0].end=19;
+ await assert.rejects(add('d.wav'),/其他素材/);
+});
+test('候选导入只取所点版本，沿剧情段定位并归档，防双击',async()=>{
+ const src=readFileSync(new URL('../panel.js',import.meta.url),'utf8');
+ const fn=src.slice(src.indexOf('const placementStates='),src.indexOf('function useTake('));
+ for (const segmented of [true,false]){
+ const clips=[{id:'A',part:1,completed:true},{id:'B',part:2,completed:true}];
+ const job={sequence:'ep',duration:60,clips,parts:segmented?[{n:1,start:0,end:24},{n:2,start:24,end:60}]:undefined};
+ const calls=[],at=segmented?24:0;
+ const dep={renderTakes(){},trackSequence:'ep',clock:String,busy:false,job,byId:()=>({value:'0'}),stopSound(){},useTake:c=>calls.push(c.id),currentEpisode:async()=>({id:'ep',duration:60}),
+   trackLabels:new Map([['0','MX 1']]),checkMusicSlot:async()=>false,ppro:{},notice(){},refresh(){},friendly:e=>{throw e;},
+   finalAudio:async id=>{calls.push('get '+id);return {folder:{getEntry:async()=>({nativePath:id+'.mp3'})},name:id,kind:'mp3'}},
+   placeSegments:async(_,idx,list)=>{calls.push(idx,...list);return {done:list,failed:[]}},
+   saveJob(){},focusPlaced:async(_,t)=>calls.push(t),archiveItem:c=>c.id,archivePlaced:async ids=>calls.push(...ids),showTracks(){}};
+ const click=new Function(...Object.keys(dep),fn+';return useAndPlace')(...Object.values(dep));
+ await Promise.all([click(clips[1]),click(clips[0])]);
+ assert.deepEqual(calls,['B','get B',0,{path:'B.mp3',seconds:at,end:60},at,'B']);
+ assert.equal(job.placedMusic[0][0].id,'B');
+ }
+ assert.match(src,/use\.addEventListener\('click', \(\) => useAndPlace\(clip\)/);
+});
+test('歌曲库精简后仍有列表下载和本地导入',()=>{
+ const read=f=>readFileSync(new URL('../'+f,import.meta.url),'utf8');
+ for(const f of ['panel.js','app.html','bundle.json'])assert.doesNotMatch(read(f),/buddy-open|public-open|publicSong\.js|buddy-folder/);
+ assert.match(read('app.html'),/batch-start/);assert.match(read('app.html'),/lib-import-local/);
+});

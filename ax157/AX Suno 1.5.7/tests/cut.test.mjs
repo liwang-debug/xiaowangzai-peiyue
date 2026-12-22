@@ -42,7 +42,7 @@ test('分析带上真实剪辑，剧情点落在切点上', async () => {
   assert.doesNotMatch(asked[0].content, /时间以它为准/);
 });
 
-const good = `Instrumental underscore. ${'Quiet strings hold back under the voices. '.repeat(8)}`;
+const good = `Instrumental underscore. ${'Quiet strings trace a clear rising motif. '.repeat(8)}`;
 test('按音乐 skill 写提示词：每首独立，不合规则带原因重写', async () => {
   const cues = tree.cueRows('00:00.0 开场 — a\n00:38.0 警告 — b\n01:18.0 告别 — c');
   const cut = await premiere.readCut(real());
@@ -59,4 +59,18 @@ test('按音乐 skill 写提示词：每首独立，不合规则带原因重写'
 test('提示词检查', () => {
   assert.equal(suno.flaw(good), '');
   for (const bad of ['short', `${good}中文`, `${good} part 2 of 3`, good.replace('Instrumental', 'A'), good.repeat(9)]) assert.notEqual(suno.flaw(bad), '');
+});
+
+test('提示词剔除对白避让、滤波扫频，保留自然弱奏及配器',async()=>{
+ for(const phrase of ['Leave room for dialogue.','Thin out under the voices.','Duck the music.','Low-pass filter sweep.','Muffled texture.','Roll off the highs.','Darken the top end.'])assert.match(suno.flaw(good+phrase),/混音/);
+ assert.equal(suno.flaw(good+' Sweeping low strings, muted trumpet and soft piano.'),'');
+ let count=0;
+ const result=await suno.writeSunoPrompts({ask:async()=>JSON.stringify({pieces:[{piece:1,prompt:good+(++count===1?' Leave space for dialogue.':'')}]}),duration:40,brief:'test',cues:[{time:0,text:'a'}],marks:{},whole:true});
+ assert.equal(count,2);assert.equal(result[0].prompt,good.trim());
+});
+test('整集、分段、备用草稿都保留清晰音色要求',async()=>{
+ const score=(await import('../lib/score.js')).default;
+ const music='Piano motif. Leave room for dialogue. Low pass filter sweep.';
+ const list=[score.makePrompt(40,'Piano.',music),score.compilePlan(40,{style:music,cues:[{time:0,kind:'build',music}]}).prompt,score.piecePrompts(40,'风格：'+music,[{time:0,text:'a — '+music}],{})[0].prompt];
+ for(const p of list){assert.match(p,/natural highs/);assert.match(p,/Piano/);assert.doesNotMatch(p,/dialogue|low pass/i);}
 });

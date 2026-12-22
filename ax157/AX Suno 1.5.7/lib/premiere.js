@@ -83,7 +83,7 @@ async function exportPreview(ppro, sequence, outputFile, presetFile) {
 }
 
 async function playScore(ppro, path) {
-  if (typeof path !== 'string' || !/\.(wav|mp3)$/i.test(path)) throw new Error('未找到可以试听的音频文件。');
+  if (typeof path !== 'string' || !/\.(wav|mp3|mp4|m4a)$/i.test(path)) throw new Error('未找到可以试听的音频文件。');
   if (!await ppro.SourceMonitor.openFilePath(path)) {
     throw new Error('Premiere 没有打开候选音乐，请检查源监视器。');
   }
@@ -96,7 +96,7 @@ async function trackItems(ppro, track) {
   const { CLIP, TRANSITION } = ppro.Constants.TrackItemType;
   const clips = await track.getTrackItems(CLIP, false);
   const transitions = await track.getTrackItems(TRANSITION, false);
-  return { clips, occupied: Boolean(clips.length || transitions.length) };
+  return { clips, transitions, occupied: Boolean(clips.length || transitions.length) };
 }
 
 async function trackName(track) {
@@ -111,16 +111,16 @@ async function trackName(track) {
 // AX 模板：配乐放 MX 1 → MX 2 → MX 3 → MX，其余空轨排在后面备选
 const mxRank = (name) => ['MX 1', 'MX 2', 'MX 3', 'MX'].indexOf(name.toUpperCase());
 
-async function tracks(ppro, sequence) {
+async function tracks(ppro, sequence, retained = {}) {
   const result = [];
   const count = await sequence.getAudioTrackCount();
   for (let index = 0; index < count; index++) {
     const track = await sequence.getAudioTrack(index);
     const items = await trackItems(ppro, track);
-    if (items.occupied) continue;
+    if (items.occupied && !retained[index]?.length) continue;
     const name = await trackName(track);
     const rank = mxRank(name);
-    result.push({ index, name: name ? `${name}（A${index + 1}）` : `A${index + 1}`, music: rank >= 0, rank: rank >= 0 ? rank : 10 + index });
+    result.push({ index, occupied:items.occupied, name: name ? `${name}（A${index + 1}）` : `A${index + 1}`, music: rank >= 0, rank: rank >= 0 ? rank : 10 + index });
   }
   return result.sort((a, b) => a.rank - b.rank);
 }
@@ -295,7 +295,29 @@ async function placeOnTrack(ppro, index, path, seconds = 0) {
 
 // 按拐点铺多段本地配乐：placements = [{ path, seconds }]。
 // 同一条音轨上顺序做覆盖编辑，后一段进来时前一段会被裁到后一段的起点——这是配乐铺法的正常结果。
-async function placeSegments(ppro, index, placements, expected) {
+// 单首续写只认可本任务记录的素材、轨名和实测首尾。PR 撤销后空位可以重放。
+async function checkMusicSlot(ppro, sequence, index, slot) {
+  if (!Number.isInteger(index) || index<0 || index>=await sequence.getAudioTrackCount()) throw new Error('请重新选择音乐轨。');
+  const track=await sequence.getAudioTrack(index);
+  const name=await trackName(track);
+  if ((name ? name+'（A'+(index+1)+'）' : 'A'+(index+1))!==slot.label) throw new Error('音乐轨已变化，请刷新后重新选择。');
+  const {clips,transitions}=await trackItems(ppro,track);
+  if (transitions.length) throw new Error('目标轨有转场，请选择空轨。');
+  let found=false;
+  for (const clip of clips) {
+    const path=await clipPath(ppro,await clip.getProjectItem());
+    const start=(await clip.getStartTime()).seconds, end=(await clip.getEndTime()).seconds;
+    const known=slot.records.find(r=>path===mediaPath(r.path) && Math.abs(start-r.seconds)<.005 && Math.abs(end-r.end)<.005);
+    if (!known) throw new Error('目标轨有其他素材或片段已被调整，请选择空轨。');
+    if (known.id===slot.id && Math.abs(known.at-slot.start)<.005) {found=true;continue;}
+    if (end>slot.start+.005 && start<slot.end-.005 && Math.abs(known.at-slot.end)>.005 && Math.abs(known.until-slot.start)>.005)
+      throw new Error('这段已有配乐。请先在 PR 撤销原版，或选择其他空轨。');
+    if (slot.raw && start>=slot.end-.005) throw new Error('后面已有配乐，无法安全裁短 MP3。请换用 WAV 或空轨。');
+  }
+  return found;
+}
+
+async function placeSegments(ppro, index, placements, expected, slot) {
   if (!Array.isArray(placements) || !placements.length) throw new Error('没有要放到时间线的音乐。');
   const sorted = [...placements]
     .filter((item) => item && typeof item.path === 'string' && Number.isFinite(item.seconds) && item.seconds >= 0)
@@ -312,6 +334,11 @@ async function placeSegments(ppro, index, placements, expected) {
     return { ...item, end };
   });
   const requireEmpty = async (sequence) => {
+    if (slot) {
+      if (plan.length!==1 || plan[0].seconds!==slot.start || Math.abs(plan[0].end-slot.end)>.005) throw new Error('单首写入范围不符。');
+      if (await checkMusicSlot(ppro,sequence,index,slot)) throw new Error('该版本已在时间线上。');
+      return;
+    }
     const track = await sequence.getAudioTrack(index);
     if ((await trackItems(ppro, track)).occupied) throw new Error('目标音轨已有素材或转场，请刷新后选择空轨。');
   };
@@ -332,6 +359,7 @@ async function placeSegments(ppro, index, placements, expected) {
       const projectItem = await findInBin(ppro, bin, mediaPath(item.path));
       if (!projectItem) throw new Error('素材没进「04 音乐」素材箱');
       const editor = await ppro.SequenceEditor.getEditor(latest.sequence);
+      if (slot) await requireEmpty(latest.sequence);
       const ok = latest.project.executeTransaction((transaction) => {
         transaction.addAction(editor.createOverwriteItemAction(projectItem, ppro.TickTime.createWithSeconds(item.seconds), -1, index));
       }, `放置本地配乐 ${item.seconds.toFixed(1)}s`);
@@ -345,7 +373,7 @@ async function placeSegments(ppro, index, placements, expected) {
         if (!clip || Math.abs((await clip.getStartTime()).seconds - item.seconds) > 0.05) {
           throw new Error('未在目标时间找到配乐，请检查时间线。');
         }
-        return { project: fresh.project, clip, end: (await clip.getEndTime()).seconds };
+        return { project: fresh.project, clip, start:(await clip.getStartTime()).seconds, end: (await clip.getEndTime()).seconds };
       };
       let placed = await readPlaced();
       if (placed.end > item.end + 0.005) {
@@ -358,7 +386,7 @@ async function placeSegments(ppro, index, placements, expected) {
       if (!Number.isFinite(placed.end) || placed.end <= item.seconds || placed.end > item.end + 0.05) {
         throw new Error('音乐已写入但结束时间异常，请检查时间线。');
       }
-      done.push({ path: item.path, seconds: item.seconds, end: placed.end, short: placed.end < item.end - 0.05 });
+      done.push({ path: item.path, seconds:slot ? placed.start : item.seconds, end: placed.end, short: placed.end < item.end - 0.05 });
     } catch (error) {
       failed.push({ path: item.path, seconds: item.seconds, message: error.message });
     }
@@ -418,4 +446,4 @@ async function timelineMusic(ppro) {
   return [...found.values()];
 }
 
-module.exports = { readCut, timelineMark, timelineMusic, readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, binName };
+module.exports = { checkMusicSlot, readCut, timelineMark, timelineMusic, readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, binName };

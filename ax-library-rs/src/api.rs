@@ -10,6 +10,13 @@ use tiny_http::{Header, Method, Request, Response, Server};
 const PAGE: &str = include_str!("ui.html");
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-rust");
 
+// 版本和心跳一起记录，普通请求不能让旧版本重新显示为在线。
+static PANEL: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+fn panel_version(value: &str) -> bool {
+    value.len() <= 20 && value.split('.').count() == 3 &&
+    value.split('.').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub struct App {
     pub store: Arc<Store>,
     pub bridge: Arc<crate::bridge::Bridge>,
@@ -152,9 +159,11 @@ impl App {
             "/moods" => Ok(json!({"ok": true, "moods": moods::MOODS.iter().map(|m| json!({"id": m.id, "label": m.label, "energy": m.energy, "kinds": m.kinds})).collect::<Vec<_>>()})),
             "/logs" => Ok(json!({"ok": true, "lines": *self.store.log.lock().unwrap_or_else(|e| e.into_inner())})),
             "/status" => {
+                let report = PANEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let panel = report.map(|(version, at)| json!({"version":version,"age":at.elapsed().as_secs()}));
                 let last = self.last_client.load(Ordering::Relaxed);
                 Ok(json!({"ok": true, "version": VERSION, "port": self.port, "uptime": self.started.elapsed().as_secs(),
-                          "lastClient": last, "revision": self.store.revision()?, "now": crate::store::now()}))
+                          "panel":panel, "lastClient": last, "revision": self.store.revision()?, "now": crate::store::now()}))
             }
             _ => bad("没有这个接口。"),
         }
@@ -260,6 +269,11 @@ impl App {
         // 只把面板会调的接口算作「面板来访」，浏览器自己要 favicon 之类不算
         let panel_api = matches!(path.as_str(), "/health" | "/stats" | "/tracks" | "/export" | "/scan" | "/tag" | "/track" | "/match" | "/suno" | "/suno/mcp");
         if !from_page && panel_api && method != Method::Options {
+            if path == "/health" && method == Method::Get {
+                if let Some(v) = query_map(&query).get("panelVersion").filter(|v| panel_version(v)) {
+                    *PANEL.lock().unwrap_or_else(|e| e.into_inner()) = Some((v.clone(), Instant::now()));
+                }
+            }
             self.last_client.store(crate::store::now(), Ordering::Relaxed);
         }
         if method == Method::Options {
@@ -332,4 +346,10 @@ pub fn serve(app: Arc<App>) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+#[test]
+fn versions_only() {
+    assert!(panel_version("1.5.30"));
+    for v in ["", "1..2", "x.2.3", "1.2", "1.2.3.4"] { assert!(!panel_version(v)); }
 }

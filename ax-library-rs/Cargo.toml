@@ -1,6 +1,6 @@
 [package]
 name = "ax-library"
-version = "2.6.2"
+version = "2.6.8"
 edition = "2021"
 description = "AX Suno 配乐 本地音乐库后台（Rust 版）"
 
@@ -9,6 +9,8 @@ name = "ax-library"
 path = "src/main.rs"
 
 [dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
 tiny_http = "0.12"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -26,7 +28,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 encoding_rs = "0.8.44"
 quick-xml = "0.43.0"
 pdf-extract = "0.12.1"
-symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
+symphonia = { version = "0.5", default-features = false, features = ["mp3","aac","isomp4"] }
 
 [profile.release]
 opt-level = 3

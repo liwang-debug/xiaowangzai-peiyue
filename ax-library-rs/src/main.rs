@@ -10,6 +10,7 @@ mod script;
 mod speech;
 mod moods;
 mod player;
+mod online;
 mod prompts;
 mod store;
 mod suno;
@@ -44,9 +45,10 @@ fn open_window(port: u16) -> Result<(), String> {
         .with_background_color((14, 15, 19, 255))
         .build(&window)
         .map_err(|e| format!("打不开界面（需要系统自带的 WebView2）：{e}"))?;
+    let mut preview=online::player_window(&event_loop);
     event_loop.run(move |event, _, control_flow| {
         let _keep = &webview;
-        *control_flow = ControlFlow::Wait;
+        preview(control_flow);
         if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
             *control_flow = ControlFlow::Exit;
         }
@@ -75,6 +77,7 @@ fn begin(app: &Arc<api::App>) {
 
 fn main() {
     let headless = std::env::args().any(|a| a == "--headless") || std::env::var("AX_LIBRARY_HEADLESS").as_deref() == Ok("1");
+    if !headless { online::desktop(); }
     let port: u16 = std::env::var("AX_LIBRARY_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(17881);
     let store = Arc::new(store::Store::new());
     let bridge = Arc::new(bridge::Bridge::new(store.clone()));
