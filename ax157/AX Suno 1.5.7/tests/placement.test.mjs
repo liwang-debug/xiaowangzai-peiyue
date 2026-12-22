@@ -182,3 +182,78 @@ test('歌曲库精简后仍有列表下载和本地导入',()=>{
  for(const f of ['panel.js','app.html','bundle.json'])assert.doesNotMatch(read(f),/buddy-open|public-open|publicSong\.js|buddy-folder/);
  assert.match(read('app.html'),/batch-start/);assert.match(read('app.html'),/lib-import-local/);
 });
+
+// 1.5.43：分别模拟提交前、提交后及回读时 UXP 句柄失效。
+const stale=()=>new Error('The script object is no longer valid');
+function recoveryFixture() {
+  const f=fixture();
+  const project=f.ppro.Project.getActiveProject(), sequence=project.getActiveSequence();
+  const slot={label:'A1',id:'A',start:0,end:10,records:[]};
+  const place=()=>premiere.placeSegments(f.ppro,0,[{path:'a.wav',seconds:0,end:10}],{id:'p/s',duration:30},slot);
+  return {...f,project,sequence,place,slot};
+}
+test('导入素材已成功但旧素材箱失效，重找后只导入一次',async()=>{
+  const {project,place,writes,files}=recoveryFixture();
+  const original=project.importFiles;let imports=0;
+  project.importFiles=paths=>{imports++;original(paths);throw stale();};
+  assert.equal((await place()).placed,1);
+  assert.equal(imports,1);assert.equal(files.length,1);assert.equal(writes.length,1);
+});
+test('编辑器失效时重新获取，尚未提交的动作可安全重试',async()=>{
+  const {ppro,place,writes}=recoveryFixture();
+  const get=ppro.SequenceEditor.getEditor;let calls=0;
+  ppro.SequenceEditor.getEditor=()=>++calls===1?{createOverwriteItemAction(){throw stale();}}:get();
+  const result=await place();
+  assert.equal(result.placed,1);assert.equal(calls,2);assert.equal(writes.length,1);
+});
+for (const phase of ['写入后','裁短后','回读时']) test(phase+'句柄失效，不重复写入',async()=>{
+  const {project,place,writes,clips}=recoveryFixture();
+  const tx=project.executeTransaction;let calls=0;
+  project.executeTransaction=cb=>{
+    tx(cb);calls++;
+    if ((phase==='写入后' && calls===1) || (phase==='裁短后' && calls===2)) throw stale();
+    if (phase==='回读时' && calls===1) {
+      const original=clips[0].getProjectItem;
+      clips[0].getProjectItem=()=>{clips[0].getProjectItem=original;throw stale();};
+    }
+    return true;
+  };
+  const result=await place();
+  assert.equal(result.placed,1);assert.equal(calls,2);assert.equal(clips[0].end,10);
+  assert.equal(writes.length,1);
+});
+test('提交结果不明确并且回读为空，禁止盲目重复写入',async()=>{
+  const {project,place}=recoveryFixture();let submits=0;
+  project.executeTransaction=cb=>{cb({addAction(){submits++;}});throw stale();};
+  const result=await place();
+  assert.equal(submits,1);assert.equal(result.placed,0);
+  assert.match(result.failed[0].message,/停止自动重写/);
+});
+for (const change of ['切换序列','轨道占用','轨道改名']) test('重试期间'+change+'立即停止',async()=>{
+  const {ppro,sequence,place,writes}=recoveryFixture();
+  const track=sequence.getAudioTrack();
+  ppro.SequenceEditor.getEditor=()=>{
+    if(change==='切换序列')sequence.guid='other';
+    if(change==='轨道占用')track.getTrackItems=type=>type==='transition'?[{}]:[];
+    if(change==='轨道改名')track.name='DX';
+    throw stale();
+  };
+  const result=await place();
+  assert.equal(result.placed,0);assert.equal(writes.length,0);
+  assert.match(result.failed[0].message,/序列已变化|转场|音乐轨已变化/);
+});
+test('持续失效限制重试次数，锁轨错误不重试',async()=>{
+  for (const invalid of [true,false]){
+    const {project,place,writes}=recoveryFixture();let calls=0;
+    project.executeTransaction=()=>{calls++;if(invalid)throw stale();return false;};
+    const result=await place();
+    assert.equal(result.placed,0);assert.equal(writes.length,0);
+    assert.equal(calls,invalid?3:1);
+  }
+});
+test('同一音源不同起点分别定位裁短',async()=>{
+  const {ppro,clips}=fixture();
+  const result=await premiere.placeSegments(ppro,0,[{path:'a.wav',seconds:0},{path:'a.wav',seconds:10}]);
+  assert.equal(result.placed,2);
+  assert.deepEqual(clips.map(c=>c.end),[10,30]);
+});

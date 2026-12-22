@@ -1,0 +1,3056 @@
+// AX Suno 配乐：Premiere 原生 UXP 面板。不需要 Node、启动窗口或连接码。
+const ppro = require('premierepro');
+const { entrypoints, host, shell, storage } = require('uxp');
+const { Suno } = require('./lib/suno.js');
+const { hostOf } = require('./lib/util.js');
+const { conformWav, inspectWav, wavePeaks } = require('./lib/wav.js');
+const { PublicSong, publicSongUrls } = require('./lib/publicSong.js');
+const publicSong = new PublicSong({ fetch });
+const { Bridge } = require('./lib/bridge.js');
+const bridge = new Bridge({ fetch });
+const { Batch, MAX_BATCH, parseIds, fileName } = require('./lib/batch.js');
+const { clock, makePrompt, piecePrompts, srtTimes } = require('./lib/score.js');
+const { bridgeEstimate, bridgeEstimateText } = require('./lib/estimate.js');
+const { analyzeEpisode, srtLines } = require('./lib/analyze.js');
+const { fitSpeech } = require('./lib/speech.js');
+const { writeSunoPrompts } = require('./lib/sunoPrompt.js');
+const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
+const { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines } = require('./lib/tree.js');
+const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, putScore, importToEpisode, placeOnTrack, placeSegments } = require('./lib/premiere.js');
+const {
+  MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
+  parseCues, cueFromPlan, matchCues, serialize, deserialize, libraryStats,
+  tag: tagText, KIND_LABEL, scriptSegments, analyzeScript, musicCues, tagCounts, songFit, pickSongs,
+} = require('./lib/localLibrary.js');
+const { LibraryClient, DEFAULT_BASE } = require('./lib/libraryClient.js');
+const Hot = require('./lib/hot.js');
+
+const fs = storage.localFileSystem;
+const binary = storage.formats.binary;
+const byId = (id) => document.getElementById(id);
+// Premiere 里空的文字框读出来是 null（浏览器里是空文字），读文字一律走这里
+const textOf = (id) => byId(id).value ?? '';
+const canDragToTimeline = Number.parseInt(host?.version, 10) >= 27;
+
+const suno = new Suno({ fetch: (...args) => fetch(...args), backend: () => libraryServer });
+// ---------- 状态 ----------
+let episode;
+let job;            // { key, sequence, duration, prompt, clips: [{id,title,duration,completed,failed}] }
+let dialogue = [];
+let srtText = '';   // 原始 SRT，给剧情分析用
+let autoSrt = false; // srtText 是从 ScriptSync 来的，不是手动载入的
+let speech;          // ScriptSync 的结果 { inner, extra }
+let busy = false;
+let view = 'score';
+let lastView = view;
+let confirmed = '';     // 上一次点「生成」时确认的内容
+let confirmTimer;
+let trackLabels = new Map();
+let pollTimer;
+
+function showView(next) {
+  view = next;
+  if (next !== 'settings') lastView = next;
+  for (const name of ['score', 'results', 'batch', 'local', 'settings']) {
+    byId('page-' + name).style.display = name === next ? 'block' : 'none';
+    if (name !== 'settings') byId('view-' + name).className = name === next ? 'tab active' : 'tab';
+  }
+  // 设置页打开时按钮变成「完成」并高亮，再点回到上一个标签页
+  byId('view-settings').textContent = next === 'settings' ? '完成' : '设置';
+  byId('view-settings').className = next === 'settings' ? 'quiet active' : 'quiet';
+  byId('season').style.display = ['score', 'local'].includes(next) ? 'block' : 'none';
+  byId('workspace').scrollTop = 0;
+}
+
+function notice(message, error = false) {
+  byId('notice').className = error ? 'notice error' : 'notice';
+  byId('notice').textContent = message;
+}
+
+function setOptions(select, options, placeholder) {
+  const selected = select.value;
+  while (select.firstChild) select.removeChild(select.firstChild);
+  if (!options.length) options = [{ value: '', label: placeholder }];
+  for (const option of options) {
+    const element = document.createElement('option');
+    element.value = option.value;
+    element.textContent = option.label;
+    select.appendChild(element);
+  }
+  const value = options.some((option) => option.value === selected) ? selected : options[0].value;
+  select.setAttribute('value', value);
+  if (select.value !== value) select.value = value;
+}
+
+function friendly(error) {
+  const message = error?.message ?? String(error);
+  if (/no longer valid/i.test(message)) return 'Premiere 里的工程对象刚被改动过、已失效。请点右上「刷新」再试一次；已下载的文件不会丢。';
+  return message;
+}
+
+function on(id, callback) {
+  const button = byId(id);
+  button.addEventListener('click', async () => {
+    if (busy) return;
+    busy = true;
+    // 处理中：被点的按钮高亮，其它按钮整体变暗，避免以为没点上
+    const before = button.className;
+    button.className = `${before} working`;
+    document.body.className = 'busy';
+    // 刷新也放进 try：界面哪里出错都不能让按钮从此点不动
+    try { refresh(); await callback(); } catch (error) { notice(friendly(error), true); } finally {
+      busy = false;
+      if (button.className === `${before} working`) button.className = before;
+      document.body.className = '';
+      keepEpisode();
+      refresh();
+    }
+  });
+}
+
+// Suno 在曲库后台登录
+let sunoOnline = false;
+const connectHint = () => (sunoOnline ? '还没登录 Suno。点「去后台登录」，登录后面板会自动连上。'
+  : '曲库后台没打开（或版本太旧）。先打开「AX曲库后台」，在「Suno 桥接」页登录 Suno。');
+let connectedNow = false;
+
+async function showConnection() {
+  const { connected, online } = await suno.auth.status();
+  sunoOnline = online;
+  // 后台重新登录或换了账号，旧的会话不能接着用
+  if (connected !== connectedNow) suno.mcp.reset();
+  connectedNow = connected;
+  byId('connection').textContent = `Suno ${connected ? '已连接' : '未连接'}`;
+  byId('connection').className = connected ? 'connection connected' : 'connection';
+  return connected;
+}
+
+// ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
+const hotFolderKey = 'ax-hot-folder';
+let hotReady;   // 检查到的新版本：再点一次才安装
+
+function showBundle() {
+  const b = globalThis.__bundle;
+  if (!b) return;
+  byId('app-ver').textContent = `v${b.version}`;
+  byId('app-ver').title = `插件版本 ${b.version}（${b.source === 'hot' ? '热更新' : '安装包'}）`;
+  byId('hot-status').textContent = `当前 ${b.version}（${b.source === 'hot' ? '热更新' : '安装包自带'}）。把 AX-Suno-Premiere-版本号-hot.zip 放进更新文件夹，点下面按钮就能升级，不用关 PR。`;
+  if (b.note) notice(b.note, true);
+}
+
+async function hotSourceFolder(pickNew) {
+  const token = localStorage.getItem(hotFolderKey);
+  if (token && !pickNew) {
+    try { const folder = await fs.getEntryForPersistentToken(token); if (folder && folder.isFolder) return folder; } catch { /* 文件夹被移动后重新选择即可 */ }
+  }
+  notice('选放热更新包（*-hot.zip）的文件夹，只用选一次。');
+  const folder = await fs.getFolder();
+  if (!folder) return null;
+  try { localStorage.setItem(hotFolderKey, await fs.createPersistentToken(folder)); } catch { /* 本次仍可用 */ }
+  return folder;
+}
+
+async function hotList(folder) {
+  byId('hot-folder-name').textContent = `更新文件夹：${folder.nativePath}`;
+  return Hot.pickLatest((await folder.getEntries()).filter((entry) => entry.isFile).map((entry) => entry.name));
+}
+
+async function removeTree(entry) {
+  if (entry.isFolder) for (const child of await entry.getEntries()) await removeTree(child);
+  await entry.delete();
+}
+
+async function installHot(files) {
+  const data = await fs.getDataFolder();
+  const entries = await data.getEntries();
+  const old = entries.find((entry) => entry.name === 'hot');
+  if (old) await removeTree(old);
+  const broken = entries.find((entry) => entry.name === 'hot-broken.json');
+  if (broken) await broken.delete();
+  const hot = await data.createFolder('hot');
+  const manifest = files.find((file) => file.name === 'bundle.json');
+  const put = async (file) => {
+    const out = await hot.createFile(Hot.flatName(file.name), { overwrite: true });
+    await out.write(file.data.buffer, { format: storage.formats.binary });
+  };
+  for (const file of files) if (file !== manifest) await put(file);
+  await put(manifest);   // 清单最后写：中途断掉的话启动时读不到清单，会自动用安装包自带的版本
+}
+
+async function checkHotUpdate(pickNew) {
+  const b = globalThis.__bundle;
+  if (!b || !b.shell) throw new Error('现在装的是旧安装包，不支持热更新。请关 PR，用 Install-Windows.cmd 装一次 1.5.7 及以后的安装包。');
+  let folder = await hotSourceFolder(pickNew);
+  if (!folder) return;
+  let list = await hotList(folder);
+  if (!list.length && !pickNew) {
+    notice(`「${folder.nativePath}」里没有 *-hot.zip，换一个更新文件夹。`);
+    folder = await hotSourceFolder(true);
+    if (!folder) return;
+    list = await hotList(folder);
+  }
+  if (!list.length) throw new Error(`「${folder.nativePath}」里没有 *-hot.zip。`);
+  const top = list[0];
+  if (Hot.compare(top.version, b.version) <= 0) {
+    hotReady = undefined;
+    byId('hot-check').textContent = '检查热更新';
+    notice(`已经是最新：当前 ${b.version}，更新文件夹里最高 ${top.version}。`);
+    return;
+  }
+  const entry = await folder.getEntry(top.name);
+  const pack = Hot.checkBundle(Hot.readZip(await entry.read({ format: storage.formats.binary })), b.shell);
+  if (pack.manifest.version !== top.version) throw new Error(`${top.name} 里的版本是 ${pack.manifest.version}，和文件名对不上，请重新打包。`);
+  if (pack.needsShell) throw new Error(`${top.version} 改了插件外壳，不能热更新。请关掉 PR，用 ${top.version} 的安装包（Install-Windows.cmd）重装。`);
+  if (!hotReady || hotReady.version !== top.version) {
+    hotReady = { version: top.version, files: pack.files, name: top.name };
+    byId('hot-check').textContent = `更新到 ${top.version} 并重新加载`;
+    notice(`找到 ${top.version}（当前 ${b.version}）。再点一次「更新到 ${top.version}」安装，面板会重新加载，不用关 PR。`);
+    return;
+  }
+  await installHot(hotReady.files);
+  notice(`已更新到 ${top.version}，正在重新加载面板…`);
+  setTimeout(() => {
+    try { location.reload(); } catch { notice(`已装好 ${top.version}。面板没能自动重新加载：关掉面板再打开，或下次启动 PR 时生效。`); }
+  }, 300);
+}
+
+// ---------- 文件 ----------
+async function selectMusicFolder() {
+  const folder = await fs.getFolder();
+  if (!folder) return null;
+  batchFolder = folder;
+  try { localStorage.setItem(folderPreference, await fs.createPersistentToken(folder)); } catch { /* 本次仍可用 */ }
+  showFolderName(folder);
+  return folder;
+}
+// 保存位置同时显示在歌曲库和 MusicBuddy 卡片上
+function showFolderName(folder) {
+  byId('batch-folder-name').textContent = folder.nativePath;
+  byId('buddy-folder').textContent = `保存位置：${folder.nativePath}`;
+}
+async function musicFolder() {
+  return batchFolder ?? await selectMusicFolder();
+}
+async function restoreCachedMusic(folder, name, cache, cacheName = name) {
+  let bytes;
+  try {
+    const data = await fs.getDataFolder();
+    bytes = await readBytes(await data.getEntry(cache), cacheName);
+  } catch { return null; }
+  return bytes.length ? writeBytes(folder, name, bytes) : null;
+}
+async function exists(folder, name) {
+  try { await folder.getEntry(name); return true; } catch { return false; }
+}
+async function writeBytes(folder, name, bytes) {
+  const file = await folder.createFile(name, { overwrite: true });
+  await file.write(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), { format: binary });
+  return file.nativePath;
+}
+async function readBytes(folder, name) {
+  const file = await folder.getEntry(name);
+  return new Uint8Array(await file.read({ format: binary }));
+}
+
+// ---------- 序列与任务 ----------
+const jobKey = (sequence) => `ax-suno-job:${sequence}`;
+const saveJob = () => { try { if (job) localStorage.setItem(jobKey(job.sequence), JSON.stringify(job)); } catch { /* 只影响恢复 */ } };
+
+function refresh() {
+  const descriptions = { generating: `Suno 正在生成…`, ready: '候选音乐已完成', error: '任务出错', library: '用歌曲库的歌，还没有生成新的' };
+  const ready = (job?.clips ?? []).filter((clip) => clip.completed);
+  const picks = partPicks();
+  byId('job-status').textContent = job ? `${descriptions[job.status] ?? job.status}${job.message ? ` · ${job.message}` : ''}` : '暂无生成任务';
+  byId('preview').disabled = busy || !ready.length;
+  byId('import').disabled = busy || !ready.length || !byId('track').value || picks.some((pick) => !pick.clip);
+  byId('import').textContent = picks.length ? `${picks.length} 首按时间放到时间线` : '处理并添加到时间线';
+  byId('part-picks').textContent = picks.length
+    ? `将放入：${picks.map(({ part, clip, version: at }) => `第 ${part.n} 首 ${clip?.lib ? `「${clip.title}」` : at ? `版本 ${at}` : '生成中'}（${clock(part.start)} 起）`).join('，')}。点「用这版」换版本。` : '';
+  byId('generate').disabled = busy || job?.status === 'generating';
+  // 标签上直接看到候选进度，不用切过去
+  byId('view-results').textContent = job?.status === 'generating' ? '候选落轨 …' : ready.length ? `候选落轨 · ${ready.length}` : '候选落轨';
+  renderTakes();
+  renderPieces();
+  renderShelf();
+  renderTree();
+}
+
+async function showTracks() {
+  const choices = await tracks(ppro, (await readSequence(ppro)).sequence); // 每次重新取，编辑后旧序列对象会失效
+  trackLabels = new Map(choices.map((track) => [String(track.index), track.name]));
+  const options = choices.map((track) => ({ value: String(track.index), label: track.name }));
+  setOptions(byId('track'), options, '没有空音轨，请在 PR 加一条');
+  if (byId('local-track')) setOptions(byId('local-track'), options, '没有空音轨，请在 PR 加一条');
+}
+
+const SRT_HINT = '载入对白 SRT 后，时间更准，落轨时对白处自动压低配乐。';
+const SEASON_HINT = '载入整部剧本（Word / PDF / Final Draft / 文本），自动拆成每一集。切换时间线时按名字跳到对应的集。';
+// 画面长度变了：超出画面的那几首并到最后一首里，已生成的歌都还在候选
+function fitJob(duration) {
+  if (Math.abs(job.duration - duration) <= 0.005) return;
+  job.duration = duration;
+  if (!job.parts) return;
+  const parts = job.parts.filter((part, i) => !i || part.start < duration - 1);
+  const last = parts[parts.length - 1];
+  for (const gone of job.parts.slice(parts.length)) {
+    if (gone.ids) last.ids = [...(last.ids ?? []), ...gone.ids];
+    for (const clip of job.clips) if (clip.part === gone.n) clip.part = last.n;
+    if (job.picks) delete job.picks[gone.n];
+  }
+  for (const part of parts) part.end = Math.min(part.end, duration);
+  last.end = duration;
+  job.parts = parts;
+}
+// 只修剪了几秒：最后一首跟着画面收，不用重写提示词
+function fitPieces(duration) {
+  const last = pieces[pieces.length - 1];
+  if (!last || Math.abs(last.end - duration) > 10 || duration - last.start < 15) return;
+  pieces = pieces.map((piece) => (piece === last ? { ...piece, end: duration } : piece));
+}
+// 用 ScriptSync 听出来的台词时间。手动载入过 SRT 就以 SRT 为准，只取镜头内的画面切换点
+async function loadSpeech() {
+  const owner = episode;
+  if (!owner?.path) return;
+  const data = await libraryServer.speech(owner.path, owner.guid);
+  const cut = data?.found ? await readCut(ppro).catch(() => undefined) : undefined;
+  if (episode?.id !== owner.id) return;
+  const found = fitSpeech(data, cut, owner.duration);
+  speech = found.state === 'ready' ? found : undefined;
+  if (srtText && !autoSrt) return;
+  autoSrt = Boolean(speech);
+  srtText = speech?.srt ?? '';
+  try { dialogue = srtText ? srtTimes(srtText, owner.duration) : []; } catch { dialogue = []; }
+  byId('subtitles').textContent = speech ? `已用 ScriptSync 听到的台词时间：${speech.count} 条，不用再载入 SRT。`
+    : found.state === 'stale' ? 'ScriptSync 的记录和现在的剪辑对不上：在 ScriptSync 里点一次「同步」，再回来点「刷新」。' : SRT_HINT;
+}
+
+async function syncSequence() {
+  const current = await readSequence(ppro);
+  if (!episode || current.id !== episode.id || Math.abs(current.duration - episode.duration) > 0.005) {
+    if (episode) resetLocalAnalysis();
+    if (current.id === episode?.id) {
+      // 同一条时间线只是剪长剪短了：字幕留着，按新长度重算
+      try { dialogue = srtText ? srtTimes(srtText, current.duration) : []; } catch { dialogue = []; }
+    } else {
+      dialogue = [];
+      srtText = '';
+      autoSrt = false;
+      byId('subtitles').textContent = SRT_HINT;
+    }
+    try { job = JSON.parse(localStorage.getItem(jobKey(current.id)) || 'null') ?? undefined; } catch { job = undefined; }
+    // 已去掉的平台留下的旧任务不接着用；剪辑长度变了，生成过的歌留着
+    if (job?.provider) job = undefined;
+    if (job) fitJob(current.duration);
+    if (current.id === episode?.id) fitPieces(current.duration);
+  }
+  episode = current;
+  byId('sequence').textContent = `${episode.name} · ${clock(episode.duration)} / ${episode.duration.toFixed(2)} 秒${episode.whole - episode.duration > 1 ? `（按画面算，序列总长 ${clock(episode.whole)}）` : ''}`;
+  await followSeason(current);
+  await loadSpeech();
+  await showTracks();
+  refresh();
+  if (job?.status === 'generating') schedulePoll();
+  return current;
+}
+
+async function currentEpisode() {
+  if (!episode) return syncSequence();
+  const current = await readSequence(ppro);
+  if (current.id !== episode.id) throw new Error('当前序列已变化，请先点「刷新」。');
+  if (Math.abs(current.duration - episode.duration) > 0.005) return syncSequence();   // 剪辑长度变了，自动跟上
+  return current;
+}
+
+// 生成完自动进候选。中途断网、登录过期不停下，隔一会儿自己接着查（只查询，不扣积分）
+function schedulePoll(failures = 0) {
+  clearTimeout(pollTimer);
+  if (!job || job.status !== 'generating') return;
+  const active = job;
+  pollTimer = setTimeout(async () => {
+    try {
+      // 一集三首时分开等，先好的先进候选
+      const groups = active.parts ? active.parts.filter((part) => part.ids).map((part) => part.ids) : [active.clips.filter((clip) => !clip.lib).map((clip) => clip.id)];
+      const open = groups.filter((ids) => active.clips.some((clip) => ids.includes(clip.id) && !clip.completed && !clip.failed));
+      const waits = await Promise.allSettled(open.map(async (ids) => {
+        const clips = await suno.wait(ids);
+        if (job !== active) return;
+        active.clips = active.clips.map((clip) => ({ ...clip, ...(clips.find((item) => item.id === clip.id) ?? {}) }));
+        saveJob();
+        refresh();
+      }));
+      if (job !== active) return;
+      const broken = waits.find((item) => item.status === 'rejected');
+      if (broken) throw broken.reason;
+      if (active.clips.every((clip) => clip.completed || clip.failed)) {
+        active.status = active.clips.some((clip) => clip.completed && !clip.lib) ? 'ready' : 'error';
+        active.message = active.status === 'error' ? 'Suno 未生成可用版本。' : undefined;
+        notice(active.status === 'ready' ? '候选音乐已完成，可以试听。' : 'Suno 未生成可用版本。', active.status !== 'ready');
+      }
+      saveJob();
+      refresh();
+      schedulePoll();
+    } catch (error) {
+      if (job !== active) return;
+      if (!failures) notice(`${error.message} 会自动重试，恢复后歌曲照样进候选落轨。`, true);
+      schedulePoll(failures + 1);
+    }
+  }, failures ? Math.min(30000, 3000 * failures) : 2000);
+}
+
+// ---------- 配乐方案 ----------
+on('read-sequence', async () => { await syncSequence(); notice(byId('track').value ? '已读取序列和空音轨。' : '已读取序列，请在 PR 里加一条空的 MX 轨再刷新。'); });
+
+// ---------- 全集剧本：拆成每集一段，切换时间线时按名字跳集，每集的方案分开存 ----------
+let season;            // { project, file, current, seqs: { 序列 id: 集号 }, episodes: [{ key, title, text, brief, cues, prompt, marks, srt… }], books }
+let followedSeq = '';  // 上次按时间线跳集时的序列
+let seasonOpen = false;
+const seasonTimers = new Map();
+const chosen = () => season?.episodes.find((item) => item.key === season.current);
+const hasEpisode = (key) => Boolean(key) && Boolean(season?.episodes.some((item) => item.key === key));
+const seasonFile = (project) => `season-${project.replace(/[^\w-]/g, '')}.json`;
+const projectOf = (id) => id.split('/')[0];
+
+function saveSeason() {
+  const kept = season;
+  if (!kept?.project) return;
+  clearTimeout(seasonTimers.get(kept.project));
+  seasonTimers.set(kept.project, setTimeout(async () => {
+    try {
+      const data = await fs.getDataFolder();
+      const file = await data.createFile(seasonFile(kept.project), { overwrite: true });
+      await file.write(JSON.stringify(kept), { format: storage.formats.utf8 });
+    } catch (error) { notice(`这一集的方案没存上：${friendly(error)}`, true); }
+  }, 600));
+}
+
+// 把界面上的内容记回当前这一集
+function keepEpisode() {
+  const item = chosen();
+  if (!item) return;
+  const text = textOf('synopsis');
+  const next = { brief: textOf('brief'), cues: textOf('cues'), prompt: textOf('prompt'), marks: cueMarks, pieces };
+  if (text !== item.text) Object.assign(next, { source: item.source ?? item.text, text, stale: Boolean(item.cues || item.prompt) });
+  if (Object.keys(next).every((key) => item[key] === next[key])) return;
+  Object.assign(item, next);
+  saveSeason();
+  renderSeason();
+}
+
+function clearPlan() {
+  for (const id of ['brief', 'cues', 'prompt']) byId(id).value = '';
+  cueMarks = {};
+  usePieces([]);
+}
+
+function renderSeason() {
+  const item = chosen();
+  byId('season-title').textContent = item ? item.title : '全集剧本';
+  byId('season-load').textContent = season ? '换剧本' : '载入剧本';
+  byId('season-nav').style.display = season ? 'flex' : 'none';
+  const list = byId('season-list');
+  list.textContent = '';
+  if (!season) {
+    byId('season-info').textContent = SEASON_HINT;
+    list.style.display = 'none';
+    return;
+  }
+  const done = season.episodes.filter((entry) => entry.cues).length;
+  const named = episode ? episodeOfName(episode.name) : '';
+  byId('season-info').textContent = `${season.file} · ${season.episodes.length} 集，已分析 ${done} 集`
+    + (item && named && named !== item.key ? `。注意：当前时间线是第 ${named} 集` : '')
+    + (item?.stale ? '。这一集剧本改过，建议重新分析' : '');
+  const open = seasonOpen || !item;
+  byId('season-pick').textContent = open && item ? '收起' : '选择集数';
+  list.style.display = open ? 'flex' : 'none';
+  if (!open) return;
+  for (const entry of season.episodes) {
+    const button = document.createElement('button');
+    button.className = `episode${entry.stale ? ' stale' : entry.cues ? ' done' : ''}${entry === item ? ' on' : ''}`;
+    button.textContent = `第 ${entry.key} 集${entry.stale ? ' 改过' : entry.cues ? ' ✓' : ''}`;
+    button.title = entry.title;
+    button.addEventListener('click', () => {
+      if (busy) return;
+      seasonOpen = false;
+      pickEpisode(entry.key);
+    });
+    list.append(button);
+  }
+}
+
+function pickEpisode(key) {
+  if (!hasEpisode(key)) return;
+  const first = !season.current;
+  keepEpisode();
+  season.current = key;
+  const item = chosen();
+  // 剧本被清空过的集，切回来时用载入时的原文补上
+  if (!item.text && item.source) Object.assign(item, { text: item.source, source: undefined, stale: false });
+  // 第一次选集时，界面上已经写好的方案归到这一集，不清掉
+  if (!first || item.cues || item.brief || item.prompt) {
+    for (const id of ['brief', 'cues', 'prompt']) byId(id).value = item[id] ?? '';
+    cueMarks = item.marks ?? {};
+    usePieces(item.pieces);
+  }
+  pickedCue = null;
+  pickedRow = null;
+  editingScript = false;
+  showScript(item.text);
+  if (item.srt && episode?.id === item.srtOf) {
+    srtText = item.srt;
+    autoSrt = false;
+    dialogue = srtTimes(item.srt, episode.duration);
+    byId('subtitles').textContent = `已读 ${item.srtName}：${dialogue.length} 段对白`;
+  } else if (!first) {
+    srtText = '';
+    autoSrt = false;
+    dialogue = [];
+    byId('subtitles').textContent = SRT_HINT;
+    void loadSpeech();
+  }
+  saveSeason();
+  renderSeason();
+  refresh();
+}
+
+// 「配乐方案」和「本地库」两页用同一份本集剧本
+function showScript(text) {
+  byId('synopsis').value = text;
+  if (textOf('local-script') === text) return;
+  byId('local-script').value = text;
+  resetLocalAnalysis();
+}
+
+// 时间线换了就跳到对应的集：以前分析过的认得，没分析过的看名字；都对不上就不动
+async function followSeason(current) {
+  const project = projectOf(current.id);
+  if (season?.project !== project) {
+    let stored;
+    try {
+      const data = await fs.getDataFolder();
+      stored = JSON.parse(await (await data.getEntry(seasonFile(project))).read({ format: storage.formats.utf8 }));
+    } catch { /* 这个工程还没载入过剧本 */ }
+    if (!stored?.episodes) stored = undefined;
+    followedSeq = '';
+    if (season && !season.project) {
+      // 没打开序列时先载入的剧本，归到第一个打开的工程
+      season.project = project;
+      if (stored) season.books = { ...stored.books, [stored.file]: { episodes: stored.episodes, seqs: stored.seqs }, ...season.books };
+      saveSeason();
+    } else {
+      keepEpisode();
+      if (chosen()) { clearPlan(); showScript(''); }
+      season = stored;
+      if (season) { const key = season.current; season.current = ''; pickEpisode(key); }
+    }
+  }
+  if (season && followedSeq !== current.id) {
+    followedSeq = current.id;
+    const key = season.seqs[current.id] || episodeOfName(current.name);
+    if (hasEpisode(key)) pickEpisode(key);
+  }
+  renderSeason();
+}
+
+// 文字里有两集以上就当整部剧本用，返回 true
+function useSeason(text, file) {
+  const fresh = splitSeason(text);
+  if (fresh.length < 2) return false;
+  const old = season;
+  if (chosen()) { byId('synopsis').value = chosen().text; keepEpisode(); clearPlan(); }
+  const books = { ...old?.books };
+  // 同一部剧的新版本接着用原来的分析；别的剧另存，换回来还在
+  const same = old && (old.file === file || sameShow(old.episodes, fresh));
+  if (old && !same) books[old.file] = { episodes: old.episodes, seqs: old.seqs };
+  const base = same ? old : books[file] && sameShow(books[file].episodes, fresh) ? books[file] : undefined;
+  if (base) delete books[file];
+  season = {
+    project: episode ? projectOf(episode.id) : '', file, current: '',
+    seqs: { ...base?.seqs }, episodes: carryOver(base?.episodes, fresh), books,
+  };
+  const target = [same && old.current, episode && season.seqs[episode.id], episode && episodeOfName(episode.name)].find(hasEpisode);
+  if (target) pickEpisode(target); else { showScript(''); saveSeason(); renderSeason(); refresh(); }
+  notice(`剧本拆成 ${season.episodes.length} 集。${target ? `已选「${chosen().title}」，点「分析本集」就行。` : '选一集开始。'}`);
+  return true;
+}
+
+on('season-load', async () => {
+  const file = await fs.getFileForOpening({ types: ['docx', 'pdf', 'fdx', 'txt', 'md'] });
+  if (!file) return;
+  notice('正在读剧本…');
+  let reply;
+  try { reply = await libraryServer.readScript(file.nativePath); } catch (error) {
+    if (!(await libraryServer.health())) throw new Error('读剧本要用曲库后台，请先打开 AX曲库后台。');
+    throw error;
+  }
+  if (useSeason(reply.text, file.name)) return;
+  if (season) throw new Error('没找到分集标题（第1集、EP01、EPISODE 1），剧本没有换。');
+  showScript(reply.text.trim());
+  notice('没找到分集标题（第1集、EP01、EPISODE 1），已整篇当作本集剧本。');
+});
+on('season-pick', async () => { seasonOpen = !seasonOpen; renderSeason(); });
+const stepEpisode = (step) => async () => {
+  const at = season.episodes.findIndex((entry) => entry.key === season.current);
+  const next = season.episodes[at < 0 ? 0 : at + step];
+  if (next) pickEpisode(next.key); else notice(step > 0 ? '已经是最后一集。' : '已经是第一集。');
+};
+on('season-prev', stepEpisode(-1));
+on('season-next', stepEpisode(1));
+
+// 载入过剧本后，每 3 秒看一眼当前时间线；只有认得是哪一集才跟过去
+setInterval(async () => {
+  if (!season || busy || !episode) return;
+  try {
+    const current = await readSequence(ppro);
+    if (busy || current.id === episode.id || projectOf(current.id) !== season.project) return;
+    const key = season.seqs[current.id] || episodeOfName(current.name);
+    if (!hasEpisode(key)) return;
+    await syncSequence();
+    notice(`时间线「${current.name}」是第 ${key} 集，已切过去。`);
+  } catch { /* 没有打开序列 */ }
+}, 3000);
+
+// ---------- 左右对照图：左边剧本，右边剧情点 ----------
+let cueMarks = {};     // 剧情点文字 → { line, kind }
+let pickedCue = null;  // 选中的剧情点（「剧情点」文字的行号）
+let pickedRow = null;  // 选中的剧本行
+let editingScript = false;
+let treeSeen = '';
+
+function treeRows() {
+  const rows = scriptRows(textOf('synopsis'));
+  if (rows.length || !srtText || !episode) return rows;
+  return srtLines(srtText, episode.duration).map((line) => ({ type: 'talk', who: stamp(line.start), text: line.text, start: line.start }));
+}
+
+function part(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// 文字框跟着内容变高，不把字藏在滚动条里。剧本太长，最高到 max
+const GROWING = [['brief', 72], ['cues', 72], ['prompt', 116], ['piece-1', 100], ['piece-2', 100], ['piece-3', 100], ['synopsis', 130, 520], ['local-script', 130, 520]];
+const fitted = new Map();
+function fitText(node, min, max = Infinity) {
+  const width = node.offsetWidth;
+  if (!width) return;   // 所在的页没显示，量不到宽度
+  const key = `${width}|${node.value}`;
+  if (fitted.get(node.id) === key) return;
+  if (node.id) fitted.set(node.id, key);
+  // 40：左右边距加滚动条；多留一行，字体有出入时也不裁字
+  node.style.height = `${Math.min(max, Math.max(min, (textLines(node.value, width - 40, 13) + 1) * 20 + 16))}px`;
+}
+// Premiere 里的多行输入框不跟着设的高度变，字会被截掉。所以平时用普通文字块显示全文，点一下才换成输入框
+const FULL_TEXT = ['brief', 'cues', 'prompt', 'piece-1', 'piece-2', 'piece-3'];
+let typing = '';   // 正在改的框
+function showFull(id) {
+  const node = byId(id);
+  let full = byId(`${id}-full`);
+  if (!full) {
+    full = part('div', 'full-text');
+    full.id = `${id}-full`;
+    full.title = '点一下修改';
+    full.addEventListener('click', () => {
+      typing = id;
+      showFull(id);
+      fitTexts();
+      try { node.focus(); } catch { /* 再点一下也能输入 */ }
+    });
+    node.parentNode.insertBefore(full, node);
+  }
+  const text = node.value ?? '';
+  const open = typing === id || !text.trim();   // 空的直接给输入框，能看到提示
+  if (!open && full.shown !== text) {
+    full.shown = text;
+    while (full.firstChild) full.removeChild(full.firstChild);
+    for (const line of text.split('\n')) full.append(part('div', 'full-line', line || ' '));
+  }
+  const want = open ? 'none' : 'block';
+  if (full.style.display !== want) full.style.display = want;
+  if (node.style.display !== (open ? 'block' : 'none')) node.style.display = open ? 'block' : 'none';
+}
+for (const id of FULL_TEXT) {
+  byId(id).addEventListener('focus', () => { typing = id; });
+  byId(id).addEventListener('blur', () => { if (typing === id) { typing = ''; showFull(id); } });
+}
+// 有的版本不发 blur：点了别处也算改完
+document.addEventListener('click', (event) => {
+  if (!typing || event.target === byId(typing) || byId(`${typing}-full`)?.contains(event.target)) return;
+  const id = typing;
+  typing = '';
+  showFull(id);
+});
+function fitTexts() {
+  for (const [id, min, max] of GROWING) fitText(byId(id), min, max);
+  for (const id of FULL_TEXT) showFull(id);
+}
+setInterval(fitTexts, 800);   // 面板拉宽拉窄、程序写入文字都会跟上
+
+function renderTree() {
+  fitTexts();
+  const seen = JSON.stringify([textOf('synopsis'), textOf('cues'), srtText, cueMarks, pickedCue, pickedRow, editingScript, episode?.id, episode?.duration]);
+  if (seen === treeSeen) return;
+  treeSeen = seen;
+  const rows = treeRows();
+  const show = rows.length > 0 && !editingScript;
+  const box = byId('tree');
+  byId('synopsis-field').style.display = show ? 'none' : 'block';
+  byId('edit-script').textContent = show ? '编辑剧本' : '看对照图';
+  byId('edit-script').style.display = rows.length ? 'block' : 'none';
+  box.style.display = show ? 'block' : 'none';
+  const cues = placeCues(cueRows(textOf('cues')), rows, cueMarks, episode?.duration);
+  byId('tree-hint').textContent = !show ? '' : !cues.length ? '点「分析本集」，右边会出现剧情点；也可以点一行剧本自己加。'
+    : `${cues.length} 个剧情点。点剧情点可以改；选中剧情点后再点剧本行，就挪到那一行。${cues.some((cue) => cue.guess) ? '有的位置是按时间估的。' : ''}`;
+  if (!show) return;
+  const top = box.scrollTop;
+  box.textContent = '';
+  // 一段戏一块：左边是这一段的剧本行，右边是挂在开头的剧情点，竖线贯穿整段
+  let left;
+  let list;
+  rows.forEach((row, index) => {
+    const here = cues.filter((cue) => cue.row === index);
+    if (!left || here.length) {
+      left = part('div', 'tree-lines');
+      list = part('div', 'tree-cues');
+      for (const cue of here) drawCue(list, cue);
+      const side = part('div', 'tree-side');
+      side.append(part('div', `tree-rail${here.length ? ` live ${here[here.length - 1].kind}` : ''}`), list);
+      const block = part('div', 'tree-block');
+      block.append(left, side);
+      box.append(block);
+    }
+    const line = part('div', `tree-row${pickedRow === index ? ' picked' : ''}`);
+    const text = part('div', `tree-text ${row.type}`);
+    if (row.who) text.append(part('span', 'tree-who', `${row.who}  `));
+    text.append(part('span', '', row.text));
+    text.addEventListener('click', () => pickRow(index, cues));
+    line.append(part('div', 'tree-no', String(index + 1)), text);
+    left.append(line);
+    if (pickedRow === index) {
+      const add = part('button', '', `＋ 从第 ${index + 1} 行加剧情点`);
+      add.addEventListener('click', () => addCue(index, cues));
+      list.append(add);
+    }
+  });
+  box.scrollTop = top;
+}
+
+function drawCue(list, cue) {
+  const [what, music] = cue.text.split(' — ');
+  const picked = pickedCue === cue.at;
+  const node = part('div', `tree-cue${picked ? ' picked' : ''}`);
+  const body = part('div', 'tree-body');
+  body.append(part('div', 'tree-time', `${stamp(cue.time)}  ${KIND_LABEL[cue.kind] ?? ''}`), part('div', 'tree-what', what));
+  for (const [name, value] of [['观众', cue.info.path?.replace(/^观众/, '')], ['变化', cue.info.change], ['退出', cue.info.exit]]) {
+    if (value) body.append(part('div', 'tree-note', `${name}：${value}`));
+  }
+  if (music) body.append(part('div', 'tree-music', music));
+  node.append(part('div', `tree-dot ${cue.kind}`), body);
+  node.addEventListener('click', () => {
+    if (busy) return;
+    pickedCue = picked ? null : cue.at;
+    pickedRow = null;
+    renderTree();
+  });
+  list.append(node);
+  if (!picked) return;
+  const edit = part('div', 'tree-edit');
+  const time = part('input');
+  time.type = 'text';
+  time.value = stamp(cue.time);
+  const text = part('textarea');
+  text.value = cue.text;
+  const save = part('button', '', '保存');
+  save.addEventListener('click', () => {
+    const at = readTime(time.value);
+    if (!Number.isFinite(at) || (episode && at >= episode.duration)) { notice('时间写成 00:31 或 31.5，不能超过序列长度。', true); return; }
+    if (!(text.value ?? '').trim()) { notice('写一句这里发生什么、音乐怎么变。', true); return; }
+    changeCue(cue, at, (text.value ?? '').replace(/\s+/g, ' ').trim());
+  });
+  const drop = part('button', '', '删除');
+  drop.addEventListener('click', () => changeCue(cue, 0, ''));
+  edit.append(time, text, save, drop);
+  list.append(edit);
+  setTimeout(() => fitText(text, 70), 0);
+}
+
+function changeCue(cue, time, text) {
+  if (busy) return;
+  if (text) cueMarks = { ...cueMarks, [text]: { ...cue.info, line: cue.row, kind: cue.kind } };
+  byId('cues').value = putCue(textOf('cues'), cue.at, time, text);
+  cuesChanged(text ? '剧情点已改。' : '剧情点已删。');
+}
+
+function addCue(index, cues) {
+  if (busy) return;
+  const before = cues.filter((cue) => cue.row <= index).pop()?.time ?? 0;
+  const after = cues.find((cue) => cue.row > index)?.time ?? episode?.duration ?? before + 20;
+  let count = cues.length + 1;
+  while (cues.some((cue) => cue.text === `新剧情点 ${count}`)) count++;
+  const text = `新剧情点 ${count}`;
+  cueMarks = { ...cueMarks, [text]: { line: index, kind: '' } };
+  byId('cues').value = putCue(textOf('cues'), undefined, cues.length ? Math.round((before + after) * 5) / 10 : 0, text);
+  cuesChanged('加了一个剧情点，写上时间和音乐变化。', cueRows(textOf('cues')).find((cue) => cue.text === text)?.at);
+}
+
+function pickRow(index, cues) {
+  if (busy) return;
+  const cue = pickedCue !== null && cues.find((item) => item.at === pickedCue);
+  if (!cue) {
+    pickedRow = pickedRow === index ? null : index;
+    renderTree();
+    return;
+  }
+  if (treeRows()[0]?.start !== undefined) { notice('只有字幕时按时间排，改时间就会移动。'); return; }
+  cueMarks = { ...cueMarks, [cue.text]: { ...cue.info, line: index } };
+  cuesChanged(`剧情点已挪到第 ${index + 1} 行，时间没变。`);
+}
+
+function cuesChanged(message, next = null) {
+  pickedCue = next;
+  pickedRow = null;
+  if (byId('local-source').value === 'cues') resetLocalAnalysis();
+  keepEpisode();
+  renderTree();
+  notice(`${message}改完点「按音乐 skill 写提示词」更新提示词。`);
+}
+
+on('edit-script', async () => { editingScript = !editingScript; });
+byId('synopsis').addEventListener('input', () => {
+  editingScript = true;   // 打字时别切走输入框
+  const text = textOf('synopsis');
+  if (useSeason(text, '粘贴的剧本')) return;
+  if (chosen()) showScript(text);
+  keepEpisode();
+  renderTree();
+});
+for (const id of ['brief', 'cues', 'prompt']) {
+  byId(id).addEventListener('input', () => { pickedCue = null; keepEpisode(); renderTree(); });
+}
+
+// ---------- 一集三首：剧情点并成三段音乐，各写一份提示词，一次提交 ----------
+const PIECES = [1, 2, 3];
+const modeKey = 'ax-suno-prompt-mode';
+let pieces = [];       // [{ start, end, prompt }]，时间是时间线时间
+const sendKeys = new Map();   // 没确认成功的提交留着原来的标识，重试不会重复扣积分
+const threeMode = () => byId('prompt-mode').value === 'three';
+const pieceSpan = (piece) => `${clock(piece.start)}–${clock(piece.end)}`;
+
+// 有剧情点但没有提示词（以前分析的、手写的）：直接写好列出来
+let autoTried = '';
+let autoError = '';
+function autoPieces() {
+  const cues = textOf('cues');
+  if (!threeMode() || pieces.length || !episode || !textOf('brief').trim() || !cueRows(cues).length) return;
+  const key = JSON.stringify([episode.duration, textOf('brief'), cues]);
+  if (key === autoTried) return;
+  autoTried = key;
+  autoError = '';
+  try { pieces = piecePrompts(episode.duration, textOf('brief'), cuesInCut(episode.duration), cueMarks); } catch (error) { autoError = friendly(error); }
+}
+
+const partMaking = (n) => Boolean(job?.status === 'generating' && job.clips.some((clip) => clip.part === n && !clip.lib && !clip.completed && !clip.failed));
+
+function renderPieces() {
+  const three = threeMode();
+  autoPieces();
+  byId('whole-field').style.display = three ? 'none' : 'block';
+  byId('pieces').style.display = three ? 'block' : 'none';
+  byId('piece-hint').textContent = !pieces.length ? autoError || '还没有分段提示词。先点「分析本集」，或写好剧情点后点「按音乐 skill 写提示词」。'
+    : episode && Math.abs(pieces[pieces.length - 1].end - episode.duration) > 0.5 ? `画面现在到 ${clock(episode.duration)}，这些提示词是按 ${clock(pieces[pieces.length - 1].end)} 写的。请重新点「分析本集」。`
+    : pieces.some((piece) => !piece.use) ? `这一集分成 ${pieces.length} 首。现在是按剧情点直接拼的草稿，点上面的「按音乐 skill 写提示词」会重写成完整的提示词。`
+      : `这一集分成 ${pieces.length} 首，已按音乐 skill 写好。可以直接改，也可以每首单独生成。`;
+  for (const n of PIECES) {
+    const piece = pieces[n - 1];
+    byId(`piece-field-${n}`).style.display = piece ? 'block' : 'none';
+    if (!piece) continue;
+    byId(`piece-title-${n}`).textContent = `第 ${n} 首 · ${pieceSpan(piece)}（${Math.round(piece.end - piece.start)} 秒）`;
+    byId(`piece-use-${n}`).textContent = piece.use ? `用途：${piece.use}` : '';
+    if (textOf(`piece-${n}`) !== piece.prompt) byId(`piece-${n}`).value = piece.prompt;
+    const making = partMaking(n) && job.sequence === episode?.id;
+    byId(`generate-${n}`).disabled = busy || making;
+    if (single?.n !== n) byId(`generate-${n}`).textContent = making ? `第 ${n} 首正在生成…` : singleLabel(n);
+  }
+  byId('generate').style.display = three && !pieces.length ? 'none' : 'block';
+  if (!confirmTimer) byId('generate').textContent = generateLabel();
+}
+
+function usePieces(next) {
+  pieces = next ?? [];
+  renderPieces();
+  renderTakes();
+}
+
+// 剧情点 → 三份提示词。剧情点太少或太短时分不出三首，就少几首
+function writePieces(duration) {
+  usePieces(piecePrompts(duration, textOf('brief'), cuesInCut(duration), cueMarks));
+}
+
+// 按现在的分法已经生成过一部分：总按钮只管还没生成的那几首，不重复扣
+function unsentParts(current) {
+  if (!current || !pieces.length || !sameSplit(current)) return [];
+  const missing = job.parts.filter((part) => !part.ids).map((part) => part.n);
+  return missing.length < job.parts.length ? missing : [];
+}
+
+function generateLabel() {
+  if (!threeMode()) return '生成整集配乐（扣积分，出 2 版）';
+  const missing = unsentParts(episode);
+  if (missing.length) return `生成剩下的${missing.map((n) => `第 ${n} 首`).join('、')}（扣 ${missing.length} 次积分）`;
+  return `同时生成 ${pieces.length || 3} 首（扣 ${pieces.length || 3} 次积分，每首出 2 版）`;
+}
+
+const singleLabel = (n) => (job?.sequence === episode?.id && job?.parts?.[n - 1]?.ids && sameSplit(episode)
+  ? `再生成一次第 ${n} 首（扣 1 次积分，再出 2 版）` : `单独生成第 ${n} 首（扣 1 次积分，出 2 版）`);
+
+async function sendPart(current, part) {
+  const id = `${current.id}|${part.n}|${part.start}|${part.end}|${part.prompt}`;
+  if (!sendKeys.has(id)) sendKeys.set(id, `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${part.n}`);
+  try {
+    const ids = await suno.generate({ prompt: part.prompt, duration: part.end - part.start, key: sendKeys.get(id) });
+    sendKeys.delete(id);
+    return { ...part, ids, error: undefined, sent: Date.now() };
+  } catch (error) {
+    if (/拒绝/.test(error.message)) sendKeys.delete(id);   // 明确没收下，下次当新的提交
+    return { ...part, error: error.message };
+  }
+}
+
+// 检查能不能提交，返回这次要交的几首；only 是单独生成的那一首
+function partsToSend(current, only) {
+  if (!pieces.length) throw new Error('还没有分段提示词：先点「分析本集」或「按音乐 skill 写提示词」。');
+  if (Math.abs(pieces[pieces.length - 1].end - current.duration) > 0.5) throw new Error('序列长度和写提示词时不一样了，请点「按音乐 skill 写提示词」重新分段。');
+  const missing = unsentParts(current);
+  const wanted = only ? [only] : missing.length ? missing : pieces.map((piece, i) => i + 1);
+  return wanted.map((n) => {
+    const piece = pieces[n - 1];
+    const prompt = piece.prompt.trim();
+    if (!prompt || prompt.length > 3000) throw new Error(`第 ${n} 首的提示词要在 1–3000 字符之间。`);
+    if (piece.end - piece.start > 360) throw new Error(`第 ${n} 首超过 360 秒，请多加几个剧情点再分段。`);
+    return { n, start: piece.start, end: piece.end, prompt };
+  });
+}
+
+async function generatePieces(current, sending, only) {
+  notice(only ? `正在提交第 ${only} 首给 Suno…` : `正在同时提交 ${sending.length} 首给 Suno…`);
+  sending.forEach((part) => submitting.add(part.n));
+  renderTakes();
+  let sent;
+  try { sent = await Promise.all(sending.map((part) => sendPart(current, part))); } finally { submitting.clear(); renderTakes(); }
+  const good = sent.filter((part) => part.ids);
+  const bad = sent.filter((part) => !part.ids);
+  if (!good.length) throw new Error(`没有提交成功：${bad[0].error}`);   // 原来的候选不动
+  // 三首全部重来才换掉旧的；只生成其中几首时并进去，别的首不动
+  const old = sending.length < pieces.length && sameSplit(current) ? job : undefined;
+  const kept = old ? old.clips : keptSongs(current);
+  const parts = pieces.map((piece, i) => {
+    const before = old?.parts[i] ?? { n: i + 1, start: piece.start, end: piece.end, prompt: piece.prompt.trim() };
+    const now = sent.find((part) => part.n === i + 1);
+    if (!now) return before;
+    return now.ids ? { ...now, ids: [...(before.ids ?? []), ...now.ids] } : { ...before, error: now.error };
+  });
+  job = {
+    key: old?.key ?? `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration,
+    prompt: textOf('prompt'), parts, picks: old?.picks ?? keptPicks(kept), status: 'generating', created: Date.now(),
+    clips: [...kept, ...good.flatMap((part) => part.ids.map((id) => ({ id, part: part.n })))].sort(byPart),
+  };
+  saveJob();
+  schedulePoll();
+  const lost = bad.map((part) => `第 ${part.n} 首没提交成功（${part.error}）`).join('；');
+  notice(only ? `第 ${only} 首已提交，一般 1–3 分钟出 2 个版本，好了直接在下面出波形。可以接着生成别的首。`
+    : `已提交 ${good.length} 首，一般 1–3 分钟出齐，每首下面会直接出波形，也会进「候选落轨」。${lost ? `${lost}。可以只生成剩下的，只扣这几首。` : ''}`, Boolean(lost));
+}
+
+// 单独生成一首：同样点两次才扣积分，中间改了提示词或换了集要重新确认
+let single;   // 等第二次点击的 { n, asking, timer }
+function endSingle() {
+  if (single) clearTimeout(single.timer);
+  single = undefined;
+}
+for (const n of PIECES) {
+  on(`generate-${n}`, async () => {
+    const current = await currentEpisode();
+    if (current.duration < 15) throw new Error('序列要在 15 秒以上才能生成。');
+    if (!await showConnection()) { showView('settings'); throw new Error(connectHint()); }
+    const sending = partsToSend(current, n);
+    const asking = JSON.stringify([current.id, sending]);
+    if (single?.asking !== asking) {
+      endSingle();
+      single = { n, asking, timer: setTimeout(() => { single = undefined; renderPieces(); }, 5000) };
+      byId(`generate-${n}`).textContent = `再点一次确认（只生成第 ${n} 首，扣 1 次积分）`;
+      return;
+    }
+    endSingle();
+    await generatePieces(current, sending, n);
+  });
+}
+
+// 每首用哪个版本：选过的优先，没选过用第一个完成的
+function partPicks() {
+  return (job?.parts ?? []).filter((part) => part.ids || job.clips.some((clip) => clip.part === part.n)).map((part) => {
+    const ready = job.clips.filter((clip) => clip.part === part.n && clip.completed);
+    const clip = ready.find((item) => item.id === job.picks?.[part.n]) ?? ready[0];
+    return { part, clip, version: clip ? job.clips.filter((item) => item.part === part.n).indexOf(clip) + 1 : 0 };
+  });
+}
+
+async function importPieces(current, trackValue) {
+  const picks = partPicks();
+  const waiting = picks.filter((pick) => !pick.clip);
+  if (waiting.length) throw new Error(`${waiting.map((pick) => `第 ${pick.part.n} 首`).join('、')}还没有可用的版本。`);
+  const placements = [];
+  const raw = [];
+  for (const { part, clip } of picks) {
+    const { folder, name, bytes, kind } = await sourceWav(clip.id);
+    if (kind === 'mp3') {   // MP3 不能压低对白，原样放，只裁到这一段结束
+      raw.push(part.n);
+      placements.push({ path: (await folder.getEntry(name)).nativePath, seconds: part.start, end: part.end });
+      continue;
+    }
+    notice(`正在处理第 ${part.n} 首的时长和对白压低…`);
+    const { frames, sampleRate } = inspectWav(bytes);
+    const talk = dialogue.map(([from, to]) => [Math.max(0, from - part.start), Math.min(part.end, to) - part.start]).filter(([from, to]) => to > from);
+    const { audio } = conformWav(bytes, Math.min(part.end - part.start, frames / sampleRate), talk);
+    const path = await writeBytes(folder, `MX-Suno-${job.key}-${part.n}-${clip.id}-${talk.length}.wav`, audio);
+    placements.push({ path, seconds: part.start, end: part.end });
+  }
+  const { done, failed } = await placeSegments(ppro, Number(trackValue), placements, current);
+  await showTracks();
+  if (failed.length) throw new Error(`放好 ${done.length} 首，${failed.length} 首没放上：${failed[0].message}`);
+  const short = done.filter((item) => item.short).length;
+  notice(`${done.length} 首已按时间放到 ${trackLabels.get(trackValue) ?? '所选轨'}，导入在「04 音乐」。${short ? `${short} 首比这一段短，尾部留空。` : ''}${raw.length ? `第 ${raw.join('、')} 首是 MP3，没压低对白。` : ''}`);
+}
+
+try { byId('prompt-mode').value = localStorage.getItem(modeKey) === 'whole' ? 'whole' : 'three'; } catch { /* 用默认的三首 */ }
+byId('prompt-mode').addEventListener('change', () => {
+  try { localStorage.setItem(modeKey, byId('prompt-mode').value); } catch { /* 下次用默认 */ }
+  if (threeMode() && !pieces.length && episode && cueRows(textOf('cues')).length) writePieces(episode.duration);
+  keepEpisode();
+  refresh();
+});
+for (const n of PIECES) {
+  byId(`piece-${n}`).addEventListener('input', () => {
+    pieces = pieces.map((piece, i) => (i === n - 1 ? { ...piece, prompt: textOf(`piece-${n}`) } : piece));
+    keepEpisode();
+    renderPieces();
+  });
+}
+
+// ---------- 候选试听：每个版本一条波纹，点哪里从哪里放 ----------
+const BARS = 64;
+const takeState = new Map();   // 歌曲 id → 'loading' 或加载失败的原因
+const takePaths = new Map();   // 歌曲 id → 已下好的文件
+let lastTake = '';             // 最近听过或选过的版本
+let sound = null;              // 正在放的 { id, at, length, on }
+let soundTimer;
+let takesSeen = '';
+let takeNodes = [];            // [{ id, bars, play, time }]，播放时只改这些；同一版会同时出现在两页
+let makingNodes = [];          // 正在生成的 [{ n, bars, text }]，动画只改这些
+const submitting = new Set();  // 正在提交的是第几首（整集一首记 0）
+
+// 整集一首时没有 part，记在 0 上
+function chosenClip() {
+  const ready = (job?.clips ?? []).filter((clip) => clip.completed);
+  return ready.find((clip) => clip.id === job.picks?.[clip.part ?? 0]) ?? ready[0];
+}
+
+function useTake(clip) {
+  lastTake = clip.id;
+  job.picks = { ...job.picks, [clip.part ?? 0]: clip.id };
+  saveJob();
+  refresh();
+}
+
+// 下好文件并算出波纹。文件和波纹都会留着，下次直接用
+async function loadTake(clip, quiet) {
+  if (clip.peaks && takePaths.has(clip.id)) return takePaths.get(clip.id);
+  const owner = job;
+  takeState.set(clip.id, 'loading');
+  renderTakes();
+  try {
+    const { folder, name, kind, bytes } = await sourceWav(clip.id, quiet);
+    const path = (await folder.getEntry(name)).nativePath;
+    if (!clip.peaks) {
+      const peaks = kind === 'wav' ? wavePeaks(bytes, BARS) : (await libraryServer.player('peaks', { path, count: BARS })).peaks;
+      // 等待期间列表可能刷新过，按 id 找回当前这一条
+      const now = owner.clips.find((item) => item.id === clip.id);
+      if (now) now.peaks = peaks;
+      if (job === owner) saveJob();
+    }
+    takeState.delete(clip.id);
+    takePaths.set(clip.id, path);
+    return path;
+  } catch (error) {
+    takeState.set(clip.id, friendly(error));
+    throw error;
+  } finally { renderTakes(); }
+}
+
+// 生成好的版本自动备好。没选过保存位置就不弹窗，等用户点
+let preparing = false;
+async function prepareTakes() {
+  if (preparing || !batchFolder || !job) return;
+  const owner = job;
+  // 先备要放进时间线的，再备同一批的其他版本，生成完两版都直接有波纹
+  const first = job.parts ? partPicks().map((pick) => pick.clip) : [chosenClip()];
+  const wanted = [...new Set([...first, ...job.clips])].filter((clip) => clip?.completed && !clip.lib && !clip.peaks && !takeState.has(clip.id));
+  if (!wanted.length) return;
+  preparing = true;
+  for (const clip of wanted) {
+    if (job !== owner) break;
+    try { await loadTake(clip, true); } catch { /* 卡片上写了原因，点一下可以重试 */ }
+  }
+  preparing = false;
+  if (job !== owner) prepareTakes();
+}
+
+async function followSound() {
+  clearTimeout(soundTimer);
+  if (!sound?.on) return;
+  const active = sound;
+  try {
+    const now = await libraryServer.player('status');
+    if (sound !== active) return;
+    sound.on = now.playing;
+    sound.at = now.playing ? now.position : (now.position >= now.length - 0.3 ? 0 : now.position);
+  } catch { if (sound === active) sound.on = false; }
+  showSound();
+  if (sound?.on) soundTimer = setTimeout(followSound, 300);
+}
+
+async function playTake(clip, at) {
+  if (takeState.get(clip.id) === 'loading') return;
+  lastTake = clip.id;
+  try {
+    const owner = job;
+    const path = await loadTake(clip);
+    if (job !== owner) return;
+    const length = sound?.id === clip.id ? sound.length : clip.duration;
+    const now = await libraryServer.player('play', { path, at: typeof at === 'number' ? at * (length || 0) : 0 });
+    sound = { id: clip.id, at: now.position, length: now.length, on: now.playing };
+    notice('正在试听。点波纹可以跳到那里，再点按钮暂停。');
+    showSound();
+    followSound();
+  } catch (error) {
+    takePaths.delete(clip.id);   // 文件可能被删或移走，下次重新找
+    notice(friendly(error), true);
+  }
+}
+
+async function toggleTake(clip) {
+  if (sound?.id === clip.id && sound.on) {
+    sound.on = false;
+    clearTimeout(soundTimer);
+    showSound();
+    try { sound.at = (await libraryServer.player('pause')).position; } catch { /* 后台没开就没有声音 */ }
+    showSound();
+    return;
+  }
+  const back = sound?.id === clip.id && sound.length ? sound.at / sound.length : 0;
+  await playTake(clip, back);
+}
+
+function stopSound() {
+  if (!sound) return;
+  sound = null;
+  clearTimeout(soundTimer);
+  libraryServer.player('stop').catch(() => {});
+}
+
+function showSound() {
+  for (const node of takeNodes) {
+    const id = node.id;
+    const mine = sound?.id === id ? sound : null;
+    const done = mine?.length ? Math.round(mine.at / mine.length * BARS) : 0;
+    node.bars.forEach((bar, i) => {
+      const name = i < done ? 'bar on' : 'bar';
+      if (bar.className !== name) bar.className = name;
+    });
+    node.play.textContent = takeState.get(id) === 'loading' ? '…' : mine?.on ? '❚❚' : '▶';
+    node.time.textContent = `${mine ? `${clock(mine.at)} / ` : ''}${node.length ? clock(node.length) : ''}`;
+  }
+}
+
+function drawTake(box, clip, title, picked) {
+  const card = part('div', `take${picked ? ' picked' : ''}`);
+  const head = part('div', 'take-head');
+  const play = part('button', 'take-play', '▶');
+  const time = part('span', 'take-time');
+  const use = part('button', 'take-use', picked ? '✓ 用这版' : '用这版');
+  play.addEventListener('click', () => toggleTake(clip));
+  use.addEventListener('click', () => useTake(clip));
+  head.append(play, part('span', 'take-title', title), time, use);
+  if (clip.lib) {
+    const drop = part('button', 'take-drop', '移除');
+    drop.addEventListener('click', () => dropFromResults(clip));
+    head.append(drop);
+  }
+  const wave = part('div', `wave${clip.peaks ? '' : ' empty'}`);
+  const bars = [];
+  for (let i = 0; i < BARS; i++) {
+    const slot = part('div', 'slot');
+    const bar = part('div', 'bar');
+    bar.style.height = `${clip.peaks ? Math.max(2, Math.round((clip.peaks[i] ?? 0) * 0.36)) : 2}px`;
+    slot.append(bar);
+    slot.addEventListener('click', () => playTake(clip, i / BARS));
+    bars.push(bar);
+    wave.append(slot);
+  }
+  card.append(head, wave);
+  const state = takeState.get(clip.id);
+  if (!clip.peaks || (state && state !== 'loading')) card.append(part('p', 'take-note', state === 'loading' ? '正在下载并画波纹…' : state || '点 ▶ 下载后试听'));
+  box.append(card);
+  takeNodes.push({ id: clip.id, bars, play, time, length: clip.duration, waiting: !clip.peaks });
+}
+
+// ---------- 生成过程：提交 → Suno 写歌 → 出波形。Suno 不给百分比，只显示真实的步骤和已用时间 ----------
+const makingStage = (n) => (submitting.has(n) ? 'send' : (n ? partMaking(n) : job?.status === 'generating' && !job.parts) ? 'wait' : '');
+function drawMaking(box, n) {
+  const stage = makingStage(n);
+  const card = part('div', 'making');
+  const steps = part('div', 'making-steps');
+  ['提交', 'Suno 写歌', '出波形'].forEach((name, i) => {
+    const at = stage === 'send' ? 0 : 1;
+    steps.append(part('span', `making-step${i < at ? ' done' : i === at ? ' now' : ''}`, `${i < at ? '✓' : i + 1} ${name}`));
+  });
+  const wave = part('div', 'wave');
+  const bars = [];
+  for (let i = 0; i < BARS; i++) {
+    const slot = part('div', 'slot');
+    const bar = part('div', 'bar');
+    bar.style.height = '3px';
+    slot.append(bar);
+    bars.push(bar);
+    wave.append(slot);
+  }
+  const text = part('p', 'making-text');
+  card.append(steps, wave, text);
+  box.append(card);
+  makingNodes.push({ n, stage, bars, text });
+}
+
+const moveBars = (bars, t, top) => bars.forEach((bar, i) => {
+  const high = Math.abs(Math.sin(i * 0.5 - t * 2.4)) * (0.45 + 0.55 * Math.abs(Math.sin(i * 0.17 + t * 0.9)));
+  bar.style.height = `${Math.max(2, Math.round(high * top))}px`;
+});
+function moveMaking() {
+  const t = Date.now() / 1000;
+  for (const node of makingNodes) {
+    moveBars(node.bars, t, node.stage === 'send' ? 12 : 34);
+    const used = Math.max(0, Math.floor(t - (job?.parts?.[node.n - 1]?.sent ?? job?.created ?? Date.now()) / 1000));
+    const text = node.stage === 'send' ? '正在提交给 Suno…'
+      : `Suno 正在写${node.n ? `第 ${node.n} 首` : '整集配乐'} · 已用 ${clock(used)} · ${used > 300 ? '比平时久，还在等，不用重新点' : '一般 1–3 分钟'}`;
+    if (node.text.textContent !== text) node.text.textContent = text;
+  }
+  // 正在下载的版本也动起来
+  for (const node of takeNodes) if (node.waiting && takeState.get(node.id) === 'loading') moveBars(node.bars, t, 18);
+}
+setInterval(() => { try { if (makingNodes.length || takeNodes.some((node) => node.waiting)) moveMaking(); } catch { /* 下一帧再画 */ } }, 140);
+
+// 「配乐方案」页每首下面：正在生成就放动画，好了就地换成波纹
+function renderMade() {
+  const mine = job?.parts && job.sequence === episode?.id && sameSplit(episode);
+  for (const n of PIECES) {
+    const box = byId(`made-${n}`);
+    while (box.firstChild) box.removeChild(box.firstChild);
+    if (makingStage(n) === 'send' || (mine && makingStage(n))) drawMaking(box, n);
+    if (!mine) continue;
+    const all = job.clips.filter((clip) => clip.part === n);
+    const picked = partPicks().find((pick) => pick.part.n === n)?.clip;
+    const made = all.filter((clip) => !clip.lib);
+    if (made.length && made.every((clip) => clip.failed)) box.append(part('p', 'take-note', 'Suno 没生成出来，可以改改提示词再试一次。'));
+    all.forEach((clip, i) => { if (clip.completed) drawTake(box, clip, clip.lib ? `歌曲库 · ${clip.title}` : `版本 ${i + 1}`, clip.id === picked?.id); });
+  }
+}
+
+function renderTakes() {
+  if (sound && !job?.clips.some((clip) => clip.id === sound.id)) stopSound();
+  const ready = (job?.clips ?? []).filter((clip) => clip.completed);
+  const seen = JSON.stringify([job?.key, job?.status, job?.picks, ready.map((clip) => [clip.id, clip.duration, Boolean(clip.peaks), takeState.get(clip.id)]), chosenClip()?.id,
+    [0, ...PIECES].map(makingStage), job?.clips.map((clip) => Boolean(clip.failed)), Boolean(job?.parts && episode && sameSplit(episode))]);
+  if (seen === takesSeen) return;
+  takesSeen = seen;
+  takeNodes = [];
+  makingNodes = [];
+  const box = byId('takes');
+  while (box.firstChild) box.removeChild(box.firstChild);
+  const picks = partPicks();
+  for (const { part: piece, clip: picked } of picks) {
+    box.append(part('p', 'piece-title', `第 ${piece.n} 首 · ${clock(piece.start)}–${clock(piece.end)}`));
+    const all = job.clips.filter((clip) => clip.part === piece.n);
+    const made = all.filter((clip) => !clip.lib);
+    if (makingStage(piece.n)) drawMaking(box, piece.n);
+    else if (made.length && made.every((clip) => clip.failed)) box.append(part('p', 'take-note', 'Suno 没生成出来'));
+    all.forEach((clip, i) => { if (clip.completed) drawTake(box, clip, clip.lib ? `歌曲库 · ${clip.title}` : `版本 ${i + 1}`, clip.id === picked?.id); });
+  }
+  if (makingStage(0)) drawMaking(box, 0);
+  if (!job?.parts) ready.forEach((clip, i) => drawTake(box, clip, clip.lib ? `歌曲库 · ${clip.title}` : `版本 ${i + 1}`, clip.id === chosenClip()?.id));
+  renderMade();
+  moveMaking();
+  showSound();
+  setTimeout(prepareTakes, 0);
+}
+
+// 先按剧情点拼一份草稿，再让模型按音乐 skill 重写；模型没写成就留着草稿，返回原因
+async function writeWithSkill(current) {
+  const whole = !threeMode();
+  if (whole) byId('prompt').value = makePrompt(current.duration, textOf('brief'), textOf('cues'));
+  else writePieces(current.duration);
+  try {
+    const model = await requireLlm();
+    notice(`正在用 ${model} 按音乐 skill 写提示词（约 20–60 秒）…`);
+    const made = await writeSunoPrompts({
+      ask: askModel, duration: current.duration, name: current.name, brief: textOf('brief'), cues: cuesInCut(current.duration),
+      marks: cueMarks, synopsis: textOf('synopsis'), whole, cut: await cutNow(),
+    });
+    if (whole) byId('prompt').value = made[0].prompt; else usePieces(made);
+    return '';
+  } catch (error) { return friendly(error); }
+}
+
+on('write-prompt', async () => {
+  const current = await currentEpisode();
+  const failed = await writeWithSkill(current);
+  const count = threeMode() ? `${pieces.length} 份` : '';
+  notice(failed ? `没能按音乐 skill 写：${failed} 先放了按剧情点拼的草稿，可以再点一次。` : `${count}提示词已按音乐 skill 写好，可修改后再生成。`, Boolean(failed));
+});
+
+on('srt', async () => {
+  const current = await currentEpisode();
+  const file = await fs.getFileForOpening({ types: ['srt'] });
+  if (!file) return;
+  const text = await file.read({ format: storage.formats.utf8 });
+  dialogue = srtTimes(text, current.duration);
+  srtText = text;
+  autoSrt = false;
+  if (chosen()) { Object.assign(chosen(), { srt: text, srtName: file.name, srtOf: current.id }); saveSeason(); }
+  if (['srt', 'auto'].includes(byId('local-source').value)) resetLocalAnalysis();
+  byId('subtitles').textContent = `已读 ${file.name}：${dialogue.length} 段对白`;
+});
+
+on('generate', async () => {
+  const current = await currentEpisode();
+  const three = threeMode();
+  if (current.duration < 15 || (!three && current.duration > 360)) throw new Error('Suno 整集配乐支持 15–360 秒的序列。');
+  if (!await showConnection()) { showView('settings'); throw new Error(connectHint()); }
+  const prompt = textOf('prompt').trim();
+  if (!three && (!prompt || prompt.length > 3000)) throw new Error('请先写 1–3000 字符的提示词。');
+  const sending = three ? partsToSend(current) : [];
+  // 扣积分：第一次点只提示，5 秒内再点才真的提交
+  // 确认之后换了序列、方式、首数或提示词，要重新确认，不按旧的确认扣
+  const asking = JSON.stringify([current.id, three ? sending : prompt]);
+  if (!confirmTimer || confirmed !== asking) {
+    clearTimeout(confirmTimer);
+    confirmed = asking;
+    byId('generate').textContent = three ? `再点一次确认（提交 ${sending.length} 首，扣 ${sending.length} 次积分）` : '再点一次确认（会扣 Suno 积分）';
+    confirmTimer = setTimeout(() => { confirmTimer = undefined; byId('generate').textContent = generateLabel(); }, 5000);
+    return;
+  }
+  clearTimeout(confirmTimer);
+  confirmTimer = undefined;
+  byId('generate').textContent = generateLabel();
+  if (three) { await generatePieces(current, sending); return; }
+  notice('正在提交给 Suno…');
+  const key = `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const ids = await suno.generate({ prompt, duration: current.duration, key });
+  const kept = keptSongs(current);
+  job = { key, sequence: current.id, duration: current.duration, prompt, status: 'generating', picks: keptPicks(kept), clips: [...ids.map((id) => ({ id })), ...kept], created: Date.now() };
+  saveJob();
+  showView('results');
+  schedulePoll();
+  notice('已提交，Suno 一般 1–3 分钟出 2 个版本。');
+});
+
+// ---------- 剧情分析：模型在曲库后台设置，没填 Key 就用本机已登录的 GPT ----------
+async function showLlm() {
+  const status = await libraryServer.llm();
+  byId('llm-status').textContent = status ? `剧情分析：${status.message}` : '剧情分析：打开曲库后台后可用。';
+  byId('analyze').textContent = `分析本集${status?.ready ? `（${status.label}）` : ''}`;
+  return status;
+}
+
+// 能用就返回模型名；不能用时按 hint 报错
+async function requireLlm(hint = '') {
+  const status = await showLlm();
+  if (!status) throw new Error(`剧情分析要用曲库后台（2.4 以上）。先打开「AX曲库后台」。${hint}`);
+  if (!status.ready) throw new Error(status.message + hint);
+  return status.label;
+}
+// 当前时间线的真实剪辑；读不到就只按剧本和字幕
+async function cutNow() {
+  await loadSpeech();   // 剪辑刚改过的话，用最新的同步结果
+  const cut = await readCut(ppro).catch(() => undefined);
+  return cut && { ...cut, inner: speech?.inner, extra: speech?.extra };
+}
+// 画面以内的剧情点。以前按撑长的序列分析的，超出的不用
+const cuesInCut = (duration) => cueRows(textOf('cues')).filter((cue) => cue.time < duration - 1);
+const askModel = (messages, temperature) => libraryServer.ask(messages, temperature);
+
+on('analyze', async () => {
+  const current = await currentEpisode();
+  const model = await requireLlm();
+  notice(`正在用 ${model} 分析本集（约 10–60 秒）…`);
+  const result = await analyzeEpisode({
+    ask: askModel,
+    cut: await cutNow(), duration: current.duration, name: current.name, srt: srtText, synopsis: textOf('synopsis'),
+  });
+  byId('brief').value = result.brief;
+  byId('cues').value = result.cues;
+  byId('prompt').value = result.prompt;
+  cueMarks = result.marks;
+  pickedCue = null;
+  pickedRow = null;
+  editingScript = false;
+  if (chosen()) { chosen().stale = false; season.seqs[current.id] = season.current; }
+  keepEpisode();   // 剧情点先存下，写提示词时出错也不用重新分析
+  const failed = await writeWithSkill(current);
+  const review = result.plan.cues.filter((cue) => cue.confidence === 'review').length;
+  notice(`分析完成：${result.plan.cues.length} 个剧情点（时间线时间）${review ? `，${review} 个待确认` : ''}。${threeMode() ? `${pieces.length} 份` : ''}提示词${failed ? `没能按音乐 skill 写（${failed}），先放了草稿，可以点「按音乐 skill 写提示词」再试` : '已按音乐 skill 写好，看一眼再点生成'}。`, Boolean(failed));
+});
+
+// ---------- 候选与落轨 ----------
+on('restore', async () => {
+  await syncSequence();
+  if (job) { if (job.parts) usePieces(job.parts.map(({ start, end, prompt }) => ({ start, end, prompt }))); else byId('prompt').value = job.prompt; if (job.status === 'generating') schedulePoll(); }
+  notice(job ? '已恢复本集最近一次任务。' : '本集还没有生成任务。');
+});
+
+// 返回 { folder, name, bytes, kind }。Suno 给的是 wav；旧任务可能存过 mp3（kind='mp3'，不能自动处理）
+async function sourceWav(clipId, quiet) {
+  const { key } = job;
+  const shelf = job.clips.find((clip) => clip.id === clipId && clip.lib);
+  if (shelf) return shelfFile(shelf);
+  const folder = await musicFolder();
+  if (!folder) throw new Error('请选择保存位置后再下载。');
+  for (const kind of ['wav', 'mp3']) {
+    const name = `${key}-${clipId}-source.${kind}`;
+    if (await exists(folder, name) || await restoreCachedMusic(folder, name, 'audio')) {
+      return { folder, name, kind, bytes: await readBytes(folder, name) };
+    }
+  }
+  const name = `${key}-${clipId}-source.wav`;
+  if (!quiet) notice('正在从 Suno 下载 WAV…');
+  const bytes = await suno.download(clipId, 'wav');
+  inspectWav(bytes);
+  await writeBytes(folder, name, bytes);
+  return { folder, name, kind: 'wav', bytes };
+}
+
+on('preview', async () => {
+  await currentEpisode();
+  const clipId = job?.clips.find((clip) => clip.id === lastTake && clip.completed)?.id ?? chosenClip()?.id;
+  if (!job || !clipId) throw new Error('请先选一个已完成的版本。');
+  const { folder, name } = await sourceWav(clipId);
+  await playScore(ppro, (await folder.getEntry(name)).nativePath);
+  notice('已在源监视器播放。');
+});
+
+on('import', async () => {
+  const current = await currentEpisode();
+  const clipId = chosenClip()?.id;
+  const trackValue = byId('track').value;
+  if (!job || !clipId || !trackValue) throw new Error('请选择候选音乐和一条空音轨。');
+  if (job.sequence !== current.id || Math.abs(job.duration - current.duration) > 0.005) throw new Error('请切回本次任务的序列。');
+  if (job.parts) { await importPieces(current, trackValue); return; }
+  const label = trackLabels.get(trackValue) ?? '所选轨';
+  const { folder, name, bytes, kind } = await sourceWav(clipId);
+  if (kind === 'mp3') {
+    const placedMp3 = await placeOnTrack(ppro, Number(trackValue), (await folder.getEntry(name)).nativePath, 0);
+    await showTracks();
+    notice(placedMp3.alreadyPlaced ? '这版配乐已在所选轨上。' : `这版是 MP3，插件没法裁长度和压低对白，已原样从 0 秒放到 ${label}，请在时间线上手动处理。`);
+    return;
+  }
+  notice('正在处理时长和对白压低…');
+  const { audio, duration } = conformWav(bytes, current.duration, dialogue);
+  const path = await writeBytes(folder, `MX-Suno-${job.key}-${clipId}-${dialogue.length}.wav`, audio);
+  const placed = await putScore(ppro, current, Number(trackValue), path, duration);
+  await showTracks();
+  notice(placed.alreadyPlaced ? '这版配乐已在所选轨上。' : `已放到 ${label}，导入在「04 音乐」。`);
+});
+
+// ---------- 歌曲库：列表、勾选、试听、下载并导入本集、网页下载自动导入 ----------
+const folderPreference = 'ax-suno-batch-folder';
+let batchFolder;
+let batch;
+let songs = [];          // [{id,title,duration,created,style,page,checked,free}]
+let watcher;             // { stop }
+
+function showBatchSource() {
+  const source = byId('batch-source').value;
+  byId('batch-query-field').style.display = source === 'search' ? 'block' : 'none';
+  byId('batch-ids-field').style.display = source === 'ids' ? 'block' : 'none';
+  byId('batch-limit-field').style.display = source === 'ids' ? 'none' : 'block';
+}
+
+// 下载格式：默认 WAV，手动改过就记住
+const formatKey = 'ax-download-format-suno';
+const downloadFormat = () => byId('batch-format').value;
+function showFormat() {
+  let saved = '';
+  try { saved = localStorage.getItem(formatKey) || ''; } catch { /* 用默认 */ }
+  const value = ['mp3', 'wav'].includes(saved) ? saved : 'wav';
+  byId('batch-format').value = value;
+}
+const isFormat = (path, format) => String(path ?? '').toLowerCase().endsWith(`.${format}`);
+
+// 桥接下载前体检；下载登录到期就先让后台续好，不拦下载
+async function bridgeReady() {
+  const diag = await bridge.diagnose();
+  if (!['login-expired', 'login-not-session'].includes(diag.reason)) return diag;
+  notice('下载登录到期了，正在自动续期…');
+  try { await libraryServer.renewLogin(); } catch (error) {
+    return { ...diag, hint: `下载登录自动续期没成功：${friendly(error).replace(/。$/, '')}` };
+  }
+  return bridge.diagnose();
+}
+
+// 桥接按「歌手 - 歌名」存，同名的两版会互相覆盖；改成带歌曲编号的名字，刷新后也认得出
+async function keepBridgeFile(folder, item, path, format) {
+  const target = fileName(item, format);
+  try {
+    const entry = await folder.getEntry(path.split(/[\\/]/).pop());
+    if (entry.name === target) return entry.nativePath;
+    await entry.moveTo(folder, { newName: target, overwrite: true });
+    return (await folder.getEntry(target)).nativePath;
+  } catch { return path; }
+}
+
+// ---------- 歌曲类型和提示词：勾选就自动分类，并把风格描述存进后台 ----------
+let songNotes = new Map();   // id → { id, title, prompt, tags, custom }
+let noteQueue = Promise.resolve();
+const typeText = (note) => (note.tags.length ? note.tags.map((tag) => moodLabel(tag)).join('、') : '没认出来，请在右边选一个');
+
+async function loadSongNotes() {
+  const list = await libraryServer.songs();
+  if (list) songNotes = new Map(list.map((note) => [note.id, note]));
+  renderPresets();
+  return Boolean(list);
+}
+
+function renderSongTags(item) {
+  const line = item.tagLine;
+  if (!line) return;
+  while (line.firstChild) line.removeChild(line.firstChild);
+  const note = songNotes.get(item.id);
+  line.style.display = note ? 'flex' : 'none';
+  if (!note) return;
+  const text = document.createElement('span');
+  text.className = 'types';
+  text.textContent = `类型：${typeText(note)}${note.prompt ? ' · 提示词已存' : ''}`;
+  line.appendChild(text);
+  if (!item.checked) return;
+  const select = document.createElement('select');
+  select.className = 'type-pick';
+  setOptions(select, [...(note.tags.length ? [] : [{ value: '', label: '选类型' }]), ...MOODS.map((mood) => ({ value: mood.id, label: mood.label }))], '选类型');
+  if (note.tags[0]) { select.value = note.tags[0]; select.setAttribute('value', note.tags[0]); }
+  select.addEventListener('change', () => { if (select.value) void rememberSongs([item], select.value); });
+  line.appendChild(select);
+}
+
+// 排队存，连着勾选不会乱序；type 是手选的主类型
+function rememberSongs(items, type) {
+  noteQueue = noteQueue.then(async () => {
+    const batchItems = [];
+    for (const item of items) {
+      let prompt = item.prompt || songNotes.get(item.id)?.prompt || '';
+      // 列表没给风格描述时再问一次单曲详情（只读，不扣积分）
+      if (!prompt && !item.asked) {
+        item.asked = true;
+        try { prompt = (await suno.songById(item.id)).prompt || ''; item.prompt = prompt; } catch { /* 只按歌名分类 */ }
+      }
+      batchItems.push({ id: item.id, title: item.title, prompt, type });
+    }
+    const saved = await libraryServer.saveSongs(batchItems);
+    for (const note of saved) songNotes.set(note.id, note);
+    for (const item of songs) if (saved.some((note) => note.id === item.id)) renderSongTags(item);
+    renderPresets();
+    const stored = saved.filter((note) => note.prompt).length;
+    if (saved.length === 1) {
+      notice(`「${saved[0].title}」类型：${typeText(saved[0])}。${stored ? '提示词已存，可在「配乐方案」页按类型套用。' : 'Suno 没给这首歌的风格描述，没有可存的提示词。'}`);
+    } else if (saved.length) notice(`已给 ${saved.length} 首分好类型，存了 ${stored} 条提示词。`);
+  }).catch(async (error) => {
+    const online = Boolean(await libraryServer.health());
+    notice(online ? `标签没存上：${friendly(error)}` : '曲库后台没打开，这次没打标签、没存提示词。打开后重新勾选即可。', true);
+  });
+  return noteQueue;
+}
+
+// 下好的歌若在曲库文件夹里，带着类型直接入库
+async function fileSongs(paths) {
+  await noteQueue;
+  for (const path of paths) { try { await libraryServer.addSongFile(path); } catch { /* 后台没开，下次扫描再补 */ } }
+}
+
+// ---------- 时间线上的音乐自动进后台「全部曲目」并分类 ----------
+const filedPaths = new Set();   // 已交给后台的，不重复送
+let timelineSeen = '';
+let filing = false;
+let recentSongs = [];           // 最近生成的歌，用来认时间线上的文件
+let recentAt = 0;
+
+// 按文件名里的编号或歌名找对应的 Suno 歌曲
+function songOfFile(path, list) {
+  const stem = path.split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
+  const id = (stem.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] ?? stem.match(/\(([0-9a-z_-]{8})\)$/i)?.[1] ?? '').toLowerCase();
+  if (id) return list.find((item) => item.id.toLowerCase().startsWith(id));
+  // 旧版桥接存成「歌手 - 歌名」，网页下载的就是歌名
+  const names = [stem, stem.split(' - ').slice(1).join(' - ')].map((name) => name.trim().toLowerCase()).filter((name) => name.length > 1);
+  return list.find((item) => names.includes(String(item.title).trim().toLowerCase()));
+}
+
+async function fileTimeline() {
+  const mark = await timelineMark(ppro);
+  if (mark === timelineSeen) return;
+  const fresh = (await timelineMusic(ppro)).filter((path) => !filedPaths.has(path));
+  if (fresh.length) {
+    const known = () => [...songNotes.values(), ...songs, ...recentSongs];
+    // 有认不出的就读一次最近 100 首（只读，不扣积分），10 分钟内不重复读
+    if (connectedNow && Date.now() - recentAt > 600000 && fresh.some((path) => !songOfFile(path, known()))) {
+      recentAt = Date.now();
+      try { recentSongs = await suno.listSongs({ source: 'recent', limit: 100 }); } catch { /* 只按文件名分类 */ }
+    }
+    const items = fresh.map((path) => ({ path, song: songOfFile(path, known()) }));
+    const unsaved = [...new Map(items.filter(({ song }) => song && !songNotes.has(song.id)).map(({ song }) => [song.id, song])).values()];
+    if (unsaved.length) {
+      const saved = await libraryServer.saveSongs(unsaved.map((song) => ({ id: song.id, title: song.title, prompt: song.prompt || '' })));
+      for (const note of saved) songNotes.set(note.id, note);
+      renderPresets();
+    }
+    const result = await libraryServer.addTimeline(items.map(({ path, song }) => ({ path, id: song?.id })));
+    for (const path of fresh) filedPaths.add(path);
+    const added = result.added ?? [];
+    if (added.length && !busy) {
+      const loose = added.filter((track) => !track.tags.length).length;
+      notice(added.length === 1
+        ? `时间线上的「${added[0].name}」已收进后台「全部曲目」，类型：${added[0].tags.map(moodLabel).join('、') || '没认出来，在后台「未归类」里'}。`
+        : `已把时间线上的 ${added.length} 首音乐收进后台「全部曲目」并分类${loose ? `，${loose} 首没认出类型，在后台「未归类」里` : ''}。`);
+    }
+  }
+  timelineSeen = mark;   // 后台没开会在上面抛错，下一轮重试
+}
+
+setInterval(async () => {
+  if (busy || filing || !sunoOnline) return;
+  filing = true;
+  try { await fileTimeline(); } catch { /* 没开序列或后台没开，下一轮再看 */ } finally { filing = false; }
+}, 8000);
+
+// ---------- 按类型套用提示词（配乐方案页） ----------
+let presetBlock = '';   // 上次套用时加进去的那段，再套用就替换它
+function renderPresets() {
+  const ready = [...songNotes.values()].filter((note) => note.prompt);
+  const count = (id) => ready.filter((note) => note.tags.includes(id)).length;
+  const types = MOODS.filter((mood) => count(mood.id)).map((mood) => ({ value: mood.id, label: `${mood.label}（${count(mood.id)}）` }));
+  const loose = ready.filter((note) => !note.tags.length).length;
+  if (loose) types.push({ value: '_none', label: `未分类（${loose}）` });
+  setOptions(byId('preset-type'), types, '还没有存过');
+  renderPresetSongs();
+}
+
+function renderPresetSongs() {
+  const type = byId('preset-type').value;
+  const list = [...songNotes.values()].filter((note) => note.prompt && (type === '_none' ? !note.tags.length : note.tags.includes(type)));
+  setOptions(byId('preset-song'), list.map((note) => ({ value: note.id, label: note.title })), '—');
+  showPreset();
+}
+
+function showPreset() {
+  const note = songNotes.get(byId('preset-song').value);
+  byId('preset-text').textContent = note?.prompt || '在「歌曲库」勾选喜欢的歌，会自动分好类型，把它的风格描述存到这里。';
+  byId('preset-use').disabled = !note?.prompt;
+  byId('preset-drop').disabled = !note?.prompt;
+}
+
+byId('preset-type').addEventListener('change', renderPresetSongs);
+byId('preset-song').addEventListener('change', showPreset);
+
+on('preset-use', async () => {
+  const note = songNotes.get(byId('preset-song').value);
+  if (!note?.prompt) throw new Error('先选一条提示词。');
+  if (threeMode() && !pieces.length) throw new Error('还没有分段提示词：先点「分析本集」，再套用风格。');
+  // 已有本集方案就放在最前面当风格要求，不覆盖剧情点
+  const add = (text) => {
+    const rest = (presetBlock && text.startsWith(presetBlock) ? text.slice(presetBlock.length) : text).trim();
+    const block = rest ? `Style reference: ${note.prompt}\n\n` : note.prompt;
+    if ((block + rest).length > 3000) throw new Error('加上这条会超过 3000 字符，请先压缩下面的提示词。');
+    return { block, text: block + rest };
+  };
+  const made = (threeMode() ? pieces.map((piece) => piece.prompt) : [textOf('prompt')]).map(add);
+  presetBlock = made[0].block;
+  if (threeMode()) usePieces(pieces.map((piece, i) => ({ ...piece, prompt: made[i].text })));
+  else byId('prompt').value = made[0].text;
+  notice(`已套用「${note.title}」的风格，看一眼再点生成。`);
+});
+
+// ---------- 歌曲库 → 配乐方案、候选落轨：现成的歌按类型推荐，和生成的版本一起选 ----------
+let suggestSeen = '';
+let suggested = [];            // 每一首（整集一首时只有一项）对应的推荐 [{ song, reasons }]
+const songTracks = new Map();  // 歌曲 id → 打过标签的曲目，歌没变就不重算
+
+// 歌曲库里看得到的歌：最近生成的、列表里的、存过类型的，合成一份
+function shelfSongs() {
+  const all = new Map();
+  for (const song of [...songNotes.values(), ...recentSongs, ...songs]) all.set(song.id, { ...all.get(song.id), ...song });
+  const own = new Set((job?.clips ?? []).filter((clip) => !clip.lib).map((clip) => clip.id));
+  return [...all.values()].filter((song) => !own.has(song.id)).map((song) => ({ ...song, tags: songNotes.get(song.id)?.tags ?? [], prompt: song.prompt || songNotes.get(song.id)?.prompt || '' }));
+}
+
+function shelfTrack(song) {
+  const key = JSON.stringify([song.title, song.prompt, song.tags]);
+  const known = songTracks.get(song.id);
+  if (known?.key === key) return known.track;
+  const track = makeTrack({ path: 'song.wav', title: song.title, genre: song.prompt, llmTags: song.tags });
+  songTracks.set(song.id, { key, track });
+  return track;
+}
+
+// 每 10 分钟最多读一次最近 100 首（只读，不扣积分）
+let shelving = false;
+async function readShelf() {
+  if (shelving || busy || !connectedNow || !episode || Date.now() - recentAt < 600000 || !cueRows(textOf('cues')).length) return;
+  shelving = true;
+  recentAt = Date.now();
+  try { recentSongs = await suno.listSongs({ source: 'recent', limit: 100 }); renderShelf(); } catch { /* 先用存过类型的歌推荐 */ } finally { shelving = false; }
+}
+setInterval(readShelf, 3000);
+
+const spansNow = () => (threeMode() ? pieces.map((piece, i) => ({ n: i + 1, start: piece.start, end: piece.end })) : episode ? [{ start: 0, end: episode.duration }] : []);
+
+const withMark = (cue) => ({ ...cue, kind: cueMarks[cue.text]?.kind, moods: cueMarks[cue.text]?.moods });
+
+function findSuggested() {
+  const cues = cueRows(textOf('cues'));
+  const shelf = shelfSongs();
+  const spans = cues.length ? spansNow() : [];
+  const seen = JSON.stringify([spans, cues, cues.map((cue) => [cueMarks[cue.text]?.kind, cueMarks[cue.text]?.moods]), shelf.map((song) => [song.id, song.tags, song.duration, song.prompt.length])]);
+  if (seen === suggestSeen) return;
+  suggestSeen = seen;
+  const list = shelf.map((song) => ({ song, track: shelfTrack(song) }));
+  suggested = spans.map((span) => pickSongs(list, cues.filter((cue) => cue.time >= span.start && cue.time < span.end)
+    .map(withMark), span.end - span.start, threeMode() ? undefined : span.end - 0.7));   // 整集一首不能比序列短
+}
+
+function renderShelf() {
+  findSuggested();
+  const spans = spansNow();
+  for (const n of [0, ...PIECES]) {
+    const box = byId(`shelf-${n}`);
+    const at = threeMode() ? n - 1 : n === 0 ? 0 : -1;
+    const list = at >= 0 && spans[at] ? suggested[at] ?? [] : [];
+    const rows = list.map(({ song, reasons }) => [song, `${song.title}${Number.isFinite(song.duration) ? ` · ${clock(song.duration)}` : ''} · ${reasons.join('、')}`, Boolean(job?.clips.some((clip) => clip.id === song.id))]);
+    const seen = JSON.stringify(rows.map(([song, text, added]) => [song.id, text, added]));
+    if (box.shelfSeen === seen) continue;
+    box.shelfSeen = seen;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    if (!rows.length) continue;
+    box.append(part('p', 'take-note', '歌曲库里合适的（不用花积分生成）'));
+    for (const [song, text, added] of rows) {
+      const row = part('div', 'shelf-row');
+      const add = part('button', 'take-use', added ? '✓ 已加入' : '加入候选');
+      add.addEventListener('click', async () => {
+        if (busy || add.textContent !== '加入候选') return;
+        try { shelfNotice(addToResults(await currentEpisode(), [{ song, n: spansNow()[at]?.n }])); } catch (error) { notice(friendly(error), true); }
+      });
+      row.append(part('span', 'take-title', text), add);
+      box.append(row);
+    }
+  }
+  byId('shelf-all').style.display = suggested.some((list) => list.length) ? 'block' : 'none';
+}
+
+function shelfNotice(count) {
+  notice(count ? `已把歌曲库的 ${count} 首放进「候选落轨」，点 ▶ 试听，点「用这版」选用。` : '这些歌已经在「候选落轨」里了。');
+}
+
+const byPart = (a, b) => (a.part ?? 0) - (b.part ?? 0) || Number(Boolean(a.lib)) - Number(Boolean(b.lib));
+
+// 当前候选是不是按现在的分法来的
+function sameSplit(current) {
+  if (!job || job.sequence !== current.id || Math.abs(job.duration - current.duration) > 0.005) return false;
+  if (!threeMode()) return !job.parts;
+  return job.parts?.length === pieces.length && job.parts.every((item, i) => item.start === pieces[i].start && item.end === pieces[i].end);
+}
+
+// 重新生成时，已经放进来的歌曲库歌曲留着
+const keptSongs = (current) => (sameSplit(current) ? job.clips.filter((clip) => clip.lib) : []);
+const keptPicks = (kept) => Object.fromEntries(Object.entries(job?.picks ?? {}).filter(([, id]) => kept.some((clip) => clip.id === id)));
+
+// entries: [{ song, n }]，n 是第几首，整集一首时没有
+function addToResults(current, entries) {
+  if (threeMode() && !pieces.length) throw new Error('这一集还没分成三首：先在「配乐方案」点「分析本集」。');
+  if (!sameSplit(current)) {
+    if (job?.sequence === current.id && job.clips.some((clip) => !clip.lib)) throw new Error('候选里是按另一种分法生成的歌。先重新生成，或把「怎么生成」切回原来那种，再加歌曲库的歌。');
+    job = {
+      key: `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration, prompt: textOf('prompt'),
+      parts: threeMode() ? pieces.map((piece, i) => ({ n: i + 1, start: piece.start, end: piece.end, prompt: piece.prompt.trim() })) : undefined,
+      picks: {}, status: 'library', created: Date.now(), clips: [],
+    };
+  }
+  const fresh = entries.filter(({ song }, i) => !job.clips.some((clip) => clip.id === song.id) && entries.findIndex((item) => item.song.id === song.id) === i);
+  job.clips = [...job.clips, ...fresh.map(({ song, n }) => ({ id: song.id, part: n, title: song.title, duration: song.duration, page: song.page, completed: true, lib: true }))].sort(byPart);
+  saveJob();
+  refresh();
+  return fresh.length;
+}
+
+function dropFromResults(clip) {
+  if (sound?.id === clip.id) stopSound();
+  job.clips = job.clips.filter((item) => item.id !== clip.id);
+  if (job.picks?.[clip.part ?? 0] === clip.id) delete job.picks[clip.part ?? 0];
+  if (!job.clips.length && job.status === 'library') { try { localStorage.removeItem(jobKey(job.sequence)); } catch { /* 只影响恢复 */ } job = undefined; } else saveJob();
+  refresh();
+}
+
+// 歌曲库的歌走歌曲库自己的下载：本机有就用，要额度时走桥接
+async function shelfFile(clip) {
+  const got = await fetchLocal(songs.find((song) => song.id === clip.id) ?? clip, { anyFormat: true });
+  if (!got) throw new Error('这首要到 Suno 网页下载，已打开页面。下到保存位置后再点 ▶。');
+  const folder = await musicFolder();
+  const name = got.local.split(/[\\/]/).pop();
+  return { folder, name, kind: /\.wav$/i.test(name) ? 'wav' : 'mp3', bytes: await readBytes(folder, name) };
+}
+
+// 每一首各放一首最合适的，同一首歌不重复用
+on('shelf-all', async () => {
+  const current = await currentEpisode();
+  findSuggested();
+  const used = new Set();
+  const entries = [];
+  spansNow().forEach((span, i) => {
+    const best = (suggested[i] ?? []).find(({ song }) => !used.has(song.id));
+    if (best) { used.add(best.song.id); entries.push({ song: best.song, n: span.n }); }
+  });
+  const count = addToResults(current, entries);
+  showView('results');
+  shelfNotice(count);
+});
+
+// 歌曲库页：勾选的歌各自放到最合适的那一首下面
+on('lib-results', async () => {
+  const current = await currentEpisode();
+  const picked = songs.filter((song) => song.checked);
+  if (!picked.length) throw new Error('请先在列表里勾选歌曲。');
+  if (threeMode() && !pieces.length) throw new Error('这一集还没分成三首：先在「配乐方案」点「分析本集」。');
+  await noteQueue;
+  const cues = cueRows(textOf('cues'));
+  const spans = spansNow();
+  const shelf = new Map(shelfSongs().map((song) => [song.id, song]));
+  const entries = picked.filter((song) => shelf.has(song.id)).map((song) => {
+    const item = { song, track: shelfTrack(shelf.get(song.id)) };
+    const fits = spans.map((span) => songFit(item, cues.filter((cue) => cue.time >= span.start && cue.time < span.end).map(withMark), span.end - span.start).score);
+    return { song, n: spans[fits.indexOf(Math.max(...fits))]?.n };
+  });
+  const count = addToResults(current, entries);
+  showView('results');
+  shelfNotice(count);
+});
+
+let dropping = '';
+on('preset-drop', async () => {
+  const note = songNotes.get(byId('preset-song').value);
+  if (!note) return;
+  if (dropping !== note.id) {
+    dropping = note.id;
+    setTimeout(() => { dropping = ''; }, 5000);
+    notice(`再点一次「删除这条」，删掉「${note.title}」存下的提示词。`);
+    return;
+  }
+  dropping = '';
+  await libraryServer.dropPrompt(note.id);
+  await loadSongNotes();
+  songs.forEach(renderSongTags);
+  notice('已删除这条提示词。');
+});
+
+const two = (n) => String(n).padStart(2, '0');
+function when(iso) {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? '' : `${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
+function renderSongs() {
+  const list = byId('lib-list');
+  while (list.firstChild) list.removeChild(list.firstChild);
+  for (const item of songs) {
+    const row = document.createElement('div');
+    row.className = 'song';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.className = 'pick';
+    box.checked = Boolean(item.checked);
+    box.addEventListener('change', () => {
+      item.checked = box.checked;
+      showCount();
+      renderSongTags(item);
+      if (item.checked) void rememberSongs([item]);
+    });
+    const info = document.createElement('div');
+    info.className = 'info';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = `${item.title}${Number.isFinite(item.duration) ? ` · ${clock(item.duration)}` : ''}${item.created ? ` · ${when(item.created)}` : ''}`;
+    if (item.free !== undefined) {
+      const badge = document.createElement('span');
+      badge.className = item.free ? 'badge free' : 'badge credit';
+      badge.textContent = item.free ? '可直接下载' : '需额度·网页下载';
+      title.appendChild(badge);
+    }
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = item.style || '';
+    info.appendChild(title);
+    info.appendChild(meta);
+    item.tagLine = document.createElement('div');
+    item.tagLine.className = 'song-tags';
+    info.appendChild(item.tagLine);
+    renderSongTags(item);
+    const play = document.createElement('button');
+    play.className = 'quiet';
+    play.textContent = '试听';
+    play.addEventListener('click', () => void listen(item));
+    const dl = document.createElement('button');
+    dl.className = 'quiet download';
+    const ready = item.local && isFormat(item.local, downloadFormat());
+    dl.textContent = ready ? '导入素材箱' : `下载 ${downloadFormat().toUpperCase()}`;
+    dl.title = ready ? '导入「04 音乐 / 当前序列名」' : '保存到所选文件夹';
+    dl.addEventListener('click', async () => {
+      try {
+        if (item.local && isFormat(item.local, downloadFormat())) await importLocalMusic([item.local]);
+        else await downloadOnly(item);
+      } catch (error) { notice(friendly(error), true); }
+    });
+    row.appendChild(box);
+    row.appendChild(info);
+    row.appendChild(play);
+    row.appendChild(dl);
+    // 已下到本机的歌可以整行拖到 Premiere 时间线或项目面板（需 Premiere 27.0+；拖拽只能带本机已有的文件）
+    if (item.local && canDragToTimeline) {
+      row.className = 'song draggable';
+      const hint = document.createElement('span');
+      hint.className = 'badge drag';
+      hint.textContent = '可拖到时间线';
+      title.appendChild(hint);
+    }
+    row.setAttribute('draggable', item.local && canDragToTimeline ? 'true' : 'false');
+    row.addEventListener('dragstart', (event) => dragSong(event, item));
+    list.appendChild(row);
+  }
+  showCount();
+}
+
+const AUDIO_TYPES = { mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/m4a', aac: 'audio/aac', aif: 'audio/aif', aiff: 'audio/x-aiff' };
+
+// Adobe 官方拖拽格式：text/plain 里放 { version: '1.0.0', items: [{ name, content_type, uri: file:///… }] }
+function dragPayload(paths) {
+  const items = [];
+  for (const path of paths) {
+    const name = String(path).split(/[\\/]/).pop();
+    const type = AUDIO_TYPES[name.slice(name.lastIndexOf('.') + 1).toLowerCase()];
+    if (!type) continue;
+    let local = String(path);
+    if (/^[A-Za-z]:\\/.test(local) || /^[A-Za-z]:\//.test(local)) local = `/${local.replace(/\\/g, '/')}`;
+    items.push({ name, display_name: name.replace(/\.[^.]+$/, ''), content_type: type, uri: `file://${encodeURI(local)}` });
+  }
+  return items.length ? JSON.stringify({ version: '1.0.0', items }) : '';
+}
+
+function dragSong(event, item) {
+  if (!canDragToTimeline) {
+    event.preventDefault?.();
+    notice('请先点「导入素材箱」，再从 Premiere 项目面板拖到时间线。', true);
+    return;
+  }
+  // 拖的这首在勾选里，就把勾选的、已下载的一起带上；否则只带这一首
+  const group = item.checked ? songs.filter((entry) => entry.checked && entry.local) : [item];
+  const payload = item.local ? dragPayload(group.map((entry) => entry.local)) : '';
+  if (!payload) {
+    event.preventDefault?.();
+    notice('这首还没下到本机。先点「试听」或「下载并导入本集素材箱」，下好后就能直接拖到时间线。', true);
+    return;
+  }
+  event.dataTransfer.setData('text/plain', payload);
+  event.dataTransfer.effectAllowed = 'copyMove';
+  event.dataTransfer.dropEffect = 'copy';
+}
+
+function showCount() {
+  const checked = songs.filter((item) => item.checked).length;
+  byId('lib-count').textContent = songs.length ? `共 ${songs.length} 首，已勾选 ${checked} 首` : `点「刷新列表」读取 Suno 上的歌。`;
+}
+
+async function ensureConnected() {
+  if (!await showConnection()) { showView('settings'); throw new Error(connectHint()); }
+}
+
+on('lib-refresh', async () => {
+  await ensureConnected();
+  const source = byId('batch-source').value;
+  const limit = Number(textOf('batch-limit'));
+  if (source !== 'ids' && (!Number.isInteger(limit) || limit < 1 || limit > MAX_BATCH)) throw new Error(`数量要在 1 到 ${MAX_BATCH} 之间。`);
+  notice(`正在读取 Suno 歌曲…`);
+  if (source === 'ids') {
+    const ids = parseIds(textOf('batch-ids'));
+    if (!ids.length) throw new Error('没有找到 Suno 歌曲链接或 ID。');
+    if (ids.length > MAX_BATCH) throw new Error(`一次最多 ${MAX_BATCH} 首。`);
+    songs = [];
+    for (const id of ids) songs.push(await suno.songById(id));
+  } else {
+    if (source === 'search' && !textOf('batch-query').trim()) throw new Error('请输入搜索词。');
+    songs = await suno.listSongs({ source, limit, query: textOf('batch-query') });
+  }
+  if (batchFolder) {
+    const files = await batchFolder.getEntries();
+    const paths = new Map(files.map((file) => [file.name, file.nativePath]));
+    for (const song of songs) {
+      const [first, second] = downloadFormat() === 'wav' ? ['wav', 'mp3'] : ['mp3', 'wav'];
+      song.local = paths.get(fileName(song, first)) ?? paths.get(fileName(song, second));
+    }
+  }
+  await loadSongNotes();
+  renderSongs();
+  notice(`读到 ${songs.length} 首。勾选后可下载导入本集，点「试听」先听。`);
+});
+
+on('lib-all', async () => {
+  songs.forEach((item) => { item.checked = true; });
+  renderSongs();
+  if (songs.length) await rememberSongs([...songs]);
+});
+on('lib-none', async () => { songs.forEach((item) => { item.checked = false; }); renderSongs(); });
+
+// 把一首歌保存到用户选定的目录，返回 { local, via }；
+// via='local' 已存在 / 'download' 直接下载 / 'bridge' 桥接录制 / null 需网页下载。
+// 试听和「仅下载」都走这里，区别只是下载后要不要播放。
+// anyFormat：试听时本机有哪种格式就放哪种，不重复下载
+async function fetchLocal(item, { anyFormat = false } = {}) {
+  const format = downloadFormat();
+  const folder = await musicFolder();
+  if (!folder) return null;
+  const name = fileName(item, format);
+  const knownName = item.local?.split(/[\\/]/).pop();
+  for (const savedName of [knownName, name, fileName(item, format === 'wav' ? 'mp3' : 'wav')]) {
+    if (!savedName || (!anyFormat && !isFormat(savedName, format)) || !await exists(folder, savedName)) continue;
+    const local = (await folder.getEntry(savedName)).nativePath;
+    if (item.local !== local) { item.local = local; renderSongs(); }
+    return { local, via: 'local' };
+  }
+  // 旧版缓存只有 MP3
+  const migrated = (anyFormat || format === 'mp3') && await restoreCachedMusic(folder, fileName(item, 'mp3'), 'preview', `${item.id}.mp3`);
+  if (migrated) {
+    item.local = migrated;
+    renderSongs();
+    return { local: migrated, via: 'local' };
+  }
+  await ensureConnected();
+  notice(`正在准备：${item.title}`);
+  const check = await suno.probe(item.id, format);
+  item.free = check.free;
+  item.pending = check.pending;
+  if (!check.free) {
+    // 需额度：先试本地桥接服务（用你自己的 Chrome+cookie 从播放器录，不花额度）
+    let bridgeHint = '';
+    let bridgeTried = false;
+    const diag = await bridgeReady();
+    bridgeHint = diag.ready ? '' : diag.hint;
+    if (diag.ready) {
+      bridgeTried = true;
+      notice(`正在用本地桥接下载：${item.title}（${bridgeEstimate(item)}，不花额度）…`);
+      const outDir = folder.nativePath;
+      const page = item.page || `https://suno.com/song/${item.id}`;
+      const result = await bridge.download({ url: page, outDir, format });
+      if (result.ok && result.files.length) {
+        const local = await keepBridgeFile(folder, item, result.files[0].path, format);
+        if (item.local !== local) { item.local = local; renderSongs(); }
+        return { local, via: 'bridge' };
+      }
+      notice(`桥接下载失败：${result.message}。已改用网页打开。`, true);
+      // 失败后再体检一次：把「登录过期 / 存的不是 __session」这类原因说出来，而不是含糊退回网页
+      const after = await bridge.diagnose();
+      bridgeHint = after.ready
+        ? `这次是录制本身失败（${result.message}），登录没问题，稍后重试即可`
+        : after.hint;
+    }
+    renderSongs();
+    await openPage(item);
+    const bridgeTail = bridgeHint
+      ? '不花额度：' + bridgeHint.replace(/。$/, '')
+      : (bridgeTried ? '本地桥接这次没录成功，可到曲库后台的「设置与日志」看原因。'
+        : '启用本地桥接可不花额度自动下');
+    notice(`「${item.title}」需要额度，已在浏览器打开 Suno 页面。下载到保存位置后会自动导入，${bridgeTail}。`, true);
+    return null;
+  }
+  await writeBytes(folder, name, await suno.download(item.id, format));
+  const local = (await folder.getEntry(name)).nativePath;
+  if (item.local !== local) { item.local = local; renderSongs(); }
+  return { local, via: 'download' };
+}
+
+// 试听：下载到本机 + 在源监视器播放
+async function listen(item) {
+  try {
+    const got = await fetchLocal(item, { anyFormat: true });
+    if (!got) return;
+    await playScore(ppro, got.local);
+    notice(`源监视器正在播放${got.via === 'bridge' ? '（桥接下载，未花额度）' : ''}：${item.title}`);
+  } catch (error) {
+    notice(error.message ?? String(error), true);
+  }
+}
+
+// 仅下载：弄到本机但不播放，下好即可拖到时间线
+async function downloadOnly(item) {
+  try {
+    const got = await fetchLocal(item);
+    if (!got) return; // 需网页下载的已经打开页面，等自动导入
+    await rememberSongs([item]);
+    await fileSongs([got.local]);
+    const via = got.via === 'bridge' ? '（桥接下载，未花额度）' : '';
+    notice(`「${item.title}」已下到本机${via}：${got.local}。点「导入素材箱」后可从项目面板拖到时间线。`);
+  } catch (error) {
+    notice(error.message ?? String(error), true);
+  }
+}
+
+async function openPage(item) {
+  const page = item.page || `https://suno.com/song/${item.id}`;
+  await shell.openExternal(page, `在 Suno 网页打开这首歌`);
+}
+
+function showBatch(current) {
+  const s = current.summary();
+  const marks = { done: '✓', skipped: '＝', error: '✗', needs_credit: '¥', downloading: '…', queued: '·', cancelled: '－' };
+  const head = { working: '下载中', done: '已完成', cancelled: '已取消' }[s.status] ?? s.status;
+  byId('batch-status').textContent = `${head}：${s.done + s.skipped + s.failed + s.needsCredit}/${s.total}（下载 ${s.done}，已存在 ${s.skipped}，失败 ${s.failed}${s.needsCredit ? `，需网页下载 ${s.needsCredit}` : ''}）`;
+  byId('batch-list').textContent = current.items.map((item) => `${marks[item.state] ?? item.state} ${item.title}${item.message && item.state !== 'needs_credit' ? ` — ${item.message}` : ''}`).join('\n');
+  byId('batch-cancel').style.display = s.status === 'working' ? 'block' : 'none';
+  byId('batch-start').disabled = s.status === 'working';
+}
+
+on('batch-folder', selectMusicFolder);
+
+async function importPaths(paths) {
+  if (!paths.length) return null;
+  const current = await currentEpisode();
+  const result = await importToEpisode(ppro, paths, current.name);
+  return result;
+}
+
+async function importLocalMusic(paths) {
+  const result = await importPaths(paths);
+  if (result) notice(`已导入「04 音乐 / ${result.bin}」。可在 Premiere 的项目面板拖到音轨。`);
+}
+
+on('lib-import-local', async () => {
+  const folder = await musicFolder();
+  if (!folder) return;
+  const files = await fs.getFileForOpening({
+    initialLocation: folder, allowMultiple: true, types: Object.keys(AUDIO_TYPES),
+  });
+  const selected = Array.isArray(files) ? files : (files ? [files] : []);
+  await importLocalMusic(selected.map((file) => file.nativePath));
+});
+
+on('batch-start', async () => {
+  if (!batchFolder) throw new Error('请先选择保存位置。');
+  await ensureConnected();
+  const current = await currentEpisode();
+  const picked = songs.filter((item) => item.checked);
+  if (!picked.length) throw new Error('请先在列表里勾选要下载的歌。');
+  const folder = batchFolder;
+  const format = downloadFormat();
+  batch = new Batch({
+    suno: suno, format, onChange: showBatch,
+    files: { exists: (name) => exists(folder, name), write: (name, bytes) => writeBytes(folder, name, bytes) },
+  });
+  batch.useItems(picked);
+  notice(`开始下载 ${picked.length} 首…`);
+  const s = await batch.run();
+  for (const item of batch.items) {
+    const song = songs.find((entry) => entry.id === item.id);
+    if (song && ['done', 'skipped'].includes(item.state)) song.free = true;
+    if (song && item.state === 'needs_credit') song.free = false;
+  }
+  renderSongs();
+  // 下好的（含已存在的）导入本集素材箱
+  const paths = [];
+  for (const item of batch.items) {
+    if (!['done', 'skipped'].includes(item.state)) continue;
+    try {
+      const path = (await folder.getEntry(item.file.split(/[\\/]/).pop())).nativePath;
+      paths.push(path);
+      const song = songs.find((entry) => entry.id === item.id);
+      if (song) song.local = path;
+    } catch { /* 文件被移走 */ }
+  }
+  renderSongs(); // 下好的行变成可拖
+  let imported = await importPaths(paths);
+  // 需要额度的：先试本地桥接服务（Chrome+cookie 录播放器，不花额度），失败再回退开网页+startWatch
+  const web = batch.items.filter((item) => item.state === 'needs_credit');
+  let bridged = 0;
+  let bridgePaths = [];
+  let bridgeTried = false;
+  let bridgeHint = '';
+  const bridgeDiag = web.length ? await bridgeReady() : { ready: false };
+  bridgeHint = bridgeDiag.ready ? '' : bridgeDiag.hint;
+  if (web.length && bridgeDiag.ready) {
+    bridgeTried = true;
+    notice(`本地桥接已就绪，正在用你自己的 Chrome 下载 ${web.length} 首需额度的歌（${bridgeEstimateText(web)}，不花额度）…`);
+    for (const item of web) {
+      const song = songs.find((entry) => entry.id === item.id) ?? item;
+      const page = song.page || `https://suno.com/song/${item.id}`;
+      const result = await bridge.download({ url: page, outDir: folder.nativePath, format });
+      if (result.ok && result.files.length) {
+        const saved = await keepBridgeFile(folder, song, result.files[0].path, format);
+        bridgePaths.push(saved);
+        bridged++;
+        item._bridgeDone = true;
+        song.local = saved;
+      }
+    }
+    if (bridgePaths.length) {
+      const r = await importToEpisode(ppro, bridgePaths, current.name);
+      if (r) imported = imported || r;
+    }
+  }
+  await fileSongs([...paths, ...bridgePaths]);
+  renderSongs();
+  // 桥接没下成的（或没启用桥接）：打开 Suno 页面 + 监视保存位置自动导入
+  const fallback = web.filter((item) => !item._bridgeDone);
+  for (const item of fallback.slice(0, 10)) await openPage(songs.find((entry) => entry.id === item.id) ?? item);
+  if (fallback.length) await startWatch(folder, current.name);
+  const parts = [];
+  if (imported) parts.push(`已导入 ${paths.length + bridgePaths.length} 首到「04 音乐 / ${imported.bin}」`);
+  if (bridged) parts.push(`其中 ${bridged} 首用本地桥接下载（未花额度）`);
+  if (fallback.length) parts.push(`${fallback.length} 首需网页下载，已打开${fallback.length > 10 ? '前 10 首的' : ''} Suno 页面；下载到保存位置后自动导入`);
+  if (!bridgeTried && web.length) parts.push(bridgeHint ? `不花额度：${bridgeHint}` : '启用本地桥接后这些歌可不花额度自动下');
+  notice(parts.join('；') || `下载结束：${s.done} 首。`, s.failed > 0 || fallback.length > 0);
+});
+
+byId('batch-cancel').addEventListener('click', () => { if (batch) { batch.cancel(); notice('已取消排队中的歌，正在下的几首会下完。'); } });
+
+// 监视保存位置：出现新的 mp3/wav（大小两次不变，说明浏览器下完了）就导入本集；30 分钟后自动停
+async function startWatch(folder, episodeName, statusId = 'watch-status', source = '网页') {
+  if (watcher) watcher.stop();
+  let stopped = false;
+  const seen = new Set();
+  const sizes = new Map();
+  const deadline = Date.now() + 30 * 60_000;
+  const status = byId(statusId);
+  watcher = { stop: () => { stopped = true; status.textContent = ''; } };
+  const sizeOf = async (entry) => { try { return (await entry.getMetadata()).size; } catch { return -1; } };
+  // 基线必须在返回前建立好：否则调用方刚写下的文件会被当成「早就存在」而永远不导入。
+  for (const entry of await folder.getEntries()) seen.add(entry.name);
+  status.textContent = `正在等待${source}下载的文件出现在 ${folder.nativePath}（30 分钟内）…`;
+  void (async () => {
+    while (!stopped && Date.now() < deadline) {
+      await new Promise((done) => setTimeout(done, 3000));
+      for (const entry of await folder.getEntries()) {
+        if (seen.has(entry.name) || !/\.(mp3|wav|m4a)$/i.test(entry.name)) continue;
+        const size = await sizeOf(entry);
+        if (size > 0 && sizes.get(entry.name) === size) {
+          seen.add(entry.name);
+          try {
+            const result = await importToEpisode(ppro, [entry.nativePath], episodeName);
+            notice(`已自动导入${source}下载的「${entry.name}」到「04 音乐 / ${result.bin}」。`);
+            status.textContent = `已导入「${entry.name}」，继续等待下一首…`;
+          } catch (error) {
+            notice(`自动导入失败：${error.message}`, true);
+          }
+        } else {
+          sizes.set(entry.name, size);
+        }
+      }
+    }
+    if (!stopped) status.textContent = `已停止等待${source}下载（超过 30 分钟）。`;
+  })().catch((error) => notice(`监视下载文件夹出错：${error.message}`, true));
+}
+
+on('lib-place', async () => {
+  const current = await currentEpisode();
+  const first = songs.find((item) => item.checked);
+  if (!first) throw new Error('请先勾选一首。');
+  const trackValue = byId('track').value;
+  if (!trackValue) throw new Error('没有空音轨。请在 PR 加一条空轨后点「刷新」。');
+  if (!batchFolder) throw new Error('请先选择保存位置。');
+  const format = downloadFormat();
+  const name = fileName(first, format);
+  let entryPath = first.local;
+  if (!entryPath && await exists(batchFolder, name)) entryPath = (await batchFolder.getEntry(name)).nativePath;
+  if (!entryPath) {
+    const check = await suno.probe(first.id, format);
+    if (!check.free) { first.free = false; renderSongs(); await openPage(first); throw new Error('这首需要在 Suno 网页下载，已打开页面。下载后会出现在本集素材箱，可手动拖到时间线。'); }
+    entryPath = await writeBytes(batchFolder, name, await suno.download(first.id, format));
+  }
+  if (!first.local) { first.local = entryPath; renderSongs(); }
+  const label = trackLabels.get(trackValue) ?? '所选轨';
+  const placed = await placeOnTrack(ppro, Number(trackValue), entryPath, 0);
+  await showTracks();
+  notice(placed.alreadyPlaced ? '这首已在所选轨上。' : `已把「${first.title}」从 0 秒放到 ${label}，素材在「04 音乐 / ${current.name}」。`);
+});
+
+// 公开歌自动下载：Suno 公开页 HTML 直接带 mp4 直链，插件自己抓页面、下音频、导入素材箱。
+// 不用打开网页、不用手动点下载、不碰官方下载额度。域名白名单挡伪造链接。
+on('public-open', async () => {
+  if (!batchFolder) throw new Error('请先选择保存位置。');
+  const urls = publicSongUrls(textOf('public-links'));
+  if (!urls.length) throw new Error('请粘贴 suno.com 的公开歌曲链接（suno.com/song/…、/s/… 或 /hook/…）。');
+  const current = await currentEpisode();
+  const done = [];
+  const failed = [];
+  for (const url of urls) {
+    try {
+      byId('watch-status').textContent = `正在下载公开歌：${url}`;
+      const song = await publicSong.download(url);
+      const path = await writeBytes(batchFolder, song.name, song.bytes);
+      await importToEpisode(ppro, [path], current.name);
+      done.push(song.title);
+    } catch (error) {
+      failed.push(`${url}（${error.message}）`);
+    }
+  }
+  byId('watch-status').textContent = '';
+  byId('public-links').value = '';
+  const okText = done.length ? `已自动下载并导入 ${done.length} 首到「04 音乐 / ${current.name}」：${done.join('、')}。` : '';
+  const failText = failed.length ? `失败 ${failed.length} 首：${failed.join('；')}` : '';
+  if (!done.length && failed.length) throw new Error(failText);
+  notice(okText + failText, failed.length > 0);
+});
+
+byId('batch-source').addEventListener('change', showBatchSource);
+byId('batch-format').addEventListener('change', () => {
+  try { localStorage.setItem(formatKey, downloadFormat()); } catch { /* 只影响下次默认 */ }
+  renderSongs();
+});
+
+// ---------- 设置：账号 ----------
+async function showAccount() {
+  const connected = await showConnection();
+  byId('account').textContent = connected ? '正在读取 Suno 账号…' : connectHint();
+  byId('suno-login').style.display = connected ? 'none' : 'block';
+  if (!connected) return;
+  try {
+    const usage = await suno.usage();
+    byId('account').textContent = `Suno 已连接 · ${usage.plan ?? '套餐未知'} · 剩余积分 ${usage.credits ?? '?'}`;
+  } catch (error) {
+    byId('account').textContent = error.message;
+    await showConnection();
+  }
+}
+
+on('suno-login', async () => {
+  const { online } = await suno.auth.status();
+  sunoOnline = online;
+  if (!online) throw new Error(connectHint());
+  const failure = await shell.openExternal(`${libraryServer.base}/#bridge`, '打开曲库后台登录 Suno');
+  if (failure) throw new Error('没能打开浏览器。直接切到「AX曲库后台」窗口，在「Suno 桥接」页登录也一样。');
+  notice('在后台页面点「登录 Suno」，登录并同意授权后，面板会自动连上。');
+});
+
+// 后台登录、断开或关闭时，面板几秒内自己跟上，不用手动刷新
+let watchingSuno = false;
+setInterval(async () => {
+  if (busy || watchingSuno) return;
+  watchingSuno = true;
+  try {
+    const before = connectedNow;
+    const wasOnline = sunoOnline;
+    const connected = await showConnection();
+    if (sunoOnline !== wasOnline) { await checkBackend(); await loadSongNotes(); await showLlm(); }
+    if (connected !== before || sunoOnline !== wasOnline) await showAccount();
+    if (connected && !before) notice('已用曲库后台的 Suno 登录。');
+  } catch { /* 下一轮再看 */ } finally { watchingSuno = false; }
+}, 5000);
+
+// ---------- MusicBuddy（腾讯音乐人）：没有开放接口，在浏览器里创作，下载后自动导入 ----------
+const BUDDY_URL = 'https://www.musicbuddy.cn/app';
+on('buddy-open', async () => {
+  const current = await currentEpisode();
+  const folder = await musicFolder();
+  if (!folder) throw new Error('请先选择保存位置，建议选浏览器的下载文件夹。');
+  await startWatch(folder, current.name, 'buddy-status', ' MusicBuddy ');
+  const failure = await shell.openExternal(BUDDY_URL, '在浏览器打开 MusicBuddy 创作音乐');
+  if (failure) throw new Error(`未能打开浏览器，请手动打开：${BUDDY_URL}`);
+  notice('在 MusicBuddy 写好歌后点下载，存进保存位置就会自动导入本集素材箱。');
+});
+on('buddy-folder-pick', async () => { if (await selectMusicFolder()) notice('已更换保存位置，再点「打开 MusicBuddy」开始等待下载。'); });
+
+// ---------- 本地音乐库：扫描 → 标签分类 → 按剧情点匹配 → 按时间铺轨 ----------
+const localTokenKey = 'ax-local-library-token';
+const localCacheKey = 'ax-local-library';
+const localIndexFile = 'local-library.json';
+const backendUrlKey = 'ax-library-backend';
+const placeText = '按剧情点时间全部铺到所选轨';
+let library = { folder: '', token: '', scannedAt: 0, tracks: [] };
+let localCues = [];
+let localSegments = [];    // 剧本分出来的段落：{ time, text, kind, tags }
+const pickedTags = new Set();      // 「按标签筛选」里亮着的标签，空 = 不限
+let filterCounts = new Map();      // 每个标签在库里有几首
+let localMatches = [];     // 统一形状：{ seconds, text, path, stem, labels, tags, score, reasons, weak }
+const localExclude = new Set();   // 「换一首」排除的曲目路径
+let localEditPath;
+let localConfirm;
+
+const readBackendUrl = () => { try { return localStorage.getItem(backendUrlKey) || DEFAULT_BASE; } catch { return DEFAULT_BASE; } };
+let libraryServer = new LibraryClient({ fetch: (...args) => fetch(...args), base: readBackendUrl() });
+let backend = { online: false, tracks: 0, root: '' };
+let backendDuration = 0;
+
+function renderBackend() {
+  const element = byId('local-backend');
+  if (!element) return;
+  element.className = backend.online ? 'description note ok' : 'description note warn';
+  element.textContent = backend.online
+    ? `后台已连接 · ${backend.tracks} 首${backend.root ? ` · ${backend.root}` : '（还没扫描）'}。扫描、打标签、匹配都走后台。`
+    : '后台没启动。双击插件目录里的 library\\AX曲库后台.exe（或 start-library-server.bat），再点「连接后台」；不开后台也能用下面的本机扫描。';
+  const mini = byId('local-backend-mini');
+  if (mini) {
+    mini.className = backend.online ? 'description note ok' : 'description note';
+    mini.textContent = backend.online
+      ? `分类后台已连接 · ${backend.tracks} 首，标签以后台为准。`
+      : '分类后台没连接（在「设置 → 本地音乐库后台」连接），现在用面板自己的扫描。';
+  }
+}
+
+async function checkBackend() {
+  const health = await libraryServer.health();
+  backend = health
+    ? { online: true, tracks: health.tracks ?? 0, root: health.root ?? '' }
+    : { online: false, tracks: 0, root: '' };
+  renderBackend();
+  syncLocalButtons();
+  return backend;
+}
+
+on('hot-check', () => checkHotUpdate(false));
+on('hot-folder', () => checkHotUpdate(true));
+
+on('local-backend-connect', async () => {
+  const url = (textOf('local-backend-url') || DEFAULT_BASE).trim().replace(/\/+$/, '');
+  if (!/^http:\/\/127\.0\.0\.1(:\d+)?$/.test(url) && !/^http:\/\/localhost(:\d+)?$/.test(url)) {
+    throw new Error('后台只在本机运行，地址应形如 http://127.0.0.1:17881。');
+  }
+  try { localStorage.setItem(backendUrlKey, url); } catch { /* 只影响下次默认 */ }
+  if (url !== libraryServer.base) resetLocalAnalysis();
+  libraryServer = new LibraryClient({ fetch: (...args) => fetch(...args), base: url });
+  byId('local-backend-url').value = url;
+  if ((await checkBackend()).online) {
+    const stats = await libraryServer.stats();
+    if (stats) {
+      byId('local-path').textContent = stats.root ? `音乐库（后台）：${stats.root}` : '后台已连接，但还没扫描音乐文件夹。';
+      byId('local-stats').textContent = stats.total
+        ? `${stats.total} 首 · 已归类 ${stats.tagged} 首${stats.top.length ? ` · ${stats.top.map((item) => `${item.label} ${item.count}`).join('、')}` : ''}`
+        : '后台还没有曲目：点「选择音乐库文件夹」让后台扫描。';
+    }
+    notice('后台已连接，扫描 / 打标签 / 匹配都走后台。');
+    return;
+  }
+  renderBackend();
+  throw new Error('连不上后台。先双击插件目录里的 library\\AX曲库后台.exe，看到窗口打开再点连接。');
+});
+
+on('local-backend-open', async () => {
+  const failure = await shell.openExternal(libraryServer.base + '/', '打开本地音乐库后台');
+  if (failure) throw new Error(`没能打开浏览器，手动访问 ${libraryServer.base}/`);
+  notice(`已在浏览器打开 ${libraryServer.base}/（后台没启动时打不开）。`);
+});
+
+const localFrame = () => new Promise((done) => setTimeout(done, 0));
+const isFolderEntry = (entry) => { try { return entry.isFolder === true; } catch { return false; } };
+
+async function saveLibrary() {
+  const text = serialize({ folder: library.folder, token: library.token, tracks: library.tracks });
+  try {
+    const dir = await fs.getDataFolder();
+    const file = await dir.createFile(localIndexFile, { overwrite: true });
+    await file.write(text, { format: storage.formats.utf8 });
+    return true;
+  } catch {
+    try { localStorage.setItem(localCacheKey, text); return true; } catch { return false; }
+  }
+}
+
+async function loadLibrary() {
+  let text = '';
+  try {
+    const dir = await fs.getDataFolder();
+    text = await (await dir.getEntry(localIndexFile)).read({ format: storage.formats.utf8 });
+  } catch {
+    try { text = localStorage.getItem(localCacheKey) ?? ''; } catch { text = ''; }
+  }
+  if (!text) return null;
+  try { return deserialize(text); } catch { return null; }
+}
+
+function renderLibrary() {
+  const stats = libraryStats(library.tracks);
+  byId('local-path').textContent = library.folder
+    ? (library.tracks.length ? `音乐库：${library.folder}` : `${library.folder}（没找到音频文件）`)
+    : '还没选音乐库。';
+  byId('local-stats').textContent = stats.total
+    ? `${stats.total} 首 · 已归类 ${stats.tagged} 首${stats.top.length ? ` · ${stats.top.join('、')}` : ''}`
+    : '扫描后显示曲目数、已归类数量和主要分类。';
+  syncLocalButtons();
+  return stats;
+}
+
+// 后台在线时曲目在后台库里，按钮不能只看本机索引
+function syncLocalButtons() {
+  const total = backend.online ? backend.tracks : library.tracks.length;
+  byId('local-tag').disabled = !total;
+  byId('local-match').disabled = !total;
+  byId('local-place').disabled = !localMatches.length;
+}
+
+// 递归扫描：只读目录名和文件名，不改动任何文件
+async function scanLibrary(folder) {
+  const root = folder.nativePath;
+  const found = [];
+  let folders = 0;
+  const queue = [{ entry: folder, depth: 0 }];
+  while (queue.length && found.length < MAX_TRACKS) {
+    const { entry, depth } = queue.shift();
+    let entries = [];
+    try { entries = await entry.getEntries(); } catch { continue; }
+    folders++;
+    for (const child of entries) {
+      if (isFolderEntry(child)) { if (depth < 8) queue.push({ entry: child, depth: depth + 1 }); continue; }
+      if (isAudio(child.name)) found.push(child.nativePath);
+      if (found.length >= MAX_TRACKS) break;
+    }
+    if (folders % 5 === 0) {
+      byId('local-stats').textContent = `正在扫描：${folders} 个文件夹，${found.length} 首…`;
+      await localFrame();
+    }
+  }
+  return { root, found };
+}
+
+async function rescan(folder) {
+  notice('正在扫描本地音乐库（只读文件名和目录，不改任何文件）…');
+  const { root, found } = await scanLibrary(folder);
+  const previous = new Map(library.tracks.map((track) => [track.path.toLowerCase(), track]));
+  const tracks = [];
+  for (const path of found) {
+    const old = previous.get(path.toLowerCase());
+    const built = makeTrack({
+      path, root, title: old?.title, artist: old?.artist, genre: old?.genre,
+      llmTags: old?.llmTags, custom: old?.custom,
+    });
+    if (built) tracks.push(built);
+  }
+  library.tracks = tracks;
+  library.folder = root;
+  library.scannedAt = Date.now();
+  resetLocalAnalysis();
+  const stats = renderLibrary();
+  const saved = await saveLibrary();
+  const judged = stats.total >= MAX_TRACKS ? `（已到 ${MAX_TRACKS} 首上限，子文件夹更深的部分没扫）` : '';
+  notice(`本地库：${tracks.length} 首，已归类 ${stats.tagged} 首${saved ? '，索引已缓存' : '，索引没能缓存，重启后要重扫'}${judged}。`);
+}
+
+// 后台在线时：扫描交给后台（后台存 SQLite，面板只读结果）
+async function scanWithBackend(root) {
+  byId('local-stats').textContent = '后台正在扫描并分类（大库要几十秒）…';
+  const result = await libraryServer.scan(root, { llm: false });
+  resetLocalAnalysis();
+  const warning = [result.scanWarning, result.warning].filter(Boolean).join('；');
+  library.tracks = [];
+  library.folder = result.root;
+  renderLibrary();
+  byId('local-path').textContent = `音乐库（后台）：${result.root}`;
+  byId('local-stats').textContent = `${result.total} 首 · 本次新增 ${result.added} · 更新 ${result.updated}${warning ? ` · ${warning}` : ''}`;
+  await checkBackend();
+  const hint = warning ? `；${warning}` : '';
+  notice(`后台分类完成：${result.total} 首（新增 ${result.added}）${hint}。要更准就点「用 DeepSeek / GPT 给文件名打标签」。`, Boolean(warning));
+  return result;
+}
+
+on('local-folder', async () => {
+  const folder = await fs.getFolder();
+  if (!folder) return;
+  library.token = '';
+  try {
+    library.token = await fs.createPersistentToken(folder);
+    localStorage.setItem(localTokenKey, library.token);
+  } catch { /* 本次仍可用，只是下次要重选 */ }
+  library.folder = folder.nativePath;
+  if ((await checkBackend()).online) { await scanWithBackend(library.folder); return; }
+  await rescan(folder);
+});
+
+on('local-rescan', async () => {
+  if ((await checkBackend()).online) {
+    const root = backend.root || library.folder;
+    if (!root) throw new Error('后台还没扫描过。请先点「选择音乐库文件夹」。');
+    await scanWithBackend(root);
+    return;
+  }
+  let folder = null;
+  // 索引里没存住授权时，退回选文件夹时另存在 localStorage 的那份
+  const token = library.token || localStorage.getItem(localTokenKey) || '';
+  try { if (token) folder = await fs.getEntryForPersistentToken(token); } catch { folder = null; }
+  if (!folder) folder = await fs.getFolder();
+  if (!folder) throw new Error('请先选择音乐库文件夹。');
+  await rescan(folder);
+});
+
+on('local-tag', async () => {
+  if ((await checkBackend()).online) {
+    byId('local-tag-status').textContent = '后台正在给曲目打标签（只发文件名）…';
+    const result = await libraryServer.tagAll();
+    await checkBackend();
+    const stats = await libraryServer.stats();
+    if (stats) byId('local-stats').textContent = `${stats.total} 首 · 已归类 ${stats.tagged} 首${stats.top.length ? ` · ${stats.top.map((item) => `${item.label} ${item.count}`).join('、')}` : ''}`;
+    byId('local-tag-status').textContent = `后台打标完成：${result.tagged ?? 0} 首。标签存在后台库里，面板直接读。`;
+    notice(`后台标签已更新（${result.tagged ?? 0} 首）。`);
+    return;
+  }
+  if (!library.tracks.length) throw new Error('请先选择并扫描本地音乐库。');
+  throw new Error('AI 打标签要用曲库后台。先打开「AX曲库后台」，再点一次。');
+});
+
+// 没有剧情点时按每段时长均分，并用落在该段内的对白文本参与匹配
+function spanCues(duration, lines, span) {
+  const cues = [];
+  for (let time = 0; time < duration - 0.5; time += span) {
+    const text = lines.filter((line) => line.start < time + span && line.end > time).map((line) => line.text).join(' ').slice(0, 200);
+    cues.push({ time: Math.round(time * 10) / 10, text, kind: 'underlay' });
+  }
+  return cues;
+}
+
+async function cuesForLocal(source, current) {
+  if (source === 'cues') {
+    const cues = parseCues(textOf('cues'));
+    if (!cues.length) throw new Error('「剧情点」框里没有可识别的时间行（例如 00:31 真相揭露，音乐抬起）。');
+    return cues;
+  }
+  if (source === 'auto') {
+    const model = await requireLlm('也可以在「剧情来源」里改选「用剧情点框」或「按对白密度分段」。');
+    notice(`正在用 ${model} 分析本集剧情（约 10–60 秒）…`);
+    const result = await analyzeEpisode({
+      ask: askModel,
+      cut: await cutNow(), duration: current.duration, name: current.name, srt: srtText, synopsis: textOf('synopsis'),
+    });
+    byId('brief').value = result.brief;
+    byId('cues').value = result.cues;
+    byId('prompt').value = result.prompt;
+    cueMarks = result.marks;
+    writePieces(current.duration);
+    return result.plan.cues.map(cueFromPlan);
+  }
+  const span = Math.min(120, Math.max(8, Number(textOf('local-span')) || 25));
+  const lines = srtText ? srtLines(srtText, current.duration) : [];
+  return spanCues(current.duration, lines, span);
+}
+
+// ---------- ① 剧本 → 段落 ----------
+async function buildSegments(current) {
+  const source = byId('local-source').value;
+  if (source !== 'script') {
+    const cues = await cuesForLocal(source, current);
+    return { segments: cues.map((cue) => ({ time: cue.time, text: cue.text, kind: cue.kind || 'underlay', tags: tagText(cue.text).tags })), how: '关键词' };
+  }
+  const script = textOf('local-script').trim();
+  if (!script) throw new Error('先在「① 粘贴剧本」里贴上本集剧本；没有剧本可以把「剧情来源」改成自动分析。');
+  const status = await showLlm();
+  if (!status?.ready) return { segments: scriptSegments(script, current.duration), how: `关键词粗分，${status ? '在后台设好模型' : '打开曲库后台'}会更准` };
+  notice(`正在用 ${status.label} 分析剧本（约 10–60 秒）…`);
+  return { segments: await analyzeScript({ ask: askModel, script, duration: current.duration }), how: status.label };
+}
+
+function moodLabel(id) { return MOOD_BY_ID.get(id)?.label ?? id; }
+
+function renderSegments() {
+  const list = byId('local-segments');
+  while (list.firstChild) list.removeChild(list.firstChild);
+  for (const segment of localSegments) {
+    const row = document.createElement('div');
+    row.className = 'song';
+    const info = document.createElement('div');
+    info.className = 'info';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = `${clock(segment.time)} · ${KIND_LABEL[segment.kind] ?? '铺底'}`;
+    const tags = document.createElement('span');
+    tags.className = 'seg-tags';
+    tags.textContent = segment.tags.length ? `　${segment.tags.map(moodLabel).join('、')}` : '　（没认出情绪）';
+    title.appendChild(tags);
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = segment.text || '—';
+    info.appendChild(title);
+    info.appendChild(meta);
+    row.appendChild(info);
+    list.appendChild(row);
+  }
+}
+
+// ---------- ② 按标签筛选 ----------
+async function libraryTracksForFilter() {
+  if ((await checkBackend()).online) {
+    const data = await libraryServer.exportAll();
+    if (!Array.isArray(data?.tracks)) throw new Error('无法读取后台曲库标签，请检查连接后重新分析。');
+    return data.tracks;
+  }
+  return library.tracks;
+}
+
+function renderFilter() {
+  const box = byId('local-filter');
+  while (box.firstChild) box.removeChild(box.firstChild);
+  const used = [...new Set(localSegments.flatMap((segment) => segment.tags))];
+  for (const id of used) {
+    const count = filterCounts.get(id) ?? 0;
+    const chip = document.createElement('button');
+    chip.className = `chip${pickedTags.has(id) ? ' on' : ''}${count ? '' : ' none'}`;
+    chip.textContent = `${moodLabel(id)} · ${count} 首`;
+    chip.title = count ? '点一下切换：亮着的标签才参与匹配' : '曲库里没有这类歌，这段建议用 Suno 现生成';
+    chip.addEventListener('click', () => {
+      if (pickedTags.has(id)) pickedTags.delete(id); else pickedTags.add(id);
+      clearLocalMatches();
+      renderFilter();
+    });
+    box.appendChild(chip);
+  }
+  if (!used.length) {
+    byId('local-pool').textContent = localSegments.length ? '剧本里没认出情绪标签，匹配时会在整个曲库里挑。' : '先在上一步分析剧本。';
+    return;
+  }
+  const missing = used.filter((id) => !filterCounts.get(id)).map(moodLabel);
+  byId('local-pool').textContent = [
+    pickedTags.size ? `每段只在自己亮着的标签里挑歌（共 ${pickedTags.size} 个标签）` : '没点亮标签：每段在整个曲库里挑',
+    missing.length ? `曲库里没有：${missing.join('、')}（这几段建议用 Suno 生成，或去后台给歌补标签）` : '',
+  ].filter(Boolean).join('。') + '。';
+}
+
+// 剧本、序列或筛选条件变化后，旧结果不能继续铺轨。
+let analysisRevision = 0;
+let confirmedTrack;
+function cancelLocalConfirm() {
+  clearTimeout(localConfirm);
+  localConfirm = undefined;
+  confirmedTrack = undefined;
+  byId('local-place').textContent = placeText;
+}
+
+function clearLocalMatches() {
+  localCues = [];
+  localMatches = [];
+  localExclude.clear();
+  localEditPath = undefined;
+  byId('local-edit-name').textContent = '未选择曲目';
+  byId('local-tags-value').value = '';
+  renderMatches();
+  byId('local-match-status').textContent = '请重新匹配歌曲。';
+}
+
+function resetLocalAnalysis() {
+  analysisRevision++;
+  localSegments = [];
+  pickedTags.clear();
+  clearLocalMatches();
+  renderSegments();
+  renderFilter();
+  byId('local-script-status').textContent = '请重新分析当前序列的剧本。';
+}
+
+byId('local-track').addEventListener('change', cancelLocalConfirm);
+byId('local-script').addEventListener('input', () => {
+  const text = textOf('local-script');
+  if (useSeason(text, '粘贴的剧本')) return;
+  if (chosen()) { byId('synopsis').value = text; keepEpisode(); renderTree(); }
+  resetLocalAnalysis();
+});
+byId('cues').addEventListener('input', () => {
+  if (byId('local-source').value === 'cues') resetLocalAnalysis();
+});
+byId('local-span').addEventListener('input', resetLocalAnalysis);
+byId('local-source').addEventListener('change', () => {
+  resetLocalAnalysis();
+  byId('local-span-field').style.display = byId('local-source').value === 'srt' ? 'block' : 'none';
+});
+
+async function analyzeForLocal() {
+  const current = await currentEpisode();
+  const revision = analysisRevision;
+  const { segments, how } = await buildSegments(current);
+  if (!segments.length) throw new Error('没分出段落：剧本太短，或时间格式认不出来。');
+  const counts = tagCounts(await libraryTracksForFilter());
+  if (revision !== analysisRevision) throw new Error('分析内容已变化，请重新分析。');
+  clearLocalMatches();
+  localSegments = segments;
+  filterCounts = counts;
+  pickedTags.clear();
+  // 默认只亮曲库里有歌的标签
+  for (const id of new Set(segments.flatMap((segment) => segment.tags))) if (filterCounts.get(id)) pickedTags.add(id);
+  renderSegments();
+  renderFilter();
+  const tagged = segments.filter((segment) => segment.tags.length).length;
+  byId('local-script-status').textContent = `分成 ${segments.length} 段（${how}），${tagged} 段认出了情绪。不对可以改剧本再分析。`;
+  backendDuration = current.duration;
+  return current;
+}
+
+on('local-analyze', async () => {
+  await analyzeForLocal();
+  notice(`剧本分析完成：${localSegments.length} 段。看一下「② 按标签筛选」，然后点「按剧本匹配歌曲」。`);
+});
+
+// 后台和本机两种来源统一成同一形状，界面和落轨只认这个
+function toMatch({ seconds, text, path, stem, labels, tags, score, reasons, weak }) {
+  return {
+    seconds, text: text ?? '', path, stem: stem || baseName(path),
+    labels: labels ?? [], tags: tags ?? [], score: score ?? 0, reasons: reasons ?? [], weak: Boolean(weak),
+  };
+}
+
+// 一次匹配固定曲库来源，避免后台断线后把手改标签写进另一套索引。
+let matchServer = null;
+async function pickMusic(cues, exclude) {
+  const active = localCues;
+  if (!matchServer) {
+    return matchCues(cues, library.tracks, {
+      minScore: 7, ban: (cue, track) => exclude.has(track.path),
+    }).map(({ cue, track, score, reasons, weak }) => toMatch({
+      ...track, seconds: cue.time, text: cue.text, score, reasons, weak,
+    }));
+  }
+  const data = await matchServer.match({ cues, duration: backendDuration, reuse: false, exclude: [...exclude] });
+  if (active !== localCues) throw new Error('匹配条件已变化，请重新匹配。');
+  if (!Array.isArray(data.picks)) throw new Error('后台未返回有效的匹配列表。');
+  return data.picks.map((pick) => {
+    const cue = cues.find((item) => Math.abs(item.time - pick.time) < 0.001);
+    if (!cue || !pick.path || exclude.has(pick.path)) throw new Error('后台匹配结果与当前段落不一致。');
+    return toMatch({ ...pick, seconds: cue.time });
+  });
+}
+
+async function rematch() {
+  if (!localCues.length) return;
+  const active = localCues;
+  localMatches = [];
+  renderMatches();
+  byId('local-match-status').textContent = '正在匹配歌曲…';
+  try {
+    const matches = await pickMusic(active, localExclude);
+    if (active !== localCues) throw new Error('匹配条件已变化，请重新匹配。');
+    localMatches = matches;
+    renderMatches();
+  } catch (error) {
+    if (active === localCues) byId('local-match-status').textContent = '匹配失败，请检查曲库后重试。';
+    throw error;
+  }
+}
+
+async function swapMusic(match) {
+  const previous = localMatches;
+  const cue = localCues.find((item) => item.time === match.seconds);
+  if (!cue) throw new Error('段落已变化，请重新匹配。');
+  const exclude = new Set([...localExclude, ...previous.map((item) => item.path)]);
+  const [replacement] = await pickMusic([cue], exclude);
+  if (previous !== localMatches) throw new Error('段落已变化，请重新匹配。');
+  if (!replacement) throw new Error('没有其他可用歌曲，已保留原曲。');
+  localExclude.add(match.path);
+  if (localEditPath === match.path) {
+    localEditPath = undefined;
+    byId('local-edit-name').textContent = '未选择曲目';
+    byId('local-tags-value').value = '';
+  }
+  localMatches = previous.map((item) => item === match ? replacement : item);
+  renderMatches();
+}
+
+function renderMatches() {
+  cancelLocalConfirm();
+  syncLocalButtons();
+  const list = byId('local-list');
+  while (list.firstChild) list.removeChild(list.firstChild);
+  if (!localMatches.length) {
+    byId('local-match-status').textContent = '没有匹配到曲目：库里的音频可能都还没标签，先点上面的「打标签」，或换一批文件。';
+    return;
+  }
+  const weak = localMatches.filter((match) => match.weak).length;
+  byId('local-match-status').textContent = `${localMatches.length} 段：按剧情点时间顺序铺到所选轨${weak ? `；其中 ${weak} 段和剧情不太贴，建议这几段用 Suno 现生成` : ''}。`;
+  for (const match of localMatches) {
+    const row = document.createElement('div');
+    row.className = 'song';
+    const info = document.createElement('div');
+    info.className = 'info';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = `${clock(match.seconds)} · ${match.stem}`;
+    const badge = document.createElement('span');
+    badge.className = match.weak ? 'badge credit' : 'badge free';
+    badge.textContent = match.weak ? '不太贴' : `${Math.round(match.score)} 分`;
+    title.appendChild(badge);
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = [
+      match.labels.join('、') || '无标签',
+      match.reasons.length ? `命中 ${match.reasons.join('、')}` : '',
+      String(match.text ?? '').slice(0, 36),
+    ].filter(Boolean).join(' · ');
+    info.appendChild(title);
+    info.appendChild(meta);
+    const edit = document.createElement('button');
+    edit.className = 'quiet';
+    edit.textContent = '改标签';
+    edit.addEventListener('click', () => {
+      if (busy || !localMatches.includes(match)) return;
+      localEditPath = match.path;
+      byId('local-edit-name').textContent = match.stem;
+      byId('local-tags-value').value = (match.tags ?? []).join(', ');
+      byId('local-edit-hint').textContent = `可用标签：${MOODS.map((mood) => mood.id).join(' / ')}`;
+    });
+    const swap = document.createElement('button');
+    swap.className = 'quiet download';
+    swap.textContent = '换一首';
+    swap.addEventListener('click', async () => {
+      if (busy || !localMatches.includes(match)) return;
+      busy = true;
+      cancelLocalConfirm();
+      try {
+        await swapMusic(match);
+        notice(`已排除「${match.stem}」，${clock(match.seconds)} 这段重新匹配。`);
+      } catch (error) {
+        notice(friendly(error), true);
+      } finally { busy = false; }
+    });
+    row.appendChild(info);
+    row.appendChild(edit);
+    row.appendChild(swap);
+    list.appendChild(row);
+  }
+}
+
+on('local-match', async () => {
+  cancelLocalConfirm();
+  const online = (await checkBackend()).online;
+  if (!online && !library.tracks.length) throw new Error('请先在「音乐库」选择并扫描文件夹，或在「设置」连接分类后台。');
+  // 还没分析剧本就先分析一次
+  const current = localSegments.length ? await currentEpisode() : await analyzeForLocal();
+  if (backend.online !== online) throw new Error('曲库连接已变化，请重新匹配。');
+  clearLocalMatches();
+  localCues = musicCues(localSegments, pickedTags, current.duration);
+  if (!localCues.length) throw new Error('没有可配乐的段落，请检查留白和序列时长范围内的时间码。');
+  backendDuration = current.duration;
+  matchServer = online ? libraryServer : null;
+  await rematch();
+  if (!localMatches.length) {
+    throw new Error(online ? '后台库里没有可匹配的曲目：先让后台扫描音乐文件夹并打标签。' : '本机库里没有可匹配的曲目：先扫描，或点「打标签」。');
+  }
+  const weak = localMatches.filter((match) => match.weak).length;
+  const short = localCues.length - localMatches.length;
+  notice(`${online ? '后台' : '本机'}匹配完成：${localMatches.length} 段配乐${weak ? `，${weak} 段不太贴` : ''}${short > 0 ? `；曲库歌不够，少配了 ${short} 段` : ''}。确认后可一键铺到所选轨。`, short > 0);
+});
+
+on('local-tags-save', async () => {
+  if (!localEditPath) throw new Error('先在匹配结果里点一首的「改标签」。');
+  const ids = [...new Set(textOf('local-tags-value').split(/[\s,，、]+/).map((id) => id.trim().toLowerCase()).filter(Boolean))];
+  const unknown = ids.filter((id) => !MOOD_BY_ID.has(id));
+  if (unknown.length) throw new Error(`不认识的标签：${unknown.join('、')}。可用：${MOODS.map((mood) => mood.id).join(', ')}`);
+  const path = localEditPath;
+  cancelLocalConfirm();
+  if (matchServer) {
+    const saved = await matchServer.setTags(path, ids);
+    if (path !== localEditPath) return;
+    byId('local-edit-hint').textContent = '已写回后台库（SQLite），面板以后直接读这里的标签。';
+    localExclude.clear();
+    if (localCues.length) await rematch();
+    notice(`后台标签已保存：${baseName(path)} → ${(saved.tags ?? ids).join('、') || '（空）'}${localCues.length ? '，匹配已重算' : ''}。`);
+    return;
+  }
+  const at = library.tracks.findIndex((track) => track.path === localEditPath);
+  if (at < 0) throw new Error('这首不在当前索引里，请重新扫描。');
+  library.tracks[at] = {
+    ...library.tracks[at], tags: ids,
+    labels: ids.map((id) => MOOD_BY_ID.get(id).label), custom: ids.join(','),
+  };
+  await saveLibrary();
+  renderLibrary();
+  localExclude.clear();
+  if (localCues.length) await rematch();
+  notice(`标签已保存：${library.tracks[at].stem} → ${ids.join('、') || '（空）'}${localCues.length ? '，匹配已重算' : ''}。`);
+});
+
+on('local-place', async () => {
+  if (!localMatches.length) throw new Error('请先点「匹配本地音乐库」。');
+  const value = byId('local-track').value;
+  if (!value) throw new Error('没有空音轨。请在 PR 加一条空音轨后点右上「刷新」。');
+  if (!localConfirm || confirmedTrack !== value) {
+    cancelLocalConfirm();
+    confirmedTrack = value;
+    localConfirm = setTimeout(cancelLocalConfirm, 6000);
+    byId('local-place').textContent = '再点一次确认铺到所选空轨';
+    notice('确认后按剧情点时间铺到所选空轨。6 秒内再点一次。');
+    return;
+  }
+  cancelLocalConfirm();
+  const confirmed = localMatches;
+  const current = await currentEpisode();
+  if (confirmed !== localMatches || byId('local-track').value !== value) throw new Error('曲目或音轨已变化，请重新确认。');
+  const label = trackLabels.get(value) ?? '所选轨';
+  const placements = localMatches
+    .map((match) => {
+      const cue = localCues.find((item) => Math.abs(item.time - match.seconds) < 0.001);
+      if (!cue) throw new Error('匹配时间与剧本不一致，请重新匹配。');
+      return { path: match.path, seconds: cue.time, end: cue.end };
+    });
+  notice(`正在把 ${placements.length} 段本地音乐铺到 ${label}…`);
+  const result = await placeSegments(ppro, Number(value), placements, current);
+  await showTracks().catch(() => {});
+  const failed = result.failed.length ? `；${result.failed.length} 段未确认完成（${result.failed[0].message}）` : '';
+  const short = result.done.filter((item) => item.short).length;
+  notice(`已核实 ${result.placed} 段到 ${label}，素材在「04 音乐 / ${result.bin}」${short ? `；${short} 段音乐短于段落，尾部留空` : ''}${failed}。`, result.failed.length > 0 || short > 0);
+});
+
+// ---------- 导航与启动 ----------
+for (const name of ['score', 'results', 'batch', 'local']) byId('view-' + name).addEventListener('click', () => showView(name));
+byId('view-settings').addEventListener('click', () => { showView(view === 'settings' ? lastView : 'settings'); if (view === 'settings') void showAccount(); });
+byId('connection').addEventListener('click', () => { showView('settings'); void showAccount(); });
+byId('track').addEventListener('change', refresh);
+showBatchSource();
+showFormat();
+renderPresets();
+byId('local-backend-url').value = readBackendUrl();
+byId('local-edit-hint').textContent = `可用标签：${MOODS.map((mood) => mood.id).join(' / ')}`;
+void showLlm().catch(() => {});
+try { refresh(); } catch (error) { notice(friendly(error), true); }
+
+// 面板入口：装了热更新外壳时 boot.js 已经登记，这里只挂 show 回调；没有外壳（直接加载）时自己登记
+const panelShow = () => { if (!episode && !busy) void syncSequence().catch(() => {}); };
+if (globalThis.__hotShell) globalThis.__axPanelShow = panelShow;
+else entrypoints.setup({ panels: { axSuno: { show: panelShow } } });
+showBundle();
+
+void (async () => {
+  await showConnection().catch(() => {});
+  await loadSongNotes().catch(() => {});
+  try {
+    const token = localStorage.getItem(folderPreference);
+    if (token) { batchFolder = await fs.getEntryForPersistentToken(token); showFolderName(batchFolder); }
+  } catch { /* 文件夹被移动后重新选择即可 */ }
+  // 本地库：先加载本机缓存的索引（不等后台，后台离线也能马上用），再看后台在不在
+  try {
+    const restored = await loadLibrary();
+    if (restored) library = restored;
+    if (!library.token) library.token = localStorage.getItem(localTokenKey) || '';
+    if (library.token) {
+      try { const folder = await fs.getEntryForPersistentToken(library.token); if (folder) library.folder = folder.nativePath; } catch { /* 重选即可 */ }
+    }
+    if (library.tracks?.length || library.folder) renderLibrary();
+  } catch { /* 索引坏了就重扫 */ }
+  try {
+    if ((await checkBackend()).online) {
+      const stats = await libraryServer.stats();
+      if (stats) {
+        byId('local-path').textContent = stats.root ? `音乐库（后台）：${stats.root}` : '后台已连接，但还没扫描音乐文件夹。';
+        byId('local-stats').textContent = stats.total
+          ? `${stats.total} 首 · 已归类 ${stats.tagged} 首${stats.top.length ? ` · ${stats.top.map((item) => `${item.label} ${item.count}`).join('、')}` : ''}`
+          : '后台还没有曲目：点「选择音乐库文件夹」让后台扫描。';
+      }
+    }
+  } catch { renderBackend(); }
+})();

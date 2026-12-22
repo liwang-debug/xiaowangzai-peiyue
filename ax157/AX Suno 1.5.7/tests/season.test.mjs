@@ -63,8 +63,8 @@ test('剧情点并成三首，各写一份提示词', () => {
   for (const tag of Object.values(three)) delete tag.kind;
   marks['事1 — music 1'].piece = undefined;
   assert.deepEqual(spans(marks), spans({}));
-  assert.deepEqual(spans({}, cues.slice(0, 2)), [[0, 49, 1], [49, 226, 1]]);
-  assert.deepEqual(spans({}, [{ time: 0, text: 'a' }, { time: 5, text: 'b' }, { time: 9, text: 'c' }], 20), [[0, 20, 3]]);
+  assert.deepEqual(spans({}, cues.slice(0, 2)), [[0, 49, 1], [49, 137.5, 1], [137.5, 226, 1]]);
+  assert.deepEqual(spans({}, [{ time: 0, text: 'a' }, { time: 5, text: 'b' }, { time: 9, text: 'c' }], 20), [[0, 5, 1],[5, 9, 1],[9, 20, 1]]);
   const made = score.piecePrompts(226, '剧情\n风格：dark strings\n避开：no choir', cues, three);
   assert.equal(made.length, 3);
   assert.match(made[1].prompt, /about 41 seconds.*part 2 of 3/);
@@ -112,14 +112,36 @@ test('分析时给剧本编号，回来的行号对得上', async () => {
   assert.deepEqual(tree.placeCues(tree.cueRows(result.cues), tree.scriptRows(script), result.marks, 60).map((cue) => [cue.row, cue.kind, cue.guess]), [[0, 'underlay', false], [6, 'accent', false]]);
 });
 
-test('服从转折点，一至五首和短段合并',()=>{
+test('服从转折点，三至五首和短段合并',()=>{
  assert.ok(score.beatLimit(80)>=5);
  const cues=[0,16,53,72,130].map((time,i)=>({time,text:'c'+i}));
  const split=ns=>score.splitPieces(cues,Object.fromEntries(cues.map((c,i)=>[c.text,{piece:ns[i]}])),150).map(c=>c.start);
- assert.deepEqual(split([1,1,1,1,1]),[0]);
- assert.deepEqual(split([1,2,2,2,2]),[0,16]);
+ assert.equal(split([1,1,1,1,1]).length,3);
+ assert.deepEqual(split([1,2,2,2,2]),[0,16,53]);
  assert.deepEqual(split([1,2,2,3,4]),[0,16,72,130]);
  assert.deepEqual(split([1,2,3,4,5]),[0,16,53,72,130]);
  cues[1].time=7;
  assert.deepEqual(split([1,2,3,4,5]),[0,53,72,130]);
+});
+
+test('稀疏剧情点也能从头到尾安排三首，短集无重叠',()=>{
+ for (const duration of [15,20,37.2,44.99,45,46.8,80.38,126.63,226]){
+  for (const times of [[0],[0,1],[0,duration/2],[0,8,12,duration-1]]){
+   const cues=times.map((time,i)=>({time,text:'beat'+i}));
+   const parts=score.splitPieces(cues,{},duration);
+   assert.equal(parts.length,3);
+   assert.equal(parts[0].start,0);
+   assert.equal(parts.at(-1).end,duration);
+   parts.forEach((p,i)=>{
+    assert.ok(p.cues.length);
+    if(i)assert.equal(p.start,parts[i-1].end);
+    assert.ok(p.end>p.start && (duration<45 || p.end-p.start>=14.99999));
+   });
+  }
+ }
+});
+test('单组优先按功能变化选两个真实切点',()=>{
+ const cues=[0,16,32,52,76].map((time,i)=>({time,text:'event'+i}));
+ const marks=Object.fromEntries(cues.map((c,i)=>[c.text,{piece:1,kind:['build','build','accent','accent','release'][i]}]));
+ assert.deepEqual(score.splitPieces(cues,marks,100).map(s=>s.start),[0,32,76]);
 });

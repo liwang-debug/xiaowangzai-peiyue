@@ -1,3 +1,7 @@
 dist/
 target/
 node_modules/
+build-local/
+*.partial
+__pycache__/
+ffmpeg.exe

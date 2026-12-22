@@ -171,15 +171,20 @@ def main():
     # 单独的曲库后台包：exe + 使用说明
     cargo = (HERE / "ax-library-rs" / "Cargo.toml").read_text(encoding="utf-8")
     back_name = "AX曲库后台-" + re.search(r'^version = "([^"]+)"', cargo, re.M).group(1) + "-Windows"
+    back_name += "（含FFmpeg）"
+    extra = ['ffmpeg.exe', 'ffmpeg.exe.sha256', 'FFmpeg-LICENSE.txt', 'FFmpeg-README.txt']
+    ff_hash = (lib_src / "ffmpeg.exe.sha256").read_text(encoding="ascii").split()[0]
+    if sha256(lib_src / "ffmpeg.exe") != ff_hash:
+        fail("FFmpeg 校验失败")
     back_zip = out / (back_name + ".zip")
     note = (tree / "dist-win" / "后台使用说明.txt").read_text(encoding="utf-8").replace("\r\n", "\n").replace("\n", "\r\n")
     if back_zip.exists():
         with zipfile.ZipFile(back_zip) as previous:
-            if previous.testzip() or previous.read(f"{back_name}/AX曲库后台.exe") != (lib_src / "AX曲库后台.exe").read_bytes():
+            if any(previous.read(f"{back_name}/{n}") != (lib_src/n).read_bytes() for n in extra) or previous.testzip() or previous.read(f"{back_name}/AX曲库后台.exe") != (lib_src / "AX曲库后台.exe").read_bytes():
                 raise RuntimeError("同版本后台包与当前程序不一致，请检查版本")
     else:
         write_zip(back_zip, [(f"{back_name}/AX曲库后台.exe", (lib_src / "AX曲库后台.exe").read_bytes()),
-                         (f"{back_name}/使用说明.txt", b"\xef\xbb\xbf" + note.encode("utf-8"))])
+                         (f"{back_name}/使用说明.txt", b"\xef\xbb\xbf" + note.encode("utf-8"))] + [(f"{back_name}/{n}",(lib_src/n).read_bytes()) for n in extra])
     print(f"[OK] {back_zip.name}  sha256 {sha256(back_zip)}")
 
     package = out / f"{NAME}-{version}-Windows（安装包）.zip"

@@ -289,6 +289,9 @@ button.take-use { width: auto; min-height: 24px; padding: 2px 9px; margin: 0; fo
 .placement-error { color: #ffa489; }
 .placement-done { color: #78ddb2; }
 .placement-pending { color: #a8baff; }
+.take-drag { margin: 5px 0 0; padding: 5px 8px; font-size: 11px; color: #9da4b9; border-radius: 5px; }
+.take-drag.ready { color: #c6ceff; background: #212741; cursor: grab; user-select: none; }
+.take-drag.ready:hover { background: #323b63; }
 .take-note { margin: 4px 0 0; color: #8a91a0; font-size: 11px; }
 .shelf-seek { flex-direction: row; align-items: center; height: 28px; margin: 1px 0 5px; }
 .shelf-rail { display: flex; flex: 1 1 0; height: 26px; justify-content: center; flex-direction: column; cursor: pointer; padding: 0 6px; }

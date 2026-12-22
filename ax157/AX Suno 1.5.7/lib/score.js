@@ -77,19 +77,53 @@ function splitPieces(cues, marks, duration) {
   const tags = cues.map(c => marks?.[c.text] || {});
   const grouped = tags[0].piece === 1 && tags.every(({piece},i) =>
     Number.isInteger(piece) && (!i || piece === tags[i-1].piece || piece === tags[i-1].piece+1));
+  const weightOf=(a,b)=>(b.kind && a.kind !== b.kind ? 2 : 0) + (b.change ? 1 : 0) +
+      (a.moods?.length && b.moods?.length && !a.moods.some(m=>b.moods.includes(m)) ? 2 : 0);
   const starts = [0];
   const candidates = [];
   for (let i=1;i<cues.length;i++) {
     const a=tags[i-1], b=tags[i];
     if (grouped && a.piece === b.piece) continue;
-    const weight = (b.kind && a.kind !== b.kind ? 2 : 0) + (b.change ? 1 : 0) +
-      (a.moods?.length && b.moods?.length && !a.moods.some(m=>b.moods.includes(m)) ? 2 : 0);
+    const weight = weightOf(a,b);
     candidates.push({i,weight});
   }
   for (const {i} of candidates.sort((a,b)=>b.weight-a.weight || a.i-b.i)) {
     const at = cues[i].time;
     if (starts.length>=5) break;
     if (at>=MIN_PIECE && duration-at>=MIN_PIECE && starts.every(j=>!j || Math.abs(at-cues[j].time)>=MIN_PIECE)) starts.push(i);
+  }
+  // 已有三至五首时保留原剧情边界。分组过少时联合选择两个切点，避免贪心选到中间而挤掉两侧。
+  if (starts.length < 3) {
+    const gap=duration>=45 ? MIN_PIECE : duration/5;
+    const points=[];
+    for (let i=1;i<cues.length;i++) {
+      const at=cues[i].time;
+      if (!(at>=gap && duration-at>=gap)) continue;
+      const a=tags[i-1], b=tags[i];
+      const rank=(grouped && a.piece!==b.piece ? 20 : 0) + weightOf(a,b);
+      points.push({at,rank});
+    }
+    let best=-Infinity, edges=[];
+    function consider(x,y,rank) {
+      const spans=[x,y-x,duration-y];
+      if (Math.min(...spans)<gap-1e-6) return;
+      const value=rank+Math.min(...spans)/duration;
+      if (value>best) { best=value;edges=[x,y]; }
+    }
+    // 先保留明确换曲点，再选有情绪或叙事变化的剧情点；两者都缺时才补时间边界。
+    for (const p of points) {
+      for (const q of points) consider(p.at,q.at,p.rank+q.rank+2);
+      consider(p.at,(p.at+duration)/2,p.rank+1);
+      consider(p.at/2,p.at,p.rank+1);
+    }
+    if (!edges.length) edges=[duration/3,2*duration/3];
+    return [0,...edges].map((start,i)=>{
+      const end=edges[i] ?? duration;
+      const own=cues.filter(c=>c.time>=start && c.time<end);
+      // 无新剧情点的段落承接上段音乐，不虚构新的剧情。
+      const prior=cues.filter(c=>c.time<start).at(-1) || cues[0];
+      return {start,end,cues:own.length ? own : [{...prior,time:start}]};
+    });
   }
   starts.sort((a,b)=>a-b);
   return starts.map((from,i)=>({

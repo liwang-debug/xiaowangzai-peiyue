@@ -4,6 +4,7 @@
 //       ax-library.exe --headless 只跑后台不开窗口（可配合开机启动）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod api;
+mod fleet;
 mod bridge;
 mod llm;
 mod script;
@@ -65,6 +66,7 @@ fn fail(message: &str) -> ! {
 fn begin(app: &Arc<api::App>) {
     let total = app.store.count().unwrap_or(0);
     app.store.log(format!("AX 曲库后台 {} 已启动：http://127.0.0.1:{}/ ，库里 {total} 首，数据在 {}", api::VERSION, app.port, app.store.data_path()));
+    crate::fleet::start(app.clone());
     app.bridge.clone().watch();
     app.bridge.clone().keep_login();
     if app.bridge.auto_start() {

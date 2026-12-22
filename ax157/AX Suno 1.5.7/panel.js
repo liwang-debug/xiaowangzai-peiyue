@@ -998,6 +998,8 @@ function renderPieces() {
     : episode && Math.abs(pieces[pieces.length - 1].end - episode.duration) > 0.5 ? `画面现在到 ${clock(episode.duration)}，这些提示词是按 ${clock(pieces[pieces.length - 1].end)} 写的。请重新点「分析本集」。`
     : pieces.some((piece) => !piece.use) ? `这一集分成 ${pieces.length} 首。现在是按剧情点直接拼的草稿，点上面的「按音乐 skill 写提示词」会重写成完整的提示词。`
       : `这一集分成 ${pieces.length} 首，已按音乐 skill 写好。可以直接改，也可以每首单独生成。`;
+  if (three && pieces.length && pieces.length<3) byId('piece-hint').textContent+=' 这是旧方案，点「按音乐 skill 写提示词」可按 3–5 首重分。';
+  if (three && pieces.length>=3 && episode?.duration<45) byId('piece-hint').textContent+=' 短段按至少 15 秒生成，自动导入时裁短。';
   for (const n of PIECES) {
     const piece = pieces[n - 1];
     byId(`piece-field-${n}`).style.display = piece ? 'block' : 'none';
@@ -1232,6 +1234,7 @@ function placementState(clip) {
   return state?.owner===job && state.track===byId('track').value ? state : null;
 }
 function placementStep(clip,track,phase,text) {
+  if ((phase==='error'||phase==='done') && typeof reportPanel==='function') reportPanel(phase);
   placementStates.set(clip.id,{owner:job,track,phase,text});
   renderTakes();
 }
@@ -1261,7 +1264,8 @@ async function placeChosen(clip,current,value,progress) {
   if (!part || !(part.start>=0 && part.end>part.start && part.end<=current.duration+.005)) throw new Error('分段时间已变化，请刷新。');
   const slot={label:trackLabels.get(value),id:clip.id,start:part.start,end:part.end,records:owner.placedMusic?.[value] || []};
   const index=Number(value);
-  if (await checkMusicSlot(ppro,current.sequence,index,slot)) {
+  slot.progress=progress;
+  if (await checkMusicSlot(ppro,current.sequence,index,slot,current)) {
     placementStep(clip,value,'done','已在 '+slot.label+' · '+clock(part.start));
     await focusPlaced(current,part.start);
     notice('这版已在 '+slot.label+'，未重复写入。');
@@ -1645,6 +1649,55 @@ function takeName(clip,version) {
   const name=title && title!==clip.id && !/^(?:untitled|无标题)(?: [0-9]+)?$/i.test(title) ? title : fallback;
   return (clip.completed?'':'生成中 · ')+(clip.lib?'歌曲库 · '+name:name+' · 版本 '+version);
 }
+// 只拖已有本地原曲。独立手柄不占用波形事件，拖动也不会触发自动落轨。
+function takeDragPath(clip) {
+  const path=takePaths.get(clip.id) || clip.local || (clip.lib && songs.find(s=>s.id===clip.id)?.local);
+  if (!path || !/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(path) || /[\\/]ax-preview-/i.test(path)) return '';
+  return dragPayload([path]) ? path : '';
+}
+function takeDragHandle(clip, result) {
+  if (!canDragToTimeline || !clip.completed) return null;
+  const owner=job, folder=batchFolder;
+  const node=part('div','take-drag');
+  let lastEnabled;
+  function paint() {
+    const enabled=!!takeDragPath(clip);
+    if (enabled===lastEnabled) return;
+    lastEnabled=enabled;
+    node.setAttribute('draggable',enabled?'true':'false');
+    node.className=enabled?'take-drag ready':'take-drag';
+    node.textContent=enabled?'⠿  拖到时间线  ·  原曲，手动定位':result?'下载后可将原曲拖到时间线':'选版并下载后可拖动原曲';
+  }
+  node.addEventListener('dragstart',event=>{
+    const local=takeDragPath(clip);
+    if (!local || busy || job!==owner || !event.dataTransfer) {
+      event.preventDefault?.();
+      notice(!local?'请先下载这首音频。':'任务已变化或正在处理，请稍后再拖。',true);
+      return;
+    }
+    dragSong(event,{local});
+  });
+  paint();
+  // 重开面板时只查已授权文件夹，拖动手势必须同步提供本地路径。
+  if (!takeDragPath(clip) && folder && owner?.key) {
+    (async()=>{
+      for (const ext of ['wav','mp3']) {
+        const name=clip.lib ? fileName({...clip,title:clip.title || 'Suno'},ext) : owner.key+'-'+clip.id+'-source.'+ext;
+        try {
+          const entry=await folder.getEntry(name);
+          if (job!==owner || batchFolder!==folder || takeDragPath(clip)) return;
+          if (entry?.nativePath && !entry.isFolder) {
+            takePaths.set(clip.id,entry.nativePath);
+            paint();
+            return;
+          }
+        } catch { /* 尚未下载或文件夹不可用 */ }
+      }
+    })();
+  }
+  return {node,paint};
+}
+
 function drawTake(box, clip, title, picked) {
   const result=box===byId('takes');
   const status=placementState(clip);
@@ -1665,7 +1718,7 @@ function drawTake(box, clip, title, picked) {
   });
   head.append(play, part('span', 'take-title', title), time);
   if (clip.completed) head.append(use);
-  if (result && (picked || selected)) {
+  if (result && (picked || selected || (canDragToTimeline && clip.completed))) {
     const download = part('button', 'take-use', downloads.has(clip.id) ? '下载中…' : '下载');
     download.disabled = downloads.has(clip.id);
     download.addEventListener('click', async () => {
@@ -1694,12 +1747,14 @@ function drawTake(box, clip, title, picked) {
   }
   bindWave(wave,clip);
   card.append(head, wave);
+  const drag=takeDragHandle(clip,result);
+  if (drag) card.append(drag.node);
   const state = takeState.get(clip.id);
   const note = part('p','take-note',state === 'loading' ? '正在准备试听…' : state || (takePaths.has(clip.id) ? '点 ▶ 本地试听' : '点 ▶ 在线试听'));
   card.append(note);
   if (result && status) card.append(part('p','take-note placement-'+status.phase,status.text));
   box.append(card);
-  takeNodes.push({ id: clip.id, card, note, result: box === byId('takes'), bars, play, time, length: clip.duration, waiting: !clip.peaks });
+  takeNodes.push({ id: clip.id, card, note, drag, result: box === byId('takes'), bars, play, time, length: clip.duration, waiting: !clip.peaks });
 }
 
 // ---------- 生成过程：提交 → Suno 写歌 → 出波形。Suno 不给百分比，只显示真实的步骤和已用时间 ----------
@@ -1862,6 +1917,7 @@ function warnBackend(old) {
 }
 function showWarmNotes() {
   for (const node of takeNodes) {
+    node.drag?.paint();
     if (!node.note || takeState.has(node.id)) continue;
     if (takePaths.has(node.id)) {node.note.textContent='本地试听';continue;}
     const r=warmStates.get(node.id);
@@ -2633,9 +2689,9 @@ function dragPayload(paths) {
     const name = String(path).split(/[\\/]/).pop();
     const type = AUDIO_TYPES[name.slice(name.lastIndexOf('.') + 1).toLowerCase()];
     if (!type) continue;
-    let local = String(path);
+    let local = String(path).replaceAll('\\','/');
     if (/^[A-Za-z]:\\/.test(local) || /^[A-Za-z]:\//.test(local)) local = `/${local.replace(/\\/g, '/')}`;
-    items.push({ name, display_name: name.replace(/\.[^.]+$/, ''), content_type: type, uri: `file://${encodeURI(local)}` });
+    items.push({ name, display_name: name.replace(/\.[^.]+$/, ''), content_type: type, uri: 'file:'+(local.startsWith('//')?'':'//')+encodeURI(local).replaceAll('#','%23').replaceAll('?','%3F') });
   }
   return items.length ? JSON.stringify({ version: '1.0.0', items }) : '';
 }
@@ -3740,8 +3796,12 @@ else entrypoints.setup({ panels: { axSuno: { show: panelShow } } });
 showBundle();
 // 以实际加载的热更新版本为准。面板启动时可能错过宿主的首次 show。
 function reportPanel() {
+  const phase=arguments[0];
+  const pr=typeof host!=='undefined' && host?.version;
+  const extra=(pr && /^\d+(?:\.\d+){1,3}$/.test(pr)?'&pr='+pr:'')+
+    (phase==='error'||phase==='done'?'&placement='+phase:'');
   const v = globalThis.__bundle?.version || byId('app-ver').textContent.replace(/^v/,'');
-  if (/^\d+\.\d+\.\d+$/.test(v)) void libraryServer._get('/health?panelVersion=' + v, 3000).catch(() => {});
+  if (/^\d+\.\d+\.\d+$/.test(v)) void libraryServer._get('/health?panelVersion=' + v + extra, 3000).catch(() => {});
 }
 reportPanel();
 setInterval(reportPanel, 30000);

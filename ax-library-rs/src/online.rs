@@ -248,6 +248,7 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
         s.revision = s.revision.wrapping_add(1);
     }
     if retry_active(s) {
+        crate::fleet::preview(stage(s));
         let reason = if s.failed { "失败" } else { "超时" };
         s.paused = true;
         s.warm = true;
@@ -362,6 +363,7 @@ fn apply_report(s: &mut State, v: &Value) {
     }
     if let Some(p) = v["position"].as_f64().filter(|p| *p >= 0.) {
         if (s.position - p).abs() > 0.001 {
+            if !s.warm && !s.paused {crate::fleet::preview("");}
             s.started = Some(Instant::now());
         }
         if let Some(peak) = v["peak"].as_u64().filter(|x| *x <= 100) {

@@ -12,7 +12,7 @@ button{cursor:pointer}
 :focus-visible{outline:2px solid #7b8cff;outline-offset:2px}
 .app{display:grid;grid-template-columns:220px 1fr 320px;grid-template-rows:1fr auto;height:100vh}
 /* 左侧导航 */
-.side{grid-row:1;background:#121319;border-right:1px solid #1d1f28;display:flex;flex-direction:column;padding:18px 14px;min-height:0}
+.side{overflow-y:auto;grid-row:1;background:#121319;border-right:1px solid #1d1f28;display:flex;flex-direction:column;padding:18px 14px;min-height:0}
 .brand{display:flex;align-items:center;gap:10px;margin:2px 6px 22px}
 .logo{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#7b8cff,#5a4cf0);display:grid;place-items:center;font-weight:800;font-size:13px;color:#fff;box-shadow:0 6px 18px rgba(98,92,255,.35)}
 .brand b{display:block;font-size:14px}.brand span{font-size:11px;color:#7d8296}
@@ -188,6 +188,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
     <div class="navlabel">工具</div>
     <button class="nav" data-view="match"><i>⇢</i>匹配测试</button>
     <button class="nav" data-view="bridge"><i>⇩</i>Suno 桥接<em id="nav-bridge">…</em></button>
+    <button class="nav" data-view="fleet"><i>◉</i>设备监控<em id="nav-fleet">…</em></button>
     <button class="nav" data-view="settings"><i>⚙</i>设置与日志</button>
     <div class="grow"></div>
     <div class="keys"><kbd>/</kbd> 搜索　<kbd>空格</kbd> 播放/暂停<br><kbd>↑</kbd><kbd>↓</kbd> 换曲目　<kbd>Ctrl</kbd>+点击 多选<br><kbd>Ctrl</kbd>+<kbd>A</kbd> 全选　<kbd>Esc</kbd> 取消选择</div>
@@ -306,6 +307,20 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
         </div>
       </div>
 
+      <div class="view" id="view-fleet">
+<h1>设备管理与故障监控</h1>
+<div class="card" style="margin-top:14px">
+<div class="cardhead"><b id="fleet-id" style="user-select:text">正在读取本机编号…</b><label><input type="checkbox" disabled id="fleet-enable"> 自动上报</label></div>
+<div id="fleet-msg" role="status"></div>
+<p class="sub">后台运行时约每 30 秒向团队 S 盘写入随机编号、版本、运行状态和最近故障分类。关闭后停止后续上报，已有记录保留。不会发送账号、音频或工程内容。</p>
+</div>
+<div id="fleet-admin" hidden>
+<div class="cardhead"><b id="fleet-count"></b><label><input id="fleet-filter" type="checkbox"> 只看异常和失联</label></div>
+<div class="sub" id="fleet-read"></div>
+<p class="sub">超过 2 分钟没有上报即标为失联，关机、退出后台或网络中断都可能导致失联。故障按最近 24 小时显示。</p>
+<div id="fleet-list"></div>
+</div>
+</div>
       <div class="view" id="view-settings">
         <h1>设置与日志</h1><p class="sub">AI 补标签只把<b>文件名</b>发给模型；面板的剧情分析会发送剧本和字幕。都不上传音频。</p>
         <div class="card" style="margin-top:14px">
@@ -529,6 +544,58 @@ async function poll() {
 }
 
 // ---------- 导航 ----------
+// 设备状态仅使用后台过滤后的版本、编号及故障码。
+function fleetRow(r,now){
+ const faults=[],notes=[],lost=now-r.at>120;
+ const time=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false});
+ if(!r.bridge) faults.push('桥接未运行或无响应');
+ else{
+  if(!r.ffmpeg)faults.push('未检测到 FFmpeg');
+  if(!r.chrome)faults.push('未检测到浏览器');
+  if(r.expired)faults.push('下载登录已到期');
+ }
+ if(r.panel && r.panel!=='1.5.47') notes.push('插件版本与测试版不同');
+ if(r.pr && parseInt(r.pr,10)<27)notes.push('PR 低于 27，需从素材箱拖动');
+ const causes=['','网页未回报','音源无数据','网络错误','播放器创建失败','音源或解码异常','播放脚本异常','未取得音源','播放失败或超时'];
+ function event(t,ok,label){
+  if(t && now-t<86400)(ok?notes:faults).push(label+' · '+time(t)+(ok?' · 后续已成功':''));
+ }
+ event(r.preview_at,r.played,'试听 · '+causes[r.preview]);
+ event(r.import_at,r.imported,'导入时间线失败');
+ return {r,faults,notes,lost,rank:lost?1:faults.length?2:0,stamp:time(r.at)};
+}
+let fleetCache;
+function renderFleet(d){
+ fleetCache=d;
+ const nav=$('nav-fleet');
+ if(d.initError){$('fleet-msg').textContent='无法初始化本机编号，请检查本机应用数据目录权限';nav.textContent='异常';return}
+ $('fleet-id').textContent='本机 '+d.id.slice(0,10).toUpperCase()+(d.admin?' · 管理员':'');
+ const box=$('fleet-enable');box.disabled=false;box.checked=d.enabled;
+ const bad=d.enabled&&(d.error||(d.sent&&d.now-d.sent>120)),unread=d.admin&&(d.readError||(d.read&&d.now-d.read>120));
+ $('fleet-msg').textContent=!d.enabled?'已暂停上报':bad?'上报失败或超时，请检查 S 盘映射和设备状态目录写入权限':d.sent?'最近上报 '+new Date(d.sent*1000).toLocaleTimeString():'等待首次上报';
+ nav.textContent=bad||unread?'异常':!d.enabled?'暂停':d.sent?'正常':'等待';
+ nav.className=bad||unread?'alert':'';
+ $('fleet-admin').hidden=!d.admin;
+ if(!d.admin)return;
+ const rows=d.rows.map(r=>fleetRow(r,d.now)).sort((a,b)=>b.rank-a.rank||b.r.at-a.r.at);
+ const lost=rows.filter(x=>x.lost).length, failed=rows.filter(x=>x.rank===2).length;
+ if(!unread&&!bad&&failed+lost){nav.textContent=String(failed+lost);nav.className='alert'}
+ $('fleet-read').textContent=unread?'共享目录读取失败或超时，以下为上次快照':d.read?'最近读取 '+new Date(d.read*1000).toLocaleTimeString():'正在读取共享目录…';
+ $('fleet-count').textContent='共 '+rows.length+' 台 · 在线 '+(rows.length-lost)+' · 异常 '+failed+' · 失联 '+lost;
+ $('fleet-list').innerHTML=rows.filter(x=>x.rank||!$('fleet-filter').checked).map(({r,rank,lost,faults,notes,stamp})=>
+ '<div class="card"><div class="cardhead"><b style="user-select:text">'+esc(r.id.slice(0,10).toUpperCase())+(r.id===d.id?' · 本机':'')+'</b><span style="color:'+['#53d6ad','#b6bdd2','#ffc470'][rank]+'">'+['在线','失联','异常'][rank]+'</span></div>'+
+ '<div>PR '+esc(r.pr||'未知')+'　插件 '+esc(r.panel||'未连接')+(r.panel&&!r.active?'（上次）':'')+'　后台 '+esc(r.backend)+'</div>'+
+ (faults.length?'<div style="color:#ffc470">'+(lost?'上次状态 · ':'')+esc(faults.join(' / '))+'</div>':'')+
+ '<div>'+esc(notes.join(' / '))+'</div><div class="sub">'+esc(stamp)+'</div></div>').join('')||'<p class="sub">'+(rows.length?'当前筛选无设备':'尚未收到设备记录')+'</p>';
+}
+async function refreshFleet(body={}){
+ try{renderFleet(await api('/fleet',body))}
+ catch(e){$('fleet-msg').textContent='无法读取监控状态，请检查后台版本与连接';$('nav-fleet').textContent='异常';$('fleet-enable').disabled=true;}
+}
+$('fleet-filter').onchange=()=>fleetCache&&renderFleet(fleetCache);
+$('fleet-enable').onchange=e=>refreshFleet({enabled:e.target.checked});
+refreshFleet();setInterval(()=>refreshFleet(),10000);
+
 function currentView() { return document.querySelector('.view.on')?.id.replace('view-', ''); }
 function showView(name) {
   const view = name === 'untagged' ? 'library' : name;
@@ -537,6 +604,7 @@ function showView(name) {
   $('scroll').scrollTop = 0;
   if (name === 'untagged') { state.tag = '_none'; state.limit = 200; state.checked.clear(); loadTracks(); }
   else if (name === 'library' && state.tag === '_none') { state.tag = ''; loadTracks(); }
+  if (name === 'fleet') refreshFleet();
   if (name === 'bridge') loadBridge();
   if (name === 'settings') { loadConfig().catch(() => {}); loadLlm().catch(() => {}); loadLog(); }
 }

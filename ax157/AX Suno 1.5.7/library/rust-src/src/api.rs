@@ -12,6 +12,9 @@ pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-rust");
 
 // 版本和心跳一起记录，普通请求不能让旧版本重新显示为在线。
 static PANEL: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+pub fn panel_recent()->bool{
+    PANEL.lock().unwrap_or_else(|e|e.into_inner()).as_ref().is_some_and(|(_,t)|t.elapsed().as_secs()<90)
+}
 fn panel_version(value: &str) -> bool {
     value.len() <= 20 && value.split('.').count() == 3 &&
     value.split('.').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
@@ -207,6 +210,7 @@ impl App {
             "/llm/check" => Ok(self.store.llm_status(true)),
             "/script" => crate::script::read(body["path"].as_str().unwrap_or("")),
             "/speech" => crate::speech::read(body["project"].as_str().unwrap_or(""), body["sequence"].as_str().unwrap_or("")),
+            "/fleet" => crate::fleet::view(body),
             "/player" => crate::player::handle(body),
             "/timeline" => self.store.add_timeline(body["items"].as_array().map(Vec::as_slice).unwrap_or(&[])),
             "/songs/drop-prompt" => { self.store.drop_prompt(body["id"].as_str().unwrap_or(""))?; Ok(json!({"ok": true})) }
@@ -271,6 +275,8 @@ impl App {
         if !from_page && panel_api && method != Method::Options {
             if path == "/health" && method == Method::Get {
                 if let Some(v) = query_map(&query).get("panelVersion").filter(|v| panel_version(v)) {
+                    let q=query_map(&query);
+                    crate::fleet::panel(v,q.get("pr").map(String::as_str).unwrap_or(""),q.get("placement").map(String::as_str).unwrap_or(""));
                     *PANEL.lock().unwrap_or_else(|e| e.into_inner()) = Some((v.clone(), Instant::now()));
                 }
             }
@@ -296,6 +302,9 @@ impl App {
             // 再核对 Host，防止有人把自己的域名指到本机冒充同源
             let head = |name: &'static str| request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
             let local = head("Host").map_or(false, |h| h == format!("127.0.0.1:{}", self.port) || h == format!("localhost:{}", self.port));
+            if path == "/fleet" && !(local && from_page) {
+                return respond_json(request,403,&json!({"ok":false}));
+            }
             let mcp = path == "/suno/mcp";
             if (path.starts_with("/bridge/") || path.starts_with("/suno/") || path.starts_with("/llm/")) && !(local && (from_page || ((mcp || path == "/bridge/renew" || path == "/llm/ask" || path == "/llm/result") && head("X-AX-Panel").is_some()))) {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作。"}));

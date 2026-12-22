@@ -8,6 +8,29 @@ $taskPrefix = 'AX-Suno-Premiere-'
 $taskPluginId = 'com.ax.premiere.suno-native'
 $taskMinPremiere = '25.6.0'
 
+function Get-AXStreamHash([System.IO.Stream]$SourceStream) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($SourceStream)).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+function Get-AXFileHash([string]$SourceFile) {
+    $sourceHandle = [IO.File]::OpenRead($SourceFile)
+    try { return (Get-AXStreamHash $sourceHandle) }
+    finally { $sourceHandle.Dispose() }
+}
+function Test-BundledFFmpeg {
+    $mediaExe = Join-Path $PSScriptRoot 'library\ffmpeg.exe'
+    $mediaHash = $mediaExe + '.sha256'
+    if (!(Test-Path -LiteralPath $mediaExe -PathType Leaf) -or !(Test-Path -LiteralPath $mediaHash -PathType Leaf)) {
+        throw '缺少内置 FFmpeg 或其校验文件，请完整解压安装包。'
+    }
+    $expected = ([IO.File]::ReadAllText($mediaHash).Trim() -split '\s+')[0]
+    if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or (Get-AXFileHash $mediaExe) -ne $expected) {
+        throw '内置 FFmpeg 校验失败，请重新完整解压安装包。'
+    }
+    Write-Output 'CHECK_OK: FFmpeg checksum verified.'
+}
+
 # 关掉别的文件夹里开着的曲库后台，再打开这个包里的。这一步出错只提醒，不影响插件的安装结果
 function Switch-Backend {
     $taskNewExe = Join-Path $PSScriptRoot ('library\' + $BackendName + '.exe')
@@ -39,7 +62,7 @@ function Switch-Backend {
 }
 
 if ($BackendOnly) {
-    try { Switch-Backend; exit 0 } catch { Write-Output ('BACKEND_WARN: ' + $_.Exception.Message); exit 1 }
+    try { Test-BundledFFmpeg; Switch-Backend; exit 0 } catch { Write-Output ('BACKEND_WARN: ' + $_.Exception.Message); exit 1 }
 }
 try {
     $taskPackages = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter ($taskPrefix + '*.ccx') -File)
@@ -56,6 +79,7 @@ try {
     finally { $taskHashStream.Dispose(); $taskHasher.Dispose() }
     if ($taskExpectedHash -notmatch '^[0-9a-fA-F]{64}$' -or $taskActualHash -ne $taskExpectedHash) { throw 'CCX 校验不通过，文件可能没下载完整。请重新下载并解压。' }
     Write-Output 'CHECK_OK: CCX checksum verified.'
+    Test-BundledFFmpeg
     if ($PackageOnly) { exit 0 }
     $taskCandidates = @()
     foreach ($taskRoot in @([Environment]::GetEnvironmentVariable('CommonProgramFiles'), [Environment]::GetEnvironmentVariable('CommonProgramFiles(x86)'))) {
@@ -120,8 +144,8 @@ try {
                 $path = [IO.Path]::GetFullPath((Join-Path $taskInstalledPath $file.FullName))
                 if (!$path.StartsWith($taskInstalledPath + '\') -or !(Test-Path -LiteralPath $path -PathType Leaf)) {return $false}
                 $stream=$file.Open()
-                try {$expectedHash=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash} finally {$stream.Dispose()}
-                if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expectedHash) {return $false}
+                try {$expectedHash=(Get-AXStreamHash $stream)} finally {$stream.Dispose()}
+                if ((Get-AXFileHash $path) -ne $expectedHash) {return $false}
             }
         } finally {$archive.Dispose()}
         return $true
