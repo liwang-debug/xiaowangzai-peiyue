@@ -126,7 +126,7 @@ async function showConnection() {
 // ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
 const hotFolderKey = 'ax-hot-folder';
 // 这一版面板配套的后台版本。发版时 release_ax.py 会核对它和后台源码一致
-const NEED_BACKEND = '2.6.12';
+const NEED_BACKEND = '2.6.13';
 let backendReady;   // 检查到的后台更新包：再点一次才换
 let backendSeen = '';
 const plainVersion = (v) => String(v || '').replace(/-rust$/, '');

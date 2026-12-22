@@ -2,9 +2,12 @@
 use crate::store::{bad, ApiResult};
 use serde_json::{json, Value};
 use std::{
-    sync::{Mutex, OnceLock},
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows_core::Interface;
 use wry::WebViewExtWindows;
 const LIMIT: usize = 10;
@@ -13,10 +16,42 @@ const PAGES: usize = 3;
 // 起播看「多久没有进展」，不看总时间：慢电脑只要网页还在往前走就继续等，总上限兜底。
 const START_TIMEOUT: u64 = 15;
 const START_LIMIT: u64 = 45;
-// 播放器线程正在创建网页。系统组件不回应时会一直停在这里
-static BUILDING: Mutex<Option<Instant>> = Mutex::new(None);
-fn stuck() -> bool {
-    BUILDING.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed().as_secs() >= 10)
+// 哪一代播放器线程正在创建网页、从什么时候开始。系统组件不回应时会一直停在这里
+static BUILDING: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+// 播放器线程的代号。卡死的那一代作废，换新的一代接着干
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+const HANG: u64 = 12;
+const RESCUES: u64 = 6;
+fn building() -> std::sync::MutexGuard<'static, Option<(u64, Instant)>> {
+    BUILDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn hung(seconds: u64) -> bool {
+    building().is_some_and(|(_, t)| t.elapsed().as_secs() >= seconds)
+}
+fn stuck() -> bool { hung(10) }
+// 创建网页卡死时没法取消，只能放弃那个线程，另开一个
+fn rescue(pool: &mut [State]) {
+    let generation = GENERATION.load(Ordering::SeqCst);
+    if !hung(HANG) || generation >= RESCUES {
+        return;
+    }
+    *building() = None;
+    GENERATION.store(generation + 1, Ordering::SeqCst);
+    restart_pages(pool);
+    std::thread::spawn(open);
+}
+fn restart_pages(pool: &mut [State]) {
+    for s in pool.iter_mut().filter(|s| s.launched && !s.failed) {
+        let (retries, end) = (s.retries, s.end);
+        reset(s);
+        s.retries = retries;
+        // 正在听的那首马上重连，选区和位置不变；预载的回去排队
+        if !s.warm {
+            s.end = end;
+            s.launched = true;
+            s.started = Some(Instant::now());
+        }
+    }
 }
 #[derive(Default)]
 struct State {
@@ -51,9 +86,9 @@ struct State {
 }
 static POOL: Mutex<Vec<State>> = Mutex::new(Vec::new());
 static THREAD: OnceLock<()> = OnceLock::new();
-static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT: AtomicU64 = AtomicU64::new(1);
 fn serial() -> u64 {
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 pub fn stop() {
     POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -203,6 +238,7 @@ fn expire(pool: &mut Vec<State>) {
 }
 fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult<Value>> {
     expire(pool);
+    rescue(pool);
     if action == "warm-status" {
         return Some(Ok(
             json!({"ok":true,"supportsPlain":true,"scheduled":true,"items":pool.iter().map(|s|json!({"id":s.id,"stage":stage(s),"clicks":s.clicks,"reconnected":s.reconnected,"previous":s.previous,"queued":!s.launched && !s.failed,"parked":s.parked,"ready":s.ready && !s.failed,"failed":s.failed,"peaks":s.peaks,"duration":s.length,"scan":s.scan,"buffer":s.buffer,"complete":s.finished})).collect::<Vec<_>>()}),
@@ -350,11 +386,20 @@ pub fn control(action: &str, body: &Value) -> Option<ApiResult<Value>> {
     result
 }
 fn open() {
-    use tao::{event_loop::EventLoopBuilder, platform::windows::EventLoopBuilderExtWindows};
-    let event_loop = EventLoopBuilder::<()>::new().with_any_thread(true).build();
+    use tao::{event_loop::EventLoopBuilder, platform::{run_return::EventLoopExtRunReturn, windows::EventLoopBuilderExtWindows}};
+    let generation = GENERATION.load(Ordering::SeqCst);
+    let mut event_loop = EventLoopBuilder::<()>::new().with_any_thread(true).build();
+    // 等系统创建网页时，回应可能不带窗口消息，等待就醒不过来。隔一会儿推一下
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    std::thread::spawn(move || while GENERATION.load(Ordering::SeqCst) == generation {
+        std::thread::sleep(Duration::from_millis(200));
+        if building().is_some_and(|(g, _)| g == generation) {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(thread, 0, 0, 0); }
+        }
+    });
     // 播放器有自己的线程：系统组件卡住时，后台窗口照样能操作、能关掉。
-    let mut pump = player_window(&event_loop);
-    event_loop.run(move |_, _, flow| pump(flow));
+    let mut pump = player_window(&event_loop, generation);
+    event_loop.run_return(move |_, _, flow| pump(flow));
 }
 fn mute(view: &wry::WebView, value: bool) -> windows_core::Result<()> {
     // 页面脚本开始前在宿主层静音，切版时先静音旧页，再允许新页出声。
@@ -382,31 +427,74 @@ fn allowed(url: &str, id: &str) -> bool {
     let mut parts = path.rsplit('/');
     parts.next() == Some(id) && parts.next() == Some("song") && parts.next().is_none_or(|lang| lang.len() <= 7 && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) && parts.next().is_none()
 }
-fn listen(view: &wry::WebView, seq: u64) -> windows_core::Result<()> {
-    use webview2_com::{ContentLoadingEventHandler, NavigationCompletedEventHandler, ProcessFailedEventHandler, Microsoft::Web::WebView2::Win32::*};
+// 网页组件反复使用，换歌只换网址。每个组件记着自己现在归哪首歌
+#[derive(Clone, Default)]
+struct Tag {
+    seq: Rc<Cell<u64>>,
+    id: Rc<RefCell<String>>,
+    dead: Rc<Cell<bool>>,
+}
+struct Page {
+    slot: usize,
+    tag: Tag,
+    view: wry::WebView,
+    muted: bool,
+}
+impl Page {
+    fn seq(&self) -> u64 { self.tag.seq.get() }
+    // 停掉这首，留着组件给下一首
+    fn release(&mut self) -> bool {
+        self.tag.seq.set(0);
+        self.tag.id.borrow_mut().clear();
+        if !self.muted && mute(&self.view, true).is_err() { return false; }
+        self.muted = true;
+        self.view.load_url("about:blank").is_ok()
+    }
+    fn assign(&mut self, seq: u64, id: &str) -> bool {
+        *self.tag.id.borrow_mut() = id.into();
+        self.tag.seq.set(seq);
+        host(seq, "connect", false);
+        self.view.load_url(&format!("https://suno.com/song/{id}")).is_ok()
+    }
+}
+// 事件是不是这首歌自己的网页发的。上一首或空白页迟到的事件不算
+fn ours(view: &Option<ICoreWebView2>, tag: &Tag) -> bool {
+    let Some(view) = view else { return false };
+    let mut uri = windows_core::PWSTR::null();
+    if unsafe { view.Source(&mut uri) }.is_err() { return false; }
+    let url = webview2_com::take_pwstr(uri);
+    url != "about:blank" && allowed(&url, &tag.id.borrow())
+}
+fn listen(view: &wry::WebView, tag: &Tag) -> windows_core::Result<()> {
+    use webview2_com::{ContentLoadingEventHandler, NavigationCompletedEventHandler, ProcessFailedEventHandler};
+    let (loading, done, failed) = (tag.clone(), tag.clone(), tag.clone());
     unsafe {
         let engine = view.controller().CoreWebView2()?;
         let mut token = Default::default();
-        engine.add_ContentLoading(&ContentLoadingEventHandler::create(Box::new(move |_, args| {
+        engine.add_ContentLoading(&ContentLoadingEventHandler::create(Box::new(move |view, args| {
             let mut bad = windows_core::BOOL::default();
             if let Some(a) = args { let _ = a.IsErrorPage(&mut bad); }
-            if !bad.as_bool() { host(seq, "page", false); }
+            if !bad.as_bool() && ours(&view, &loading) { host(loading.seq.get(), "page", false); }
             Ok(())
         })), &mut token)?;
-        engine.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+        engine.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |view, args| {
             let Some(a) = args else { return Ok(()) };
+            if !ours(&view, &done) { return Ok(()); }
             let (mut ok, mut error, mut http) = (windows_core::BOOL::default(), COREWEBVIEW2_WEB_ERROR_STATUS::default(), 0);
             let _ = a.IsSuccess(&mut ok);
             let _ = a.WebErrorStatus(&mut error);
             if let Ok(more) = a.cast::<ICoreWebView2NavigationCompletedEventArgs2>() { let _ = more.HttpStatusCode(&mut http); }
-            if let Some((key, fatal)) = navigation(ok.as_bool(), error.0, http) { host(seq, key, fatal); }
+            if let Some((key, fatal)) = navigation(ok.as_bool(), error.0, http) { host(done.seq.get(), key, fatal); }
             Ok(())
         })), &mut token)?;
         engine.add_ProcessFailed(&ProcessFailedEventHandler::create(Box::new(move |_, args| {
             let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
             if let Some(a) = args { let _ = a.ProcessFailedKind(&mut kind); }
             // 只有浏览器或页面进程没了才算失败，辅助进程会自己恢复
-            if matches!(kind, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) { host(seq, "crashed", true); }
+            if matches!(kind, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+                failed.dead.set(true);
+                host(failed.seq.get(), "crashed", true);
+            }
             Ok(())
         })), &mut token)?;
     }
@@ -556,6 +644,7 @@ fn schedule(pool: &mut [State]) {
 }
 fn player_window(
     event_loop: &tao::event_loop::EventLoop<()>,
+    generation: u64,
 ) -> impl FnMut(&mut tao::event_loop::ControlFlow) + 'static {
     use tao::{event_loop::ControlFlow, window::WindowBuilder};
     let windows: Vec<_> = (0..PAGES + 3)
@@ -567,10 +656,15 @@ fn player_window(
                 .ok()
         })
         .collect();
-    let mut context = wry::WebContext::new(Some(crate::store::data_dir().join("preview-webview")));
-    let mut views: Vec<(u64, usize, wry::WebView, bool)> = vec![];
+    let mut context = wry::WebContext::new(Some(crate::store::data_dir().join(if generation % 2 == 0 { "preview-webview" } else { "preview-webview-2" }))); // 救援时换个目录，避开卡住的浏览器进程
+    let mut pages: Vec<Page> = vec![];
     let mut next = Instant::now();
     move |flow: &mut ControlFlow| {
+        if GENERATION.load(Ordering::SeqCst) != generation {
+            pages.clear();
+            *flow = ControlFlow::Exit;
+            return;
+        }
         *flow = ControlFlow::WaitUntil(next);
         if Instant::now() < next {
             return;
@@ -608,75 +702,74 @@ fn player_window(
                 140
             });
         *flow = ControlFlow::WaitUntil(next);
-        views.retain_mut(|(seq, _, w, muted)| {
-            let Some(c) = commands.iter().find(|c| c.0 == *seq) else {
-                return false;
-            };
-            if c.4 && !*muted {
-                if mute(w, true).is_err() {
-                    return false;
-                }
-                *muted = true;
+        pages.retain_mut(|p| {
+            if p.tag.dead.get() { return false; }
+            if p.seq() == 0 { return true; }
+            let Some(c) = commands.iter().find(|c| c.0 == p.seq()) else { return p.release() };
+            if c.4 && !p.muted {
+                if mute(&p.view, true).is_err() { return false; }
+                p.muted = true;
             }
             true
         });
         for (seq, id, revision, at, paused, warm, ready, end, finished, plain) in commands {
-            if !views.iter().any(|v| v.0 == seq) {
-                let Some(slot) = (0..windows.len()).find(|i| !views.iter().any(|v| v.1 == *i))
-                else {
+            if !pages.iter().any(|p| p.seq() == seq) {
+                if let Some(p) = pages.iter_mut().find(|p| p.seq() == 0) {
+                    if !p.assign(seq, &id) { host(seq, "webview", true); p.tag.dead.set(true); }
+                    continue;
+                }
+                let Some(slot) = (0..windows.len()).find(|i| !pages.iter().any(|p| p.slot == *i)) else {
                     if windows.is_empty() { host(seq, "webview", true); }
                     continue;
                 };
                 host(seq, "create", false);
-                *BUILDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-                let url = format!("https://suno.com/song/{id}");
+                *building() = Some((generation, Instant::now()));
+                #[cfg(test)]
+                if tests::HANG_ONCE.swap(false, Ordering::SeqCst) { std::thread::sleep(Duration::from_secs(25)); }
+                let tag = Tag::default();
+                let (guard, inbox) = (tag.clone(), tag.clone());
                 let result = wry::WebViewBuilder::new_with_web_context(&mut context)
                     // 播放器用自己的缓存目录（和后台界面、浏览器登录分开），重连时不用整页重新下载
                     .with_autoplay(true)
                     .with_navigation_handler(move |u| {
-                        let ok = allowed(&u, &id);
-                        if !ok { host(seq, "redirect", true); }
+                        let ok = allowed(&u, &guard.id.borrow());
+                        if !ok { host(guard.seq.get(), "redirect", true); }
                         ok
                     })
                     .with_initialization_script(include_str!("online.js"))
                     .with_ipc_handler(move |req| {
-                        if let Ok(v) = serde_json::from_str(req.body()) {
-                            report(seq, v);
-                        }
+                        // 换歌后上一首迟到的消息不能算到新歌头上
+                        if !allowed(&req.uri().to_string(), &inbox.id.borrow()) { return; }
+                        if let Ok(v) = serde_json::from_str(req.body()) { report(inbox.seq.get(), v); }
                     })
                     .build(&windows[slot]);
-                *BUILDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                // 等得太久、已经换了新的一代：这边直接收工
+                if GENERATION.load(Ordering::SeqCst) != generation { return; }
+                *building() = None;
                 match result {
                     // 先静音、挂好连接监听，再打开网页
-                    Ok(w) if mute(&w, true).is_ok() && listen(&w, seq).is_ok() && w.load_url(&url).is_ok() => {
-                        host(seq, "connect", false);
-                        views.push((seq, slot, w, true))
+                    Ok(view) if mute(&view, true).is_ok() && listen(&view, &tag).is_ok() => {
+                        let mut page = Page { slot, tag, view, muted: true };
+                        if page.assign(seq, &id) { pages.push(page); } else { host(seq, "webview", true); }
                     }
-                    _ => {
-                        report(
-                            seq,
-                            json!({"revision":revision,"error":true,"stage":"webview"}),
-                        );
-                        continue;
-                    }
+                    _ => host(seq, "webview", true),
                 }
+                // 一轮只建一个，中间让别的命令先走
+                break;
             }
-            let Some((_, _, w, muted)) = views.iter_mut().find(|v| v.0 == seq) else {
+            let Some(p) = pages.iter_mut().find(|p| p.seq() == seq) else {
                 continue;
             };
-            if !paused && *muted && !cfg!(test) {
-                if mute(w, false).is_err() {
-                    report(
-                        seq,
-                        json!({"revision":revision,"error":true,"stage":"unmute"}),
-                    );
+            if !paused && p.muted && !cfg!(test) {
+                if mute(&p.view, false).is_err() {
+                    host(seq, "unmute", true);
                     continue;
                 }
-                *muted = false;
+                p.muted = false;
             }
             let priming = warm && !ready;
             let scan = warm && !finished && !busy;
-            if w.evaluate_script(&format!(
+            if p.view.evaluate_script(&format!(
                 "window.__axTick?.({revision},{at},{paused},{priming},{scan},{end},{plain})"
             ))
             .is_err()
@@ -693,6 +786,37 @@ fn player_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub static HANG_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[test]
+    fn restart_keeps_what_is_playing() {
+        let mut pool = active();
+        handle(&mut pool, "warm", &json!({"id":"B"})).unwrap().ok().unwrap();
+        schedule(&mut pool);
+        pool[1].launched = true;
+        pool[1].peaks[3] = 9;
+        let old = pool.iter().map(|s| s.seq).collect::<Vec<_>>();
+        restart_pages(&mut pool);
+        assert!(pool.iter().zip(&old).all(|(s, o)| s.seq != *o));
+        assert!(pool[0].launched && !pool[0].paused && (pool[0].position, pool[0].end) == (5., 9.));
+        assert!(!pool[1].launched && pool[1].peaks[3] == 9);
+    }
+    // 单独运行：第一次创建网页故意卡 25 秒，应自动换线程并播放（测试程序始终静音）
+    #[test]
+    #[ignore = "联网"]
+    fn hang_recovers_online() {
+        HANG_ONCE.store(true, Ordering::SeqCst);
+        control("stream", &json!({"id":std::env::var("AX_TEST_CLIP").unwrap(),"at":0})).unwrap().ok().unwrap();
+        let start = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let p = control("status", &json!({})).unwrap().ok().unwrap();
+            if p["position"].as_f64().unwrap() > 0.5 { println!("recovered {:?}", start.elapsed()); break; }
+            assert!(start.elapsed().as_secs() < 60, "{p}");
+        }
+        assert_eq!(GENERATION.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_secs(27).saturating_sub(start.elapsed()));
+        assert!(control("status", &json!({})).unwrap().ok().unwrap()["playing"] == true, "旧线程醒来后不影响播放");
+    }
     #[test]
     fn preload_timeout_yields_to_waiting_tracks_and_stops() {
         let mut pool = vec![];
