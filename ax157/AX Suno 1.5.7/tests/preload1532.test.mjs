@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 const src=readFileSync(new URL('../panel.js',import.meta.url),'utf8');
 function sim(clips) {
  const job={clips,status:'generating'},calls=[],items=[],takeNodes=clips.map(c=>({id:c.id,note:{}}));
- const deps={plainMode:false,job,PIECES:[1,2,3],takePaths:new Map(),takeState:new Map(),sound:null,takeNodes,setInterval(){},
+ const deps={BARS:200,plainMode:false,job,PIECES:[1,2,3],takePaths:new Map(),takeState:new Map(),sound:null,takeNodes,setInterval(){},
  libraryServer:{player:async(action,opt)=>{if(action==='warm-status')return {items};calls.push({action,...opt});return {ready:false}}}};
  const code=src.slice(src.indexOf('const warmStates ='),src.indexOf('function renderTakes()'));
  return {...new Function(...Object.keys(deps),code+';return {warmVersions,warmPairs,checkWarm,warmStates}')( ...Object.values(deps)),calls,job,items,takeNodes};

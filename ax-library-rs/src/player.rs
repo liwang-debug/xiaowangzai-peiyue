@@ -61,12 +61,52 @@ fn wav_bytes(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
     out
 }
 
-/// MP3 的波纹：count 根柱子，0–100，最响的一根是 100（WAV 由面板自己算）
+/// 波形：count 根柱子的平均响度，0–100，最响的一根是 100
 fn peaks(path: &str, count: usize) -> Result<Vec<u32>, String> {
-    let (_, _, samples) = decode_mp3(path)?;
-    let bars: Vec<u32> = (0..count).map(|i| samples[samples.len() * i / count..samples.len() * (i + 1) / count].iter().map(|s| s.unsigned_abs() as u32).max().unwrap_or(0)).collect();
-    let top = bars.iter().copied().max().unwrap_or(0).max(1);
-    Ok(bars.iter().map(|b| b * 100 / top).collect())
+    let bars = if path.to_lowercase().ends_with(".wav") {
+        let bytes = std::fs::read(path).map_err(|e| format!("读不了音频：{e}"))?;
+        let (width, float, data) = wav_data(&bytes).ok_or("只认 PCM 或 32 位浮点的 WAV。")?;
+        loudness(data.len() / width, count, |i| {
+            let b = &data[i * width..][..width];
+            match (float, width) {
+                (true, _) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+                (_, 2) => i16::from_le_bytes([b[0], b[1]]) as f64,
+                (_, 3) => i32::from_le_bytes([0, b[0], b[1], b[2]]) as f64,
+                _ => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            }
+        })
+    } else {
+        let (_, _, samples) = decode_mp3(path)?;
+        loudness(samples.len(), count, |i| samples[i] as f64)
+    };
+    let top = bars.iter().copied().fold(0., f64::max);
+    Ok(bars.iter().map(|b| if top > 0. { (b * 100. / top).round() as u32 } else { 0 }).collect())
+}
+fn loudness(total: usize, count: usize, at: impl Fn(usize) -> f64) -> Vec<f64> {
+    (0..count).map(|i| {
+        let (from, to) = (total * i / count, total * (i + 1) / count);
+        // 每根最多抽查约四千个点；步长取单数，左右声道都抽得到
+        let step = ((to - from) / 4000) | 1;
+        let (sum, n) = (from..to).step_by(step).map(&at).filter(|v| v.is_finite()).fold((0., 0), |(s, n), v| (s + v * v, n + 1));
+        if n > 0 { (sum / n as f64).sqrt() } else { 0. }
+    }).collect()
+}
+/// WAV 里的样本：(每个样本几个字节, 是不是浮点, 数据)
+fn wav_data(b: &[u8]) -> Option<(usize, bool, &[u8])> {
+    if b.get(..4)? != b"RIFF" || b.get(8..12)? != b"WAVE" { return None; }
+    let (mut at, mut kind) = (12, None);
+    while let Some(head) = b.get(at..at + 8) {
+        let size = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
+        let body = &b[at + 8..b.len().min((at + 8).saturating_add(size))];
+        if &head[..4] == b"fmt " && body.len() >= 16 {
+            let word = |i: usize| u16::from_le_bytes([body[i], body[i + 1]]);
+            let format = if word(0) == 0xFFFE && body.len() >= 26 { word(24) } else { word(0) };
+            kind = match (format, word(14)) { (1, bits @ (16 | 24 | 32)) => Some((bits as usize / 8, false)), (3, 32) => Some((4, true)), _ => None };
+        }
+        if &head[..4] == b"data" { return kind.map(|(width, float)| (width, float, body)); }
+        at = at.checked_add(8)?.checked_add(size)?.checked_add(size & 1)?;
+    }
+    None
 }
 
 #[derive(Default)]
@@ -161,7 +201,7 @@ pub fn handle(body: &Value) -> ApiResult<Value> {
     let order = Order { action: text("action"), path: text("path"), at: body["at"].as_f64().unwrap_or(0.0), end:body["end"].as_f64(), reply };
     if order.action == "play" && !Path::new(&order.path).is_file() { return bad("试听文件不在了，请重新下载。"); }
     if order.action == "peaks" {
-        if ![".mp3",".mp4",".m4a"].iter().any(|ext| order.path.to_lowercase().ends_with(*ext)) || !Path::new(&order.path).is_file() { return bad("只能分析 MP3、MP4 或 M4A。"); }
+        if ![".wav",".mp3",".mp4",".m4a"].iter().any(|ext| order.path.to_lowercase().ends_with(*ext)) || !Path::new(&order.path).is_file() { return bad("只能分析 WAV、MP3、MP4 或 M4A。"); }
         return match peaks(&order.path, body["count"].as_u64().unwrap_or(64).clamp(1, 400) as usize) { Ok(p) => Ok(json!({"ok": true, "peaks": p})), Err(e) => bad(e) };
     }
     if deck().lock().unwrap_or_else(|e| e.into_inner()).send(order).is_err() { return bad("播放器没有响应。"); }

@@ -3,7 +3,7 @@ const ppro = require('premierepro');
 const { entrypoints, host, shell, storage } = require('uxp');
 const { Suno } = require('./lib/suno.js');
 const { hostOf } = require('./lib/util.js');
-const { conformWav, inspectWav, wavePeaks } = require('./lib/wav.js');
+const { conformWav, inspectWav } = require('./lib/wav.js');
 const { Bridge } = require('./lib/bridge.js');
 const bridge = new Bridge({ fetch });
 const { Batch, MAX_BATCH, parseIds, fileName } = require('./lib/batch.js');
@@ -150,7 +150,7 @@ async function showConnection() {
 // ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
 const hotFolderKey = 'ax-hot-folder';
 // 这一版面板配套的后台版本。发版时 release_ax.py 会核对它和后台源码一致
-const NEED_BACKEND = '2.6.15';
+const NEED_BACKEND = '2.6.16';
 let backendReady;   // 检查到的后台更新包：再点一次才换
 let backendSeen = '';
 const plainVersion = (v) => String(v || '').replace(/-rust$/, '');
@@ -1329,7 +1329,7 @@ for (const n of PIECES) {
 }
 
 // ---------- 候选试听：每个版本一条波纹，点哪里从哪里放 ----------
-const BARS = 64;
+const BARS = 200;   // 波形格数，和后台 online.rs 一致
 const takeState = new Map();   // 歌曲 id → 'loading' 或加载失败的原因
 const takePaths = new Map();   // 歌曲 id → 已下好的文件
 let lastTake = '';             // 最近听过或选过的版本
@@ -1485,6 +1485,25 @@ async function previewFile(clip) {
   return { path, kind };
 }
 
+// 本机有文件的，直接从文件算出完整波形。每个文件只试一次
+const waveTried = new Set();
+async function loadWaves() {
+  const owner = job;
+  for (const { id } of owner?.clips ?? []) {
+    const clip = owner.clips.find((item) => item.id === id);
+    const path = clip && clip.peaks?.length !== BARS && localPath(clip);
+    if (!path || waveTried.has(path)) continue;
+    waveTried.add(path);
+    try {
+      const { peaks } = await libraryServer.player('peaks', { path, count: BARS });
+      const now = owner.clips.find((item) => item.id === id);
+      if (!now || peaks?.length !== BARS) continue;
+      now.peaks = peaks;
+      if (job === owner) { saveJob(); showSound(); }
+    } catch { /* 画不出来不影响试听；后台没开时下次打开面板再试 */ }
+  }
+}
+
 async function preparePreview(clip) {
   if (clip.peaks && takePaths.has(clip.id)) return takePaths.get(clip.id);
   const owner = job;
@@ -1493,7 +1512,7 @@ async function preparePreview(clip) {
   try {
     const { path, kind, folder, name } = await previewFile(clip);
     if (!clip.peaks) {
-      const peaks = kind === 'wav' ? wavePeaks(await readBytes(folder, name), BARS) : (await libraryServer.player('peaks', { path, count: BARS })).peaks;
+      const peaks = (await libraryServer.player('peaks', { path, count: BARS })).peaks;
       // 等待期间列表可能刷新过，按 id 找回当前这一条
       const now = owner.clips.find((item) => item.id === clip.id);
       if (now) now.peaks = peaks;
@@ -1513,7 +1532,8 @@ function rememberSound(active, peaks, force = false) {
   const clip = job?.clips.find(c => c.id === active.id);
   if (!clip) return;
   if (Array.isArray(peaks) && peaks.length === BARS && !clip.peaks) {
-    const wave = clip.onlinePeaks ??= Array(BARS).fill(0);
+    if (clip.onlinePeaks?.length !== BARS) clip.onlinePeaks = Array(BARS).fill(0);
+    const wave = clip.onlinePeaks;
     for (let i=0;i<BARS;i++) wave[i] = Math.max(wave[i], Math.min(100, Number(peaks[i]) || 0));
   }
   clip.listenAt = Math.max(0, active.at || 0);
@@ -1713,6 +1733,32 @@ byId('retry-check').addEventListener('click', () => retryPreview(true));
 byId('retry-play').addEventListener('click', () => retryPreview(false));
 byId('retry-close').addEventListener('click', clearPreviewRetry);
 
+// 波形颜色从左到右：黄 → 橙 → 红。没有数据的地方是灰线
+const WAVE_COLORS = Array.from({ length: BARS }, (_, i) => {
+  const stops = [[214, 226, 40], [250, 176, 24], [255, 112, 24], [240, 52, 32]];
+  const x = i / (BARS - 1) * (stops.length - 1), k = Math.min(stops.length - 2, Math.floor(x));
+  return `rgb(${stops[k].map((v, c) => Math.round(v + (stops[k + 1][c] - v) * (x - k))).join(',')})`;
+});
+// 每根的高度 0–1，没有数据的是 0。在线扫到的响度压缩过，先还原再比
+function waveShape(clip) {
+  const local = clip?.peaks, raw = local || clip?.onlinePeaks;
+  if (!raw?.length) return Array(BARS).fill(0);
+  const values = raw.map((v) => local ? v / 100 : (v / 100) ** 2);
+  const top = Math.max(...values) || 1;
+  // 旧任务存的格数少，按比例铺开
+  return Array.from({ length: BARS }, (_, i) => (values[Math.floor(i * values.length / BARS)] / top) ** 1.1);
+}
+function paintWave(node, clip) {
+  const seen = (clip?.peaks || clip?.onlinePeaks || []).join();
+  if (node.waveSeen === seen) return;   // 没变就不动，滚动和播放时省事
+  node.waveSeen = seen;
+  waveShape(clip).forEach((v, i) => {
+    const style = node.bars[i].style;
+    style.height = Math.max(2, Math.round(v * 48)) + 'px';
+    style.backgroundColor = v > 0 ? WAVE_COLORS[i] : '#3a3f4a';
+  });
+}
+
 function showSound() {
   showListenButtons();
   showWarmNotes();
@@ -1720,23 +1766,20 @@ function showSound() {
     const id = node.id;
     const mine = sound?.id === id ? sound : null;
     const clip = job?.clips.find(c => c.id === id);
-    const wave = clip?.peaks || clip?.onlinePeaks;
     const region=regions.get(id);
     node.length=mine?.length || warmStates.get(id)?.duration || clip?.duration || node.length;
     if (!takeState.has(id)) node.note.textContent += region
       ? ' · 选区 '+(region.start*node.length).toFixed(1)+'–'+(region.end*node.length).toFixed(1)+' 秒 · ▶ 重听 / 单击取消'
       : ' · 单击定位 / 拖选试听';
-    const done = Math.round((mine?.at ?? clip?.listenAt ?? 0) / (mine?.length || node.length || 1) * BARS);
-    node.bars.forEach((bar, i) => {
-      if (wave && !clip.peaks) {
-        const height = Math.max(2,Math.round((wave[i] || 0)*0.36)) + 'px';
-        if (bar.style.height !== height) bar.style.height = height;
-      }
-      const selected=region && i/BARS<region.end && (i+1)/BARS>region.start;
-      bar.parentNode.style.backgroundColor=selected ? '#354378' : 'transparent';
-      const name = i < done ? 'bar on' : 'bar';
-      if (bar.className !== name) bar.className = name;
-    });
+    paintWave(node, clip);
+    const at = mine?.at ?? clip?.listenAt ?? 0;
+    node.head.style.display = at > 0 ? 'block' : 'none';
+    node.head.style.left = Math.min(99.8, at / (mine?.length || node.length || 1) * 100).toFixed(2) + '%';
+    node.range.style.display = region ? 'block' : 'none';
+    if (region) {
+      node.range.style.left = (region.start * 100).toFixed(2) + '%';
+      node.range.style.width = ((region.end - region.start) * 100).toFixed(2) + '%';
+    }
     node.play.textContent = mine?.on ? '❚❚' : takeState.get(id) === 'loading' ? '…' : '▶';
     node.time.textContent = mine?.on && mine.buffering ? `连接中 ${Math.floor((Date.now()-mine.started)/1000)} 秒` : `${mine ? `${clock(mine.at)} / ` : ''}${node.length ? clock(node.length) : ''}`;
   }
@@ -1793,8 +1836,9 @@ function takeName(clip,version) {
   return (clip.completed?'':'生成中 · ')+(clip.lib?'歌曲库 · '+name:name+' · 版本 '+version);
 }
 // 只拖已有本地原曲。独立手柄不占用波形事件，拖动也不会触发自动落轨。
+const localPath = (clip) => takePaths.get(clip.id) || clip.local || (clip.lib && songs.find(s=>s.id===clip.id)?.local) || '';
 function takeDragPath(clip) {
-  const path=takePaths.get(clip.id) || clip.local || (clip.lib && songs.find(s=>s.id===clip.id)?.local);
+  const path=localPath(clip);
   if (!path || !/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(path) || /[\\/]ax-preview-/i.test(path)) return '';
   return dragPayload([path]) ? path : '';
 }
@@ -1903,17 +1947,15 @@ function drawTake(box, clip, title, picked) {
     drop.addEventListener('click', () => dropFromResults(clip));
     head.append(drop);
   }
-  const wave = part('div', `wave${clip.peaks ? '' : ' empty'}`);
+  const wave = part('div', 'wave');
   const bars = [];
   for (let i = 0; i < BARS; i++) {
-    const slot = part('div', 'slot');
-    const bar = part('div', 'bar');
-    bar.style.height = `${clip.peaks ? Math.max(2, Math.round((clip.peaks[i] ?? 0) * 0.36)) : 2}px`;
-    slot.append(bar);
-
+    const bar = part('div', 'tick');
     bars.push(bar);
-    wave.append(slot);
+    wave.append(bar);
   }
+  const range = part('div', 'wave-range'), needle = part('div', 'wave-head');
+  wave.append(range, needle);
   bindWave(wave,clip);
   card.append(head, wave);
   const drag=takeDragHandle(clip,result);
@@ -1923,7 +1965,7 @@ function drawTake(box, clip, title, picked) {
   card.append(note);
   if (result && status) card.append(part('p','take-note placement-'+status.phase,status.text));
   box.append(card);
-  takeNodes.push({ id: clip.id, card, note, drag, result: box === byId('takes'), bars, play, time, length: clip.duration, waiting: !clip.peaks });
+  takeNodes.push({ id: clip.id, card, note, drag, result: box === byId('takes'), bars, range, head: needle, play, time, length: clip.duration });
 }
 
 // ---------- 生成过程：提交 → Suno 写歌 → 出波形。Suno 不给百分比，只显示真实的步骤和已用时间 ----------
@@ -1981,12 +2023,12 @@ function latestPair(clips,n) {
 }
 function warmVersions(clips, shelf=false) {
   for (const clip of clips) {
-    if (!clip.id || clip.lib || clip.failed || takePaths.has(clip.id)) continue;
+    if (!clip.id || (clip.lib && !clip.waveOnly) || clip.failed || takePaths.has(clip.id)) continue;
     const pending = !clip.completed, prev = warmStates.get(clip.id);
     if (prev && prev.pending === pending && Date.now()-prev.sent < (prev.state === 'offline' || prev.state==='idle' ? 15000 : 240000)) continue;
     const record = { ...prev, pending, sent:Date.now(), state:prev?.state === 'ready' ? 'ready' : 'loading' };
     warmStates.set(clip.id,record);
-    libraryServer.player('warm',{id:clip.id,length:clip.duration,pending,...(prev?.complete ? {scanned:true} : {}),...(shelf ? {quick:true} : {}),...(typeof plainMode!=='undefined' && plainMode ? {plain:true} : {})}).then(result => {
+    libraryServer.player('warm',{id:clip.id,length:clip.duration,pending,...(prev?.complete || (clip.scanned && clip.onlinePeaks?.length===BARS) ? {scanned:true} : {}),...(shelf ? {quick:true} : {}),...(typeof plainMode!=='undefined' && plainMode ? {plain:true} : {})}).then(result => {
       record.state = result.ready ? 'ready' : 'loading';
     }).catch(() => {record.state='offline';});
   }
@@ -1997,6 +2039,13 @@ function warmPairs() {
   const current = new Set(pairs.map(c=>c.id));
   for (const [id,r] of warmStates) if (!r.shelf && !current.has(id) && Date.now()-r.sent > 60000) warmStates.delete(id);
   warmVersions(pairs);
+  warmLibrary();
+}
+// 从歌曲库加进候选、本机又没有文件的，也在后台扫出完整波形
+function warmLibrary() {
+  if (typeof localPath !== 'function') return;
+  const waiting = job.clips.filter((c) => c.lib && c.completed && !localPath(c) && !(c.scanned && c.onlinePeaks?.length === BARS)).slice(0,3);
+  warmVersions(waiting.map((c) => ({ id: c.id, duration: c.duration, completed: true, lib: true, waveOnly: true })));
 }
 // 推荐不要求先生成任务。只为当前可见的推荐申请空闲播放器，避免驱逐候选。
 function shelfTargets() {
@@ -2052,10 +2101,10 @@ async function checkWarm() {
         r.duration=item.duration;
         r.scan=item.complete ? 100 : item.duration ? Math.min(99,Math.floor(100*item.scan/item.duration)) : 0;
         const clip=job?.clips.find(c=>c.id===id);
-        if (clip && item.peaks?.length===64 && item.peaks.some(Boolean)) {
-          clip.onlinePeaks=item.peaks.map((v,i)=>Math.max(v,clip.onlinePeaks?.[i] || 0));
+        if (clip && item.peaks?.length===BARS && item.peaks.some(Boolean)) {
+          clip.onlinePeaks=item.peaks.map((v,i)=>Math.max(v,clip.onlinePeaks?.length===BARS ? clip.onlinePeaks[i] : 0));
           if (!clip.duration && item.duration) clip.duration=item.duration;
-          if (item.complete && !r.complete) {r.complete=true;saveJob();}
+          if (item.complete && !r.complete) {r.complete=clip.scanned=true;saveJob();}
         }
       }
       else if (r.state==='offline') continue;
@@ -2129,6 +2178,7 @@ function renderTakes() {
   showWarmNotes();
   moveMaking();
   showSound();
+  void loadWaves();
 
 }
 

@@ -53,16 +53,16 @@ test('只认正式的后台包，按版本挑最高',()=>{
   assert.deepEqual(Hot.pickBackend(['AX曲库后台-2.6.9-Windows.zip','AX曲库后台-2.6.11-Windows（含FFmpeg）.zip','AX-Suno-Premiere-1.5.48-hot.zip','AX曲库后台-2.7.0-Windows.zip.partial']).map(x=>x.version),['2.6.11','2.6.9']);
 });
 test('后台旧了才出现更新按钮，确认后交给后台，失败说明已换回',async()=>{
-  const nodes={},notes=[],calls=[];let live='2.6.10-rust',next='2.6.15-rust',now=0;
+  const nodes={},notes=[],calls=[];let live='2.6.10-rust',next='2.6.16-rust',now=0;
   const part=panel.slice(panel.indexOf("const NEED_BACKEND"),panel.indexOf('let hotReady;'));
-  const folder={nativePath:'U',getEntries:async()=>[{isFile:true,name:'AX曲库后台-2.6.15-Windows（含FFmpeg）.zip'}],getEntry:async n=>({nativePath:'U/'+n})};
+  const folder={nativePath:'U',getEntries:async()=>[{isFile:true,name:'AX曲库后台-2.6.16-Windows（含FFmpeg）.zip'}],getEntry:async n=>({nativePath:'U/'+n})};
   const env={Hot,byId:id=>nodes[id]??={style:{}},notice:m=>notes.push(m),hotSourceFolder:async()=>folder,stopSound(){},Date:{now:()=>now},setTimeout:(f)=>{now+=1000;f();},
     libraryServer:{update:async p=>{calls.push(p);live=next;},health:async()=>({version:live})},checkBackend:async()=>env.seen()};
   const api=vm.runInNewContext(part+';({updateBackend,set(v){backendSeen=plainVersion(v);showBackendVersion();}})',env);
   env.seen=()=>api.set(live);api.set(live);
   assert.equal(nodes['backend-update'].style.display,'block');
   await api.updateBackend();assert.equal(calls.length,0);
-  await api.updateBackend();assert.equal(calls.length,1);assert.match(notes.at(-1),/已更新到 2\.6\.15/);
+  await api.updateBackend();assert.equal(calls.length,1);assert.match(notes.at(-1),/已更新到 2\.6\.16/);
   assert.equal(nodes['backend-update'].style.display,'none');
   live=next='2.6.10-rust';api.set(live);await api.updateBackend();await assert.rejects(api.updateBackend(),/已换回 2\.6\.10/);
 });
@@ -81,8 +81,8 @@ const slice=(a,b)=>panel.slice(panel.indexOf(a),panel.indexOf(b));
 test('后台落后时每页顶部有提醒，换好后消失',()=>{
   const nodes={},env={Hot,byId:id=>nodes[id]??={style:{}}};
   const set=vm.runInNewContext(slice('const NEED_BACKEND','let hotReady;')+';v=>{backendSeen=v;showBackendVersion();}',env);
-  set('2.6.12');assert.equal(nodes['backend-banner'].style.display,'flex');assert.match(nodes['backend-banner-text'].textContent,/2\.6\.12.*2\.6\.15/);
-  set('2.6.15');assert.equal(nodes['backend-banner'].style.display,'none');
+  set('2.6.12');assert.equal(nodes['backend-banner'].style.display,'flex');assert.match(nodes['backend-banner-text'].textContent,/2\.6\.12.*2\.6\.16/);
+  set('2.6.16');assert.equal(nodes['backend-banner'].style.display,'none');
   set('');assert.equal(nodes['backend-banner'].style.display,'none');
 });
 test('热更新一次把面板和后台都换掉，后台失败也不挡面板',async()=>{
@@ -90,12 +90,12 @@ test('热更新一次把面板和后台都换掉，后台失败也不挡面板',
     const nodes={},notes=[],order=[];
     const env={Hot:{...Hot,readZip:()=>({}),checkBundle:()=>({manifest:{version:'9.9.9'},files:['f']})},storage:{formats:{}},friendly:e=>e.message,
       byId:id=>nodes[id]??={style:{}},notice:m=>notes.push(m),stopSound(){},__bundle:{version:'1.0.0',shell:21},setTimeout(){},
-      folder:{nativePath:'U',getEntries:async()=>[{isFile:true,name:'AX-Suno-Premiere-9.9.9-hot.zip'},{isFile:true,name:'AX曲库后台-2.6.15-Windows（含FFmpeg）.zip'}],getEntry:async n=>({nativePath:n,read:async()=>0})},
+      folder:{nativePath:'U',getEntries:async()=>[{isFile:true,name:'AX-Suno-Premiere-9.9.9-hot.zip'},{isFile:true,name:'AX曲库后台-2.6.16-Windows（含FFmpeg）.zip'}],getEntry:async n=>({nativePath:n,read:async()=>0})},
       order,checkBackend:async()=>{}};
     const run=vm.runInNewContext(slice('const NEED_BACKEND','async function hotSourceFolder')+slice('async function hotList','async function removeTree')+slice('async function checkHotUpdate','// ---------- 文件 ----------')
       +`;hotSourceFolder=async()=>folder;installHot=async()=>order.push('面板');replaceBackend=async(f,t)=>{order.push('后台'+t.version);if(${fail})throw new Error('坏了');};backendSeen='2.6.12';checkHotUpdate`,env);
-    await run(false);assert.equal(order.length,0);assert.match(notes.at(-1),/后台也会一起更新到 2\.6\.15/);
-    await run(false);assert.deepEqual(order,['后台2.6.15','面板']);
+    await run(false);assert.equal(order.length,0);assert.match(notes.at(-1),/后台也会一起更新到 2\.6\.16/);
+    await run(false);assert.deepEqual(order,['后台2.6.16','面板']);
   }
 });
 test('没出声播放器就停了，会说没连上并给重试',async()=>{

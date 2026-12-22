@@ -49,9 +49,10 @@
       }
       if (context.state === 'suspended') context.resume().catch(()=>{});
       meter.getFloatTimeDomainData(samples);
-      let max = 0;
-      for (const sample of samples) max = Math.max(max,Math.abs(sample));
-      return Math.round(100*Math.min(1,Math.sqrt(max)));
+      // 用平均响度，不用最高点：成品音乐的最高点几乎一样高，画出来是一整块
+      let sum = 0;
+      for (const sample of samples) sum += sample*sample;
+      return Math.round(100*Math.min(1,Math.sqrt(2*Math.sqrt(sum/samples.length))));
     } catch { return null; }
   }
   let lastBufferCheck=0;

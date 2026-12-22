@@ -5,7 +5,7 @@ const panel=readFileSync(new URL('../panel.js',import.meta.url),'utf8'), page=re
 const body=panel.slice(panel.indexOf('function warmVersions('),panel.indexOf('function warmPairs('));
 function run(plainMode,shelf){
   const sent=[];
-  new Function('warmStates','takePaths','libraryServer','plainMode',body+`;warmVersions([{id:'a',duration:9,completed:true}],${shelf});`)(new Map(),new Map(),{player:async(a,b)=>{sent.push([a,b]);return {ready:false};}},plainMode);
+  new Function('BARS','warmStates','takePaths','libraryServer','plainMode',body+`;warmVersions([{id:'a',duration:9,completed:true}],${shelf});`)(200,new Map(),new Map(),{player:async(a,b)=>{sent.push([a,b]);return {ready:false};}},plainMode);
   return sent;
 }
 test('原速直听时预载也用直听，点播放不用重连；推荐歌不扫波形',()=>{

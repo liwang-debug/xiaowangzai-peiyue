@@ -13,6 +13,8 @@ use wry::WebViewExtWindows;
 const LIMIT: usize = 10;
 // 预载的网页同时最多开几个（正在听的另算）
 const PAGES: usize = 3;
+// 波形的格数，和面板的 BARS 一致
+const BARS: usize = 200;
 // 起播看「多久没有进展」，不看总时间：慢电脑只要网页还在往前走就继续等，总上限兜底。
 const START_TIMEOUT: u64 = 15;
 const START_LIMIT: u64 = 45;
@@ -295,7 +297,7 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
                 warm: true,
                 paused: true,
                 started: None,
-                peaks: vec![0; 64],
+                peaks: vec![0; BARS],
                 ..State::default()
             });
             pool.len() - 1
@@ -534,6 +536,20 @@ fn report(seq: u64, v: Value) {
     };
     apply_report(s, &v);
 }
+// 记一次响度。和上一次挨得近时，中间跳过的格子按两头补齐，不留断口；跳播不补
+fn draw(peaks: &mut [u8], from: f64, to: f64, length: f64, value: u8) {
+    let last = peaks.len() - 1;
+    let cell = |t: f64| ((t / length * peaks.len() as f64) as usize).min(last);
+    let (a, b) = (cell(from), cell(to));
+    peaks[b] = peaks[b].max(value);
+    if to > from && to - from < 2. && b > a + 1 {
+        let start = if peaks[a] > 0 { peaks[a] } else { value } as f64;
+        for i in a + 1..b {
+            let mid = start + (value as f64 - start) * (i - a) as f64 / (b - a) as f64;
+            peaks[i] = peaks[i].max(mid as u8);
+        }
+    }
+}
 fn apply_report(s: &mut State, v: &Value) {
     if s.failed || v["revision"].as_u64() != Some(s.revision as u64) {
         return;
@@ -580,8 +596,7 @@ fn apply_report(s: &mut State, v: &Value) {
             .filter(|p| *p >= 0. && *p <= s.length && s.length > 0.)
         {
             if let Some(peak) = v["peak"].as_u64().filter(|v| *v <= 100) {
-                let i = ((pos / s.length * 64.) as usize).min(63);
-                s.peaks[i] = s.peaks[i].max(peak as u8);
+                draw(&mut s.peaks, s.scan, pos, s.length, peak as u8);
                 s.scan = pos;
                 if v["complete"] == true {
                     s.finished = true;
@@ -604,8 +619,7 @@ fn apply_report(s: &mut State, v: &Value) {
             s.started = Some(Instant::now());
         }
         if let Some(peak) = v["peak"].as_u64().filter(|x| *x <= 100) {
-            let i = ((p / s.length.max(1.) * 64.) as usize).min(63);
-            s.peaks[i] = s.peaks[i].max(peak as u8);
+            draw(&mut s.peaks, s.position, p, s.length.max(1.), peak as u8);
         }
         s.position = p;
         s.ready = true;
@@ -966,6 +980,15 @@ mod tests {
         handle(&mut pool, "stream", &json!({"id":id})).unwrap().ok().unwrap();
         assert!(pool[i].launched && !pool[i].parked && pool[i].finished);
     }
+    #[test]
+    fn waveform_has_no_holes_but_skips_jumps() {
+        let mut p = vec![0; BARS];
+        for i in 0..=100 { draw(&mut p, (i as f64 - 1.).max(0.) * 0.5, i as f64 * 0.5, 50., 40); }
+        assert!(p.iter().all(|x| *x == 40));
+        let mut p = vec![0; BARS];
+        draw(&mut p, 5., 40., 50., 40);
+        assert_eq!(p.iter().filter(|x| **x > 0).count(), 1);
+    }
     fn active() -> Vec<State> {
         let mut pool = vec![];
         handle(
@@ -1216,7 +1239,7 @@ mod tests {
             if pool.len() == 2
                 && pool
                     .iter()
-                    .all(|s| s.finished && s.peaks.iter().filter(|x| **x > 0).count() > 48)
+                    .all(|s| s.finished && s.peaks.iter().filter(|x| **x > 0).count() > 150)
             {
                 println!("both scanned");
                 break;

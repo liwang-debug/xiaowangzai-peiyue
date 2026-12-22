@@ -275,8 +275,10 @@ button.episode.on { background: #1f2340; border-color: #7b8cff; color: #e8ebff; 
 button.take-play { width: 38px; min-height: 26px; padding: 2px 0; margin: 0; }
 button.take-use { width: auto; min-height: 24px; padding: 2px 9px; margin: 0; font-size: 11px; }
 .take.picked button.take-use { color: #c3caff; border-color: #7b8cff; }
-.wave { display: flex; flex-direction: row; align-items: center; height: 40px; margin-top: 6px; }
-.slot { flex: 1 1 0; display: flex; flex-direction: column; justify-content: center; height: 40px; padding: 0 1px; cursor: pointer; }
+.wave { position: relative; display: flex; flex-direction: row; align-items: center; height: 58px; margin-top: 6px; border-radius: 6px; background: #07080a; overflow: hidden; cursor: pointer; }
+.tick { flex: 1 1 0; min-width: 1px; margin-right: 1.5px; height: 2px; border-radius: 1px; background: #3a3f4a; }
+.wave-head { position: absolute; top: 0; left: 0; width: 1.5px; height: 58px; background: #ffffff; display: none; }
+.wave-range { position: absolute; top: 0; left: 0; height: 58px; background: rgba(143, 157, 255, 0.3); display: none; }
 .bar { width: 100%; border-radius: 1px; background: #4a5162; }
 .bar.on { background: #8f9dff; }
 /* 生成过程：三步加一条跳动的波纹。面板里 CSS 动画不可靠，高度由脚本改 */
