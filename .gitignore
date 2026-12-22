@@ -5,3 +5,4 @@ build-local/
 *.partial
 __pycache__/
 ffmpeg.exe
+*.bak-*

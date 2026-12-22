@@ -412,7 +412,7 @@ mod scan_tests {
     fn scan_and_rescan() {
         // 只用 target 里的独立测试库，不访问用户配置。
         let dir = PathBuf::from("target").join(format!("scan-{}-{}", std::process::id(), now()));
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("温暖 warm.wav"), []).unwrap();
         std::fs::write(dir.join("忽略.txt"), []).unwrap();
         let store = Store {

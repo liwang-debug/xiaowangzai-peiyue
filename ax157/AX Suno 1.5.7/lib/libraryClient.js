@@ -19,18 +19,20 @@ class LibraryClient {
   }
 
   async _get(path, timeoutMs = 0) {
-    const request = this.fetch(this.base + path);
+    const request = this.fetch(this.base + path, { headers: { 'X-AX-Panel': '1' } });
     const response = await (timeoutMs ? withTimeout(request, timeoutMs) : request);
     if (!response || !response.ok) return null;
     try { return JSON.parse(await response.text()); } catch { return null; }
   }
 
-  async _post(path, body, extra) {
-    const response = await this.fetch(this.base + path, {
+  // timeoutMs：后台卡住时面板不能跟着一直转。扫描、打标签这类本来就久的不设
+  async _post(path, body, extra, timeoutMs = 0) {
+    const request = this.fetch(this.base + path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...extra },
+      headers: { 'Content-Type': 'application/json', 'X-AX-Panel': '1', ...extra },
       body: JSON.stringify(body ?? {}),
     });
+    const response = await (timeoutMs ? withTimeout(request, timeoutMs) : request);
     let data = null;
     try { data = JSON.parse(await response.text()); } catch { data = null; }
     if (!response || !response.ok || (data && data.ok === false)) {
@@ -103,8 +105,16 @@ class LibraryClient {
 
   // 后台放声音：action 是 play / pause / stop / status / peaks
   async player(action, more) {
-    try { return await this._post('/player', { action, ...more }, { 'X-AX-Panel': '1' }); } catch (error) {
+    try { return await this._post('/player', { action, ...more }, { 'X-AX-Panel': '1' }, 12000); } catch (error) {
       if (/没有这个接口/.test(error.message)) throw new Error('后台版本太旧，放不了声音，请换成新包里的 AX曲库后台.exe。');
+      throw error;
+    }
+  }
+
+  // 换成更新文件夹里的配套后台。后台自己校验、试运行、替换，失败会换回旧版
+  async update(path) {
+    try { return await this._post('/update', { path }, { 'X-AX-Panel': '1' }, 120000); } catch (error) {
+      if (/没有这个接口/.test(error.message)) throw new Error('现在的后台太旧，不能自动更新。请用安装包（Install-Windows.cmd）装一次，以后就能在这里更新。');
       throw error;
     }
   }

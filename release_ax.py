@@ -22,7 +22,7 @@ BASE_NAME = "AX-Suno-Premiere-1.5.4_安装与启动器.zip"
 LOCAL_BASE = HERE / "base" / BASE_NAME
 # 交接包自带 base/ 底包，换电脑没有 S 盘也能打包
 BASE_ZIP = LOCAL_BASE if LOCAL_BASE.is_file() else Path("S:/Editor_Materials/LW/测试") / BASE_NAME   # bridge 和对接说明从这里取（中文名是 GBK）
-SHARE = Path("S:/Editor_Materials/LW/测试")
+SHARE = Path("S:/Editor_Materials/LW/APP/小旺仔配乐")
 FIXED = (2026, 1, 1, 0, 0, 0)
 
 
@@ -98,6 +98,19 @@ def main():
     if manifest["version"] != version:
         fail("bundle.json 版本没同步上")
 
+    # 面板写明的配套后台、后台源码、包里带的源码和程序必须是同一版
+    cargo = (HERE / "ax-library-rs" / "Cargo.toml").read_text(encoding="utf-8")
+    backend = re.search(r'^version = "([^"]+)"', cargo, re.M).group(1)
+    need = re.search(r"NEED_BACKEND = '([^']+)'", (tree / "panel.js").read_text(encoding="utf-8")).group(1)
+    if need != backend:
+        fail(f"面板配套后台是 {need}，后台源码是 {backend}")
+    for src in (HERE / "ax-library-rs" / "src").iterdir():
+        if src.is_file() and src.read_bytes() != (tree / "library" / "rust-src" / "src" / src.name).read_bytes():
+            fail(f"library/rust-src 里的 {src.name} 和 ax-library-rs 不一致")
+    said = subprocess.run([str(tree / "library" / "AX曲库后台.exe"), "--self-check"], capture_output=True, text=True, timeout=30).stdout.strip()
+    if said != backend:
+        fail(f"包里的后台程序是 {said or '旧版'}，应为 {backend}")
+
     tests = sorted(str(p) for p in (tree / "tests").glob("*.test.mjs"))
     result = subprocess.run(["node", "--test", *tests], cwd=tree, capture_output=True, text=True, encoding="utf-8")
     summary = [line for line in result.stdout.splitlines() if line.startswith(("# pass", "# fail"))]
@@ -169,8 +182,7 @@ def main():
                 dest.write_bytes(base.read(info))
 
     # 单独的曲库后台包：exe + 使用说明
-    cargo = (HERE / "ax-library-rs" / "Cargo.toml").read_text(encoding="utf-8")
-    back_name = "AX曲库后台-" + re.search(r'^version = "([^"]+)"', cargo, re.M).group(1) + "-Windows"
+    back_name = "AX曲库后台-" + backend + "-Windows"
     back_name += "（含FFmpeg）"
     extra = ['ffmpeg.exe', 'ffmpeg.exe.sha256', 'FFmpeg-LICENSE.txt', 'FFmpeg-README.txt']
     ff_hash = (lib_src / "ffmpeg.exe.sha256").read_text(encoding="ascii").split()[0]
@@ -183,7 +195,9 @@ def main():
             if any(previous.read(f"{back_name}/{n}") != (lib_src/n).read_bytes() for n in extra) or previous.testzip() or previous.read(f"{back_name}/AX曲库后台.exe") != (lib_src / "AX曲库后台.exe").read_bytes():
                 raise RuntimeError("同版本后台包与当前程序不一致，请检查版本")
     else:
+        # 面板「更新曲库后台」会先核对这个校验值
         write_zip(back_zip, [(f"{back_name}/AX曲库后台.exe", (lib_src / "AX曲库后台.exe").read_bytes()),
+                         (f"{back_name}/AX曲库后台.exe.sha256", f"{sha256(lib_src / 'AX曲库后台.exe')}  AX曲库后台.exe\n".encode("utf-8")),
                          (f"{back_name}/使用说明.txt", b"\xef\xbb\xbf" + note.encode("utf-8"))] + [(f"{back_name}/{n}",(lib_src/n).read_bytes()) for n in extra])
     print(f"[OK] {back_zip.name}  sha256 {sha256(back_zip)}")
 

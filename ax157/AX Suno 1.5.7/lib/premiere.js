@@ -142,9 +142,15 @@ async function tracks(ppro, sequence, retained = {}) {
   for (let index = 0; index < count; index++) {
     const track = await sequence.getAudioTrack(index);
     const items = await trackItems(ppro, track);
-    if (items.occupied && !retained[index]?.length) continue;
     const name = await trackName(track);
+    // 有素材的音乐轨也列出来：落轨时只看要写入的那一段是不是空的
+    const others = items.occupied && !retained[index]?.length;
+    if (others && !musicTrack.test(name)) continue;
     const rank = mxRank(name);
+    if (others) {
+      result.push({ index, occupied:true, others, name: `${name}（A${index + 1}）`, music: rank >= 0, rank: 1000 + index });
+      continue;
+    }
     result.push({ index, occupied:items.occupied, name: name ? `${name}（A${index + 1}）` : `A${index + 1}`, music: rank >= 0, rank: rank >= 0 ? rank : 10 + index });
   }
   return result.sort((a, b) => a.rank - b.rank);
@@ -323,6 +329,12 @@ async function placeOnTrack(ppro, index, path, seconds = 0) {
 // 按拐点铺多段本地配乐：placements = [{ path, seconds }]。
 // 同一条音轨上顺序做覆盖编辑，后一段进来时前一段会被裁到后一段的起点——这是配乐铺法的正常结果。
 // 单首续写只认可本任务记录的素材、轨名和实测首尾。PR 撤销后空位可以重放。
+const stamp = s => Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+// 读不到时间的（NaN）在比较时一律算作有冲突，不冒险覆盖
+async function span(item) {
+  try { return [await seconds(item,'getStartTime') ?? NaN, await seconds(item,'getEndTime') ?? NaN]; }
+  catch (error) { if (invalidObject(error)) throw error; return [NaN, NaN]; }
+}
 async function checkMusicSlot(ppro, sequence, index, slot, expected) {
   if (expected) return recoverObject('检查音乐轨',async()=>{
     const current=await matchingSequence(ppro,expected);
@@ -333,13 +345,24 @@ async function checkMusicSlot(ppro, sequence, index, slot, expected) {
   const name=await trackName(track);
   if ((name ? name+'（A'+(index+1)+'）' : 'A'+(index+1))!==slot.label) throw new Error('音乐轨已变化，请刷新后重新选择。');
   const {clips,transitions}=await trackItems(ppro,track);
-  if (transitions.length) throw new Error('目标轨有转场，请选择空轨。');
+  // 只检查要写入的这一段。别处的片段、手动挪过的片段、别的电脑放的片段都不动它们。
+  for (const item of transitions) {
+    const [start,end]=await span(item);
+    if (!(end<=slot.start+.005 || start>=slot.end-.005)) throw new Error('这段时间里有转场，请先移开或换空轨。');
+  }
   let found=false;
   for (const clip of clips) {
     const path=await clipPath(ppro,await clip.getProjectItem());
-    const start=(await clip.getStartTime()).seconds, end=(await clip.getEndTime()).seconds;
+    const [start,end]=await span(clip);
     const known=slot.records.find(r=>path===mediaPath(r.path) && Math.abs(start-r.seconds)<.005 && Math.abs(end-r.end)<.005);
-    if (!known) throw new Error('目标轨有其他素材或片段已被调整，请选择空轨。');
+    if (!known) {
+      // 换了电脑或重新载入后没有记录，但文件名里带着歌曲编号，仍认得出是同一版
+      if (slot.id && path.split('/').pop().includes('-'+String(slot.id).toLowerCase()+'-') && Math.abs(start-slot.start)<.05) {found=true;continue;}
+      if (!(end<=slot.start+.005 || start>=slot.end-.005))
+        throw new Error('这段时间（'+stamp(slot.start)+'–'+stamp(slot.end)+'）已有其他素材，请先移开，或选其他音乐轨。');
+      if (slot.raw && start>=slot.end-.005) throw new Error('后面已有素材，无法安全裁短 MP3。请换用 WAV 或空轨。');
+      continue;
+    }
     if (known.id===slot.id && Math.abs(known.at-slot.start)<.005) {found=true;continue;}
     if (end>slot.start+.005 && start<slot.end-.005 && Math.abs(known.at-slot.end)>.005 && Math.abs(known.until-slot.start)>.005)
       throw new Error('这段已有配乐。请先在 PR 撤销原版，或选择其他空轨。');
@@ -403,13 +426,23 @@ async function placeSegments(ppro, index, placements, expected, slot) {
 
   for (const item of plan) {
     let stage='写入 '+trackLabel;
+    // 写入前后各记一次这条轨上的其他片段，确认没被碰到
+    const others=async()=>{
+      const track=await targetTrack((await matchingSequence(ppro,current,true)).sequence);
+      const list=[];
+      for (const clip of (await trackItems(ppro,track)).clips) {
+        const [start,end]=await span(clip);
+        list.push({path:await clipPath(ppro,await clip.getProjectItem()),start,end});
+      }
+      return list;
+    };
     const target=mediaPath(item.path);
     // 不依赖失效的 ProjectItem。重复使用同一个文件时也必须同时匹配本段起点。
     async function readPlaced() {
       const fresh=await matchingSequence(ppro,current,true);
       const track=await targetTrack(fresh.sequence);
       const {clips,transitions}=await trackItems(ppro,track);
-      if (transitions.length) throw new Error('目标轨出现转场，请检查时间线。');
+      if (transitions.length && !slot) throw new Error('目标轨出现转场，请检查时间线。');
       let hit;
       for (const clip of clips) {
         const start=(await clip.getStartTime()).seconds;
@@ -429,6 +462,7 @@ async function placeSegments(ppro, index, placements, expected, slot) {
       throw new Error('PR 尚未确认写入，已停止自动重写。请检查目标轨后刷新。');
     }
     try {
+      const before=slot ? await recoverObject('核对其他片段',others,progress) : [];
       let submitted=false;
       await recoverObject(stage,async()=>{
         if (submitted) return; // 事务可能已提交，只能回读，不能再次覆盖。
@@ -458,7 +492,9 @@ async function placeSegments(ppro, index, placements, expected, slot) {
       },progress);
       if (!Number.isFinite(placed.end) || placed.end <= item.seconds || placed.end > item.end + 0.05)
         throw new Error('音乐已写入但结束时间异常，请检查时间线。');
-      done.push({path:item.path,seconds:placed.start,end:placed.end,short:placed.end<item.end-.05});
+      const after=slot ? await recoverObject('复核其他片段',others,progress) : [];
+      const touched=before.filter(a=>!after.some(b=>b.path===a.path && Math.abs(b.start-a.start)<.005 && Math.abs(b.end-a.end)<.005)).length;
+      done.push({path:item.path,seconds:placed.start,end:placed.end,short:placed.end<item.end-.05,...(touched?{touched}:{})});
     } catch (error) {
       failed.push({path:item.path,seconds:item.seconds,message:stage+' · '+error.message});
       break;

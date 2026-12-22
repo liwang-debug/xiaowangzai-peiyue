@@ -9,11 +9,31 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-const DIR: &str = r"S:\Editor_Materials\LW\APP\小旺仔配乐\设备状态";
+// S 盘没映射或换了盘符时，用同一个共享的网络地址
+const ROOTS: [&str; 2] = [r"S:\Editor_Materials\LW\APP\小旺仔配乐", r"\\DZ-HWZX\Dramabox_HZ\Editor_Materials\LW\APP\小旺仔配乐"];
+/// 上报失败的原因，显示在本机页面
+const REASONS: [&str; 4] = ["", "这台电脑连不上团队 S 盘，请检查盘符映射和网络", "S 盘上没有「小旺仔配乐」文件夹", "对「设备状态」文件夹没有写入权限"];
+fn target() -> Result<PathBuf, u8> {
+    let mut why = 1;
+    for root in ROOTS {
+        let root = Path::new(root);
+        if !root.is_dir() {
+            if root.ancestors().last().is_some_and(|d| d.is_dir()) { why = 2; }
+            continue;
+        }
+        let dir = root.join("设备状态");
+        return if dir.is_dir() || fs::create_dir(&dir).is_ok() || dir.is_dir() { Ok(dir) } else { Err(3) };
+    }
+    Err(why)
+}
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
+#[serde(default)] // 以后加字段，新旧版本互相都读得了
 struct Report {
     id: String,
+    /// 使用者自己填的备注名，不自动读取电脑名或账号
+    name: String,
+    /// 导入失败的分类，见 ui.html
+    import_error: u8,
     at: i64,
     backend: String,
     panel: String,
@@ -37,7 +57,7 @@ struct Local {
     sent: i64,
     read: i64,
     rows: Vec<Report>,
-    error: bool,
+    error: u8,
     read_error: bool,
 }
 static STATE: Mutex<Option<Local>> = Mutex::new(None);
@@ -102,6 +122,27 @@ fn identity(dir: &Path) -> io::Result<String> {
 fn folder() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("AX-Suno-Bridge")
 }
+/// 备注名：去掉控制字符，最多 20 个字
+fn alias(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(20).collect()
+}
+/// 本机记住备注名和最近一次故障，重开后台不丢
+fn remember(r: &Report) {
+    let _ = fs::write(folder().join("device.json"), serde_json::to_vec(r).unwrap_or_default());
+}
+fn recall(id: &str) -> Report {
+    let old: Report = fs::read(folder().join("device.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    Report { id: id.into(), name: alias(&old.name), preview: old.preview, preview_at: old.preview_at, played: old.played,
+             import_at: old.import_at, imported: old.imported, import_error: old.import_error,
+             backend: env!("CARGO_PKG_VERSION").into(), ..Default::default() }
+}
+/// 清掉自己上次没写完的临时文件
+fn tidy(dir: &Path, id: &str) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if valid_id(id) && name.starts_with(&format!("{id}.")) && name.ends_with(".tmp") { let _ = fs::remove_file(e.path()); }
+    }
+}
 fn save(dir: &Path, r: &Report) -> io::Result<()> {
     if !valid_id(&r.id) {
         return Err(io::Error::other("id"));
@@ -110,7 +151,7 @@ fn save(dir: &Path, r: &Report) -> io::Result<()> {
     let mut f = fs::File::create_new(&tmp)?;
     f.write_all(&serde_json::to_vec(r)?)?;
     drop(f);
-    fs::rename(tmp, dir.join(format!("{}.json", r.id)))
+    fs::rename(&tmp, dir.join(format!("{}.json", r.id))).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
 }
 fn scan(dir: &Path) -> io::Result<Vec<Report>> {
     use std::os::windows::fs::MetadataExt;
@@ -135,13 +176,20 @@ fn scan(dir: &Path) -> io::Result<Vec<Report>> {
         let Ok(f) = fs::File::open(p.as_path()) else {
             continue;
         };
-        let Ok(r) = serde_json::from_reader::<_, Report>(f.take(2049)) else {
+        let Ok(mut r) = serde_json::from_reader::<_, Report>(f.take(2049)) else {
             continue;
         };
+        r.name = alias(&r.name);
+        // 各台电脑的时钟可能不准，统一换算成共享盘记下的写入时间
+        let wrote = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+        if wrote > 0 && r.at > 0 && (wrote - r.at).abs() > 60 {
+            let shift = wrote - r.at;
+            for t in [&mut r.at, &mut r.preview_at, &mut r.import_at] { if *t > 0 { *t += shift; } }
+        }
         if r.id == id
             && r.at > 0
-            && r.at <= now() + 120
-            && r.preview <= 8
+            && r.preview <= 40
+            && r.import_error <= 40
             && ver(&r.backend)
             && [&r.panel, &r.pr].iter().all(|s| s.is_empty() || ver(s))
             && [r.preview_at, r.import_at]
@@ -153,7 +201,7 @@ fn scan(dir: &Path) -> io::Result<Vec<Report>> {
     }
     Ok(rows)
 }
-pub fn panel(v: &str, pr: &str, event: &str) {
+pub fn panel(v: &str, pr: &str, event: &str, reason: u8) {
     if let Some(l) = locked().as_mut() {
         let r = &mut l.report;
         if ver(v) {
@@ -163,9 +211,11 @@ pub fn panel(v: &str, pr: &str, event: &str) {
         match event {
             "error" => {
                 r.import_at = now();
-                r.imported = false
+                r.import_error = reason.min(40);
+                r.imported = false;
+                remember(r)
             }
-            "done" => r.imported = true,
+            "done" => { r.imported = true; remember(r) }
             _ => {}
         }
     }
@@ -180,14 +230,24 @@ pub fn preview(stage: &str) {
         "无法执行播放脚本" => 6,
         "" => 0,
         "未取得音源" => 7,
+        "正在连接 Suno 网站" | "连接 Suno 网站超时" => 9,
+        "连不上 Suno 网站" | "找不到 Suno 网站地址" => 10,
+        "Suno 网站证书异常" => 11,
+        "Suno 网站拒绝访问" | "网页被转到其他地址" => 12,
+        "正在启动播放组件" | "播放组件没有响应" | "播放组件意外退出" => 13,
+        "网页加载中" => 14,
+        "未找到可用播放按钮" => 15,
         _ => 8,
     };
     if let Some(l) = locked().as_mut() {
+        let changed = code != 0 || !l.report.played;
         l.report.played = code == 0;
         if code != 0 {
             l.report.preview = code;
             l.report.preview_at = now()
         }
+        // 播放中每次进度都会到这里，只在结果变化时写盘
+        if changed { remember(&l.report); }
     }
 }
 fn health(r: &mut Report, b: &Value) {
@@ -197,23 +257,29 @@ fn health(r: &mut Report, b: &Value) {
     r.expired = b["loginLeft"].as_i64().is_some_and(|s| s <= 0);
 }
 pub fn start(app: Arc<crate::api::App>) {
+    // 换了端口的是测试实例，不进团队的设备列表
+    if app.port != 17881 { return; }
+    std::thread::spawn(move || run(app));
+}
+fn run(app: Arc<crate::api::App>) {
     let dir = folder();
-    let Ok(id) = identity(&dir) else { return };
+    // 应用数据目录一时写不了就隔一会儿再试
+    let id = loop {
+        match identity(&dir) { Ok(id) => break id, Err(_) => std::thread::sleep(Duration::from_secs(30)) }
+    };
     let enabled = matches!(fs::read(dir.join("report")).as_deref(), Ok(b"1"))
         || !dir.join("report").try_exists().unwrap_or(true);
     let admin = admin();
     *locked() = Some(Local {
         admin,
         enabled,
-        report: Report {
-            id,
-            backend: env!("CARGO_PKG_VERSION").into(),
-            ..Default::default()
-        },
+        report: recall(&id),
         ..Default::default()
     });
-    std::thread::spawn(move || loop {
-        let dir = Path::new(DIR);
+    let mut tidied = false;
+    loop {
+        let place = target();
+        if let (Ok(dir), false) = (&place, tidied) { tidy(dir, &id); tidied = true; }
         if locked().as_ref().unwrap().enabled {
             let b = app.bridge.status();
             let active = crate::api::panel_recent();
@@ -226,17 +292,17 @@ pub fn start(app: Arc<crate::api::App>) {
                 l.enabled.then(|| l.report.clone())
             };
             if let Some(r) = snap {
-                let ok = save(dir, &r).is_ok();
+                let error = match &place { Ok(dir) => if save(dir, &r).is_ok() { 0 } else { 3 }, Err(why) => *why };
                 let mut state = locked();
                 let l = state.as_mut().unwrap();
-                l.error = !ok;
-                if ok {
+                l.error = error;
+                if error == 0 {
                     l.sent = now()
                 }
             }
         }
         if admin {
-            let rows = scan(dir);
+            let rows = place.map_err(|_| io::Error::other("dir")).and_then(|dir| scan(&dir));
             let mut state = locked();
             let l = state.as_mut().unwrap();
             l.read_error = rows.is_err();
@@ -246,7 +312,7 @@ pub fn start(app: Arc<crate::api::App>) {
             }
         }
         std::thread::sleep(Duration::from_secs(30));
-    });
+    }
 }
 pub fn view(body: &Value) -> crate::store::ApiResult<Value> {
     let mut state = locked();
@@ -259,8 +325,12 @@ pub fn view(body: &Value) -> crate::store::ApiResult<Value> {
         }
         l.enabled = v;
     }
+    if let Some(v) = body["name"].as_str() {
+        l.report.name = alias(v);
+        remember(&l.report);
+    }
     Ok(
-        json!({"ok":true,"id":l.report.id,"enabled":l.enabled,"admin":l.admin,"sent":l.sent,"read":l.read,"error":l.error,"readError":l.read_error,"rows":if l.admin{&l.rows[..]}else{&[][..]},"now":now()}),
+        json!({"ok":true,"id":l.report.id,"enabled":l.enabled,"admin":l.admin,"sent":l.sent,"read":l.read,"name":l.report.name,"error":l.error!=0,"why":REASONS[l.error.min(3) as usize],"readError":l.read_error,"rows":if l.admin{&l.rows[..]}else{&[][..]},"now":now()}),
     )
 }
 #[cfg(test)]
@@ -290,6 +360,18 @@ mod tests {
         let rows = scan(&d).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].preview, 2);
+        // 新版多出来的字段、旧版缺的字段都能读；时钟快一小时的电脑也看得到
+        let mut raw = serde_json::to_value(&r).unwrap();
+        raw["future"] = json!(1);
+        raw.as_object_mut().unwrap().remove("name");
+        raw["at"] = json!(now() + 3600);
+        fs::write(d.join(format!("{}.json", r.id)), raw.to_string()).unwrap();
+        let rows = scan(&d).unwrap();
+        assert!(rows.len() == 1 && (rows[0].at - now()).abs() < 60);
+        fs::write(d.join(format!("{}.1.tmp", r.id)), "x").unwrap();
+        tidy(&d, &r.id);
+        assert!(!d.join(format!("{}.1.tmp", r.id)).exists());
+        assert_eq!(alias(" 剪辑\n一号 "), "剪辑一号");
         r.pr = "<script>".into();
         save(&d, &r).unwrap();
         assert!(scan(&d).unwrap().is_empty());

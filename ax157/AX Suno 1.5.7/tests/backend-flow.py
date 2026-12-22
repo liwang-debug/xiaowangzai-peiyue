@@ -1,6 +1,6 @@
 # 从面板目录执行，只启动随包 EXE 的隔离测试实例。
 from pathlib import Path
-import subprocess,sys,os,json,time,socket,http.client,wave
+import subprocess,sys,os,json,time,socket,http.client,wave,re
 dir=Path('../../dist/qa').resolve()/('test-'+str(time.time_ns()))
 music=dir/'测试音乐'
 music.mkdir(parents=True)
@@ -28,7 +28,7 @@ try:
    h=api('/health')
    break
   except OSError: time.sleep(.1)
- assert h['version']=='2.6.2-rust' and h['tracks']==0 and proc.poll() is None
+ assert h['version']==re.search(r'^version = "(.+)"',Path('library/rust-src/Cargo.toml').read_text(encoding='utf-8'),re.M)[1]+'-rust' and h['tracks']==0 and proc.poll() is None
  assert api('/scan',dict(root=str(music)))['added']==1
  for name in ['温暖2.wav','反击英雄.wav']:
   (music/name).write_bytes((music/'温暖 warm.wav').read_bytes())

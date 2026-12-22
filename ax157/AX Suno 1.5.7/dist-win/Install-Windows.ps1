@@ -1,7 +1,8 @@
-﻿param([switch]$CheckOnly, [switch]$PackageOnly, [string]$LogDirectory, [switch]$BackendOnly, [string]$BackendName = 'AX曲库后台')
+﻿param([switch]$CheckOnly, [switch]$PackageOnly, [string]$LogDirectory, [switch]$BackendOnly, [string]$BackendName = 'AX曲库后台', [string]$BackendHome)
 # AX Suno 配乐 · Windows 安装脚本（流程同小旺仔导出）：
 # 校验 CCX → 用 Adobe 官方 UPIA 安装 → 读 Adobe 注册列表确认装上 → 关掉旧的曲库后台，打开新的。
-# -BackendOnly 只换后台；-BackendName 给测试用，避免碰到正在用的后台。
+# 后台装到固定位置 %LOCALAPPDATA%\AX-Suno-Premiere\Backend，解压出来的文件夹以后可以删。
+# -BackendOnly 只换后台；-BackendName / -BackendHome 给测试用，避免碰到正在用的后台。
 $ErrorActionPreference = 'Stop'
 $taskResultCode = 1
 $taskPrefix = 'AX-Suno-Premiere-'
@@ -31,15 +32,52 @@ function Test-BundledFFmpeg {
     Write-Output 'CHECK_OK: FFmpeg checksum verified.'
 }
 
-# 关掉别的文件夹里开着的曲库后台，再打开这个包里的。这一步出错只提醒，不影响插件的安装结果
+# 先写到旁边再改名，中途断掉也不会留下半个文件
+function Copy-BackendFile([string]$From, [string]$To) {
+    if ((Test-Path -LiteralPath $To -PathType Leaf) -and (Get-AXFileHash $From) -eq (Get-AXFileHash $To)) { return }
+    $taskFresh = $To + '.new'
+    Copy-Item -LiteralPath $From -Destination $taskFresh -Force
+    if ((Get-AXFileHash $From) -ne (Get-AXFileHash $taskFresh)) { throw ('复制不完整：' + $To) }
+    if (Test-Path -LiteralPath $To -PathType Leaf) { Move-Item -LiteralPath $To -Destination ($To + '.old') -Force }
+    Move-Item -LiteralPath $taskFresh -Destination $To -Force
+}
+function New-BackendShortcut([string]$Target) {
+    try {
+        $taskShell = New-Object -ComObject WScript.Shell
+        foreach ($taskPlace in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('DesktopDirectory'))) {
+            if (!$taskPlace) { continue }
+            $taskLink = $taskShell.CreateShortcut((Join-Path $taskPlace 'AX曲库后台.lnk'))
+            $taskLink.TargetPath = $Target
+            $taskLink.WorkingDirectory = Split-Path -Parent $Target
+            $taskLink.Save()
+        }
+        Write-Output 'BACKEND_LINK: 桌面和开始菜单已有「AX曲库后台」快捷方式。'
+    } catch { Write-Output ('BACKEND_WARN: 快捷方式没建成，后台在 ' + $Target) }
+}
+
+# 把包里的后台装到固定位置，关掉其他正在开的曲库后台，再打开它。这一步出错只提醒，不影响插件的安装结果
 function Switch-Backend {
-    $taskNewExe = Join-Path $PSScriptRoot ('library\' + $BackendName + '.exe')
-    if (!(Test-Path -LiteralPath $taskNewExe -PathType Leaf)) { Write-Output 'BACKEND_SKIP: 这个包里没有曲库后台。'; return }
-    $taskNewExe = (Get-Item -LiteralPath $taskNewExe).FullName
+    $taskPackDir = Join-Path $PSScriptRoot 'library'
+    $taskPackExe = Join-Path $taskPackDir ($BackendName + '.exe')
+    if (!(Test-Path -LiteralPath $taskPackExe -PathType Leaf)) { Write-Output 'BACKEND_SKIP: 这个包里没有曲库后台。'; return }
+    $taskHome = if ($BackendHome) { [IO.Path]::GetFullPath($BackendHome) } else { Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'AX-Suno-Premiere\Backend' }
+    New-Item -ItemType Directory -Path $taskHome -Force | Out-Null
+    $taskNewExe = Join-Path $taskHome ($BackendName + '.exe')
+    $taskSame = (Test-Path -LiteralPath $taskNewExe -PathType Leaf) -and (Get-AXFileHash $taskNewExe) -eq (Get-AXFileHash $taskPackExe)
+    # 固定位置里的可能已经自动更新过，比这个包新就保留
+    if (!$taskSame -and (Test-Path -LiteralPath $taskNewExe -PathType Leaf)) {
+        $taskHave = & $taskNewExe --self-check | Out-String
+        $taskPack = & $taskPackExe --self-check | Out-String
+        $taskA = $null; $taskB = $null
+        if ([version]::TryParse($taskHave.Trim(), [ref]$taskA) -and [version]::TryParse($taskPack.Trim(), [ref]$taskB) -and $taskA -gt $taskB) {
+            Write-Output ('BACKEND_KEEP: 已装的后台 ' + $taskA + ' 比这个包里的新，保留。')
+            $taskSame = $true
+        }
+    }
     $taskRunning = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         $_.Name -eq ($BackendName + '.exe') -or ($BackendName -eq 'AX曲库后台' -and $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -match 'library_server\.py')
     })
-    $taskOld = @($taskRunning | Where-Object { $_.ExecutablePath -ne $taskNewExe })
+    $taskOld = @($taskRunning | Where-Object { !($taskSame -and $_.ExecutablePath -eq $taskNewExe) })
     foreach ($taskItem in $taskOld) {
         $taskProcess = Get-Process -Id $taskItem.ProcessId -ErrorAction SilentlyContinue
         if (!$taskProcess) { continue }
@@ -51,13 +89,27 @@ function Switch-Backend {
             }
         } catch { }
         if (Get-Process -Id $taskItem.ProcessId -ErrorAction SilentlyContinue) {
-            Write-Output ('BACKEND_WARN: 旧后台关不掉，请自己关掉它，再打开 ' + $taskNewExe)
+            Write-Output ('BACKEND_WARN: 旧后台关不掉，请自己关掉它，再重新运行安装。' + $taskItem.ExecutablePath)
             return
         }
         Write-Output ('BACKEND_CLOSED: 已关掉旧后台 ' + $taskItem.ExecutablePath)
     }
+    foreach ($taskName in @('ffmpeg.exe', 'ffmpeg.exe.sha256', 'FFmpeg-LICENSE.txt', 'FFmpeg-README.txt')) {
+        $taskFrom = Join-Path $taskPackDir $taskName
+        if (Test-Path -LiteralPath $taskFrom -PathType Leaf) { Copy-BackendFile $taskFrom (Join-Path $taskHome $taskName) }
+    }
+    if (!$taskSame) { Copy-BackendFile $taskPackExe $taskNewExe }
+    if ($BackendName -eq 'AX曲库后台' -and !$BackendHome) { New-BackendShortcut $taskNewExe }
     if ($taskRunning.Count -gt $taskOld.Count) { Write-Output 'BACKEND_OK: 新后台已经开着。'; return }
-    Start-Process -FilePath $taskNewExe -WorkingDirectory (Split-Path -Parent $taskNewExe)
+    $taskStarted = Start-Process -FilePath $taskNewExe -WorkingDirectory $taskHome -PassThru
+    # 一打开就退出说明这台电脑跑不了新版，换回上一版
+    if ($taskStarted.WaitForExit(2500) -and (Test-Path -LiteralPath ($taskNewExe + '.old') -PathType Leaf) -and !$taskSame) {
+        Move-Item -LiteralPath $taskNewExe -Destination ($taskNewExe + '.bad') -Force
+        Move-Item -LiteralPath ($taskNewExe + '.old') -Destination $taskNewExe -Force
+        Start-Process -FilePath $taskNewExe -WorkingDirectory $taskHome
+        Write-Output 'BACKEND_WARN: 新后台打不开，已换回上一版。'
+        return
+    }
     Write-Output ('BACKEND_OK: 已打开新后台 ' + $taskNewExe)
 }
 

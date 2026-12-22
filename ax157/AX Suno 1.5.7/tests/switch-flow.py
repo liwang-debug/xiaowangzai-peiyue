@@ -23,7 +23,11 @@ for exe in (old, other, new):
     exe.parent.mkdir(parents=True)
     shutil.copy('library/AX曲库后台.exe', exe)
 script = new.parent.parent / 'Install-Windows.ps1'
-script.write_bytes(b'\xef\xbb\xbf' + Path('dist-win/Install-Windows.ps1').read_bytes())
+box = home / '固定 位置'
+fixed = box / f'{NAME}.exe'
+for extra in ('ffmpeg.exe', 'ffmpeg.exe.sha256'):
+    os.link(Path('library', extra).resolve(), new.parent / extra) if home.drive == Path('library').resolve().drive else shutil.copy(Path('library', extra), new.parent / extra)
+script.write_bytes(b'\xef\xbb\xbf' + Path('dist-win/Install-Windows.ps1').read_bytes().removeprefix(b'\xef\xbb\xbf'))
 
 
 def ps(command):
@@ -31,7 +35,7 @@ def ps(command):
 
 
 def running(): return sorted(x.strip() for x in ps(f"Get-Process -Name {NAME} -ErrorAction SilentlyContinue | ForEach-Object Path").splitlines() if x.strip())
-def switch(): return ps(f"& '{script}' -BackendOnly -BackendName {NAME}")
+def switch(): return ps(f"& '{script}' -BackendOnly -BackendName {NAME} -BackendHome '{box}'")
 
 
 def up():
@@ -55,8 +59,9 @@ try:
     out = switch(); print(out.strip())
     check(a.poll() == 0, '有窗口的旧后台正常退出')
     check(b.poll() is not None, '没窗口的旧后台也关掉')
-    check(up() and running() == [str(new)], '只剩新后台，端口已接上')
-    check('已经开着' in switch() and running() == [str(new)], '再装一次同一个包不重复打开')
+    check(up() and running() == [str(fixed)], '只剩固定位置的新后台，端口已接上')
+    check((box / 'ffmpeg.exe').is_file(), 'FFmpeg 也装到固定位置')
+    check('已经开着' in switch() and running() == [str(fixed)], '再装一次同一个包不重复打开')
     ps(f"Stop-Process -Name {NAME} -Force"); time.sleep(.5)
     check('已打开新后台' in switch() and up(), '原来没开后台时直接打开新的')
     new2 = new.with_suffix('.bak'); ps(f"Stop-Process -Name {NAME} -Force"); time.sleep(.5); new.rename(new2)

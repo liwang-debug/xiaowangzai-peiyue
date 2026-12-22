@@ -1,0 +1,23 @@
+# 小旺仔配乐 1.5.48 / 后台 2.6.11 交接
+
+2026-12-22。源码唯一基线：根目录 ax157/AX Suno 1.5.7（面板）和 ax-library-rs（后台）。library/rust-src 是后台源码副本，发版时自动核对一致。build-local 只剩历史，不再当源码用。
+
+## 改动
+- A 试听 online.rs / online.js：播放器独立线程；15 秒没进展或总计 45 秒才判超时；接入网页导航、HTTP 和进程错误；普通缓存目录 preview-webview（去掉隐私模式）；同时最多预载 3 页，扫完的让位（parked）；播放时不扫波形。
+- B 关窗 main.rs：点叉直接收尾并结束进程；同版本双击走 /show，旧版走 /quit 后接手。
+- C 落轨 lib/premiere.js：只检查目标时间段；读不到时间算冲突；写入前后比对同轨其他片段；MP3 后方有素材仍拒绝。
+- D 监控 fleet.rs：备注名（手填）、失败原因、导入失败分类编号、S 盘网络地址备用、按共享盘写入时间校正时钟、字段向前兼容、故障重启后保留。非 17881 端口不上报。
+- E 更新 update.rs + 面板「更新曲库后台」：校验 → --self-check 试运行 → 改名替换 → --guard-update 盯 30 秒，失败换回。安装脚本把后台装到 %LOCALAPPDATA%\AX-Suno-Premiere\Backend。
+- F api.rs trusted()：核对 Host、来源和专用请求头。release_ax.py 核对面板 NEED_BACKEND、源码和程序三者版本一致。
+
+## 发版
+改后台：同步改 Cargo.toml / Cargo.lock / panel.js 的 NEED_BACKEND，编译后复制 exe 和 src 到 library，再运行 python release_ax.py X.Y.Z --no-share。发布到 S 盘前先问用户。
+
+## 验证
+已跑通过：面板 109；Rust 33（另有联网一项单独跑过）；播放器脚本 10；浏览器模拟两组；真实程序联动 backend、player、script、songs、suno-login、timeline、takeover、switch、window、update；断网、拒绝、卡住三种网络；两首公开歌静音联网试听和波形扫描。
+没验证：真实 Premiere（26.5.3 和 27.0）落轨、撤销、面板内点更新；其他电脑；真实 S 盘多机上报；真实扬声器；真实运行 Install-Windows.cmd 的插件安装部分。
+
+## 注意
+- 后台 2.6.10 及更早没有 /update，必须用安装包装一次。
+- 2.6.10 的管理员页读不了 2.6.11 的上报（旧版禁止新字段），管理员电脑要先升级。
+- 桥接下载保持原样，没有扩展。

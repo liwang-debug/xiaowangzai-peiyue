@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import {readFileSync} from 'node:fs';
+import {existsSync,readFileSync} from 'node:fs';
 const src = readFileSync(new URL('./online.js', import.meta.url),'utf8');
 
 function page() {
@@ -82,7 +82,7 @@ test('预载开始即捕获失败，未就绪时不上报成功',()=>{
 });
 
 test('面板显示重连阶段，兼容旧后台，正常起播后清除提示',async()=>{
-  const panel=readFileSync(new URL('../../ax157/AX Suno 1.5.7/panel.js',import.meta.url),'utf8');
+  const panel=[ '../../ax157/AX Suno 1.5.7/panel.js','../../../panel.js'].map(p=>new URL(p,import.meta.url)).filter(existsSync).map(p=>readFileSync(p,'utf8'))[0];
   const follow=panel.slice(panel.indexOf('async function followSound()'),panel.indexOf('let plainMode='));
   const notes=panel.slice(panel.indexOf('function showWarmNotes()'),panel.indexOf('setInterval(checkWarm,'));
   const note={}, sound={id:'A',online:true,on:true,buffering:true};

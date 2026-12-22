@@ -172,7 +172,7 @@ impl App {
         }
     }
 
-    fn post(&self, path: &str, body: &Value) -> ApiResult<Value> {
+    fn post(self: &Arc<Self>, path: &str, body: &Value) -> ApiResult<Value> {
         match path {
             "/scan" => {
                 let cfg = self.store.load_config();
@@ -211,6 +211,8 @@ impl App {
             "/script" => crate::script::read(body["path"].as_str().unwrap_or("")),
             "/speech" => crate::speech::read(body["project"].as_str().unwrap_or(""), body["sequence"].as_str().unwrap_or("")),
             "/fleet" => crate::fleet::view(body),
+            "/update" => crate::update::install(self, body),
+            "/quit" => { crate::quit_soon(self.clone()); Ok(json!({"ok": true})) }
             "/player" => crate::player::handle(body),
             "/timeline" => self.store.add_timeline(body["items"].as_array().map(Vec::as_slice).unwrap_or(&[])),
             "/songs/drop-prompt" => { self.store.drop_prompt(body["id"].as_str().unwrap_or(""))?; Ok(json!({"ok": true})) }
@@ -254,6 +256,7 @@ impl App {
                 self.store.save_config(&cfg);
                 Ok(json!({"ok": true}))
             }
+            "/show" => Ok(json!({"ok": crate::show_window()})),
             // 原生选文件夹对话框（网页拿不到完整路径，所以由后台弹）
             "/pick-folder" => {
                 let picked = rfd::FileDialog::new().set_title("选择音乐库文件夹").pick_folder();
@@ -263,7 +266,23 @@ impl App {
         }
     }
 
-    pub fn handle(&self, mut request: Request) {
+    /// 别的网页不能读写曲库后台。
+    /// 面板和后台页面会带专用请求头，网页跨站带不了；旧版面板不带头，但它不是网页，没有 http(s) 来源。
+    /// 同时核对 Host，防止有人把自己的域名指到本机。
+    fn trusted(&self, request: &Request) -> bool {
+        let head = |name: &'static str| request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
+        let hosts = [format!("127.0.0.1:{}", self.port), format!("localhost:{}", self.port)];
+        if !head("Host").is_some_and(|h| hosts.contains(&h)) { return false; }
+        if head("X-AX-Page").is_some() || head("X-AX-Panel").is_some() { return true; }
+        let own = |v: &str| hosts.iter().any(|h| v == format!("http://{h}"));
+        match head("Origin") {
+            Some(o) if o.starts_with("http://") || o.starts_with("https://") => own(&o),
+            // 空白来源：带浏览器标记的是网页里的隔离框架
+            _ => !head("Sec-Fetch-Site").is_some_and(|s| s != "same-origin" && s != "none"),
+        }
+    }
+
+    pub fn handle(self: &Arc<Self>, mut request: Request) {
         let url = request.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
         let path = path.to_string();
@@ -276,7 +295,7 @@ impl App {
             if path == "/health" && method == Method::Get {
                 if let Some(v) = query_map(&query).get("panelVersion").filter(|v| panel_version(v)) {
                     let q=query_map(&query);
-                    crate::fleet::panel(v,q.get("pr").map(String::as_str).unwrap_or(""),q.get("placement").map(String::as_str).unwrap_or(""));
+                    crate::fleet::panel(v,q.get("pr").map(String::as_str).unwrap_or(""),q.get("placement").map(String::as_str).unwrap_or(""),q.get("reason").and_then(|v|v.parse().ok()).unwrap_or(0));
                     *PANEL.lock().unwrap_or_else(|e| e.into_inner()) = Some((v.clone(), Instant::now()));
                 }
             }
@@ -285,6 +304,10 @@ impl App {
         if method == Method::Options {
             return respond(request, 204, Vec::new(), "text/plain");
         }
+        let home = method == Method::Get && (path == "/" || path == "/index.html");
+        if !home && !self.trusted(&request) {
+            return respond_json(request, 403, &json!({"ok": false, "error": "只能从曲库后台或 Premiere 面板操作。"}));
+        }
         if method == Method::Get && path == "/audio" {
             let target = query_map(&query).get("path").cloned().unwrap_or_default();
             return match self.store.contains(&target) {
@@ -292,7 +315,7 @@ impl App {
                 _ => respond_json(request, 404, &json!({"ok": false, "error": "这条不在库里。"})),
             };
         }
-        if method == Method::Get && (path == "/" || path == "/index.html") {
+        if home {
             return respond(request, 200, PAGE.as_bytes().to_vec(), "text/html; charset=utf-8");
         }
         let result = if method == Method::Post {
@@ -302,7 +325,7 @@ impl App {
             // 再核对 Host，防止有人把自己的域名指到本机冒充同源
             let head = |name: &'static str| request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
             let local = head("Host").map_or(false, |h| h == format!("127.0.0.1:{}", self.port) || h == format!("localhost:{}", self.port));
-            if path == "/fleet" && !(local && from_page) {
+            if matches!(path.as_str(), "/fleet" | "/show" | "/quit") && !(local && from_page) {
                 return respond_json(request,403,&json!({"ok":false}));
             }
             let mcp = path == "/suno/mcp";
@@ -310,7 +333,7 @@ impl App {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作。"}));
             }
             // 能读曲库外的文件，只认面板
-            if (path == "/timeline" || path == "/script" || path == "/speech" || path == "/player") && !(local && head("X-AX-Panel").is_some()) {
+            if (path == "/timeline" || path == "/script" || path == "/speech" || path == "/player" || path == "/update") && !(local && head("X-AX-Panel").is_some()) {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能从 Premiere 面板操作。"}));
             }
             if mcp {

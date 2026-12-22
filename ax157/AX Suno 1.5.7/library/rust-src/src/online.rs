@@ -1,4 +1,4 @@
-// 每首两版独立缓冲，一集五段最多保留十个页面。只有用户选中的页面可以解除静音。
+// 每首两版独立缓冲。最多记十首，但同时只开几个网页；扫完波形的让出位置。只有用户选中的页面可以解除静音。
 use crate::store::{bad, ApiResult};
 use serde_json::{json, Value};
 use std::{
@@ -8,8 +8,16 @@ use std::{
 use windows_core::Interface;
 use wry::WebViewExtWindows;
 const LIMIT: usize = 10;
-// 冷启动包含网页初始化时间；已起播曲目卡住时仍快速重试。
+// 预载的网页同时最多开几个（正在听的另算）
+const PAGES: usize = 3;
+// 起播看「多久没有进展」，不看总时间：慢电脑只要网页还在往前走就继续等，总上限兜底。
 const START_TIMEOUT: u64 = 15;
+const START_LIMIT: u64 = 45;
+// 播放器线程正在创建网页。系统组件不回应时会一直停在这里
+static BUILDING: Mutex<Option<Instant>> = Mutex::new(None);
+fn stuck() -> bool {
+    BUILDING.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed().as_secs() >= 10)
+}
 #[derive(Default)]
 struct State {
     id: String,
@@ -38,6 +46,8 @@ struct State {
     clicks: u8,
     reconnected: bool,
     previous: &'static str,
+    moved: Option<Instant>,
+    parked: bool,
 }
 static POOL: Mutex<Vec<State>> = Mutex::new(Vec::new());
 static THREAD: OnceLock<()> = OnceLock::new();
@@ -45,15 +55,24 @@ static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1)
 fn serial() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
-pub fn desktop() {
-    let _ = THREAD.set(());
-}
 pub fn stop() {
     POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 // 只接受预设阶段，网页返回的 URL、错误原文等不能进入诊断。
 fn stage_label(key: &str) -> &'static str {
     match key {
+        "create" => "正在启动播放组件",
+        "stuck" => "播放组件没有响应",
+        "crashed" => "播放组件意外退出",
+        "connect" => "正在连接 Suno 网站",
+        "offline" => "连不上 Suno 网站",
+        "dns" => "找不到 Suno 网站地址",
+        "cert" => "Suno 网站证书异常",
+        "timeout" => "连接 Suno 网站超时",
+        "denied" => "Suno 网站拒绝访问",
+        "gone" => "这首歌的网页打不开",
+        "server" => "Suno 网站出错",
+        "redirect" => "网页被转到其他地址",
         "page" => "网页加载中",
         "initializing" => "正在初始化网页播放器",
         "switching" => "网页正在尝试切换音源",
@@ -77,10 +96,53 @@ fn stage_label(key: &str) -> &'static str {
     }
 }
 fn stage(s: &State) -> &'static str {
-    if s.stage.is_empty() {
-        stage_label("")
+    if s.stage.is_empty() || s.stage == stage_label("create") {
+        stage_label(if stuck() { "stuck" } else if s.launched { "create" } else { "" })
     } else {
         s.stage
+    }
+}
+// 告诉用户该查哪里
+fn hint(stage: &str) -> &'static str {
+    let is = |keys: &[&str]| keys.iter().any(|k| stage_label(k) == stage);
+    if is(&["connect", "offline", "dns", "cert", "timeout", "denied", "redirect", "page"]) {
+        "请用这台电脑的浏览器打开 suno.com 试试，并检查代理、VPN 或防火墙。"
+    } else if is(&["create", "stuck", "crashed", "webview"]) {
+        "请关掉 AX 曲库后台再打开；还不行就更新系统的 WebView2。"
+    } else {
+        ""
+    }
+}
+fn stalled(s: &State, quiet: u64) -> bool {
+    let Some(start) = s.started else { return false };
+    let last = s.moved.map_or(start, |m| m.max(start));
+    last.elapsed().as_secs() >= quiet || start.elapsed().as_secs() >= START_LIMIT.max(quiet)
+}
+// 宿主看到的网页连接状态。页面脚本没跑起来时也能说清楚卡在哪
+fn host(seq: u64, key: &str, fatal: bool) {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = pool.iter_mut().find(|s| s.seq == seq) { host_stage(s, key, fatal); }
+}
+fn host_stage(s: &mut State, key: &str, fatal: bool) {
+    if s.failed || (s.ready && !fatal) { return; }
+    s.stage = stage_label(key);
+    s.moved = Some(Instant::now());
+    if fatal { s.failed = true; }
+}
+// 网页导航结果 → 阶段。None 表示正常或由页面脚本继续判断
+fn navigation(ok: bool, error: i32, http: i32) -> Option<(&'static str, bool)> {
+    // COREWEBVIEW2_WEB_ERROR_STATUS：1–5 证书，6/9/10/11/12 连不上，7 超时，13 域名，14 主动取消，15 跳转失败
+    match (error, http) {
+        (_, 404 | 410) => Some(("gone", true)),
+        (_, 403 | 429 | 407) => Some(("denied", false)),
+        (_, 500..=599) => Some(("server", true)),
+        _ if ok => None,
+        (1..=5, _) => Some(("cert", true)),
+        (7, _) => Some(("timeout", true)),
+        (13, _) => Some(("dns", true)),
+        (14, _) => None,
+        (15, _) => Some(("redirect", true)),
+        _ => Some(("offline", true)),
     }
 }
 // 每次主动试听只自动重建一次。重建后旧页面的 seq 失效，保留选区和最后播放位置。
@@ -88,12 +150,12 @@ fn retry_active(s: &mut State) -> bool {
     if s.paused || s.warm {
         return false;
     }
-    let limit = if s.ready { 9 } else { START_TIMEOUT };
-    if !s.failed
-        && !s
-            .started
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(limit))
-    {
+    let late = if s.ready {
+        s.started.is_some_and(|t| t.elapsed().as_secs() >= 9)
+    } else {
+        stalled(s, START_TIMEOUT)
+    };
+    if !s.failed && !late {
         return false;
     }
     if s.reconnected {
@@ -110,6 +172,8 @@ fn retry_active(s: &mut State) -> bool {
 }
 fn reset(s: &mut State) {
     s.stage = "";
+    s.moved = None;
+    s.parked = false;
     s.clicks = 0;
     s.seq = serial();
     s.launched = false;
@@ -128,7 +192,7 @@ fn expire(pool: &mut Vec<State>) {
         !s.seen.is_some_and(|t| {
             t.elapsed().as_secs()
                 > if !s.paused {
-                    6
+                    15
                 } else if s.played {
                     1800
                 } else {
@@ -141,7 +205,7 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
     expire(pool);
     if action == "warm-status" {
         return Some(Ok(
-            json!({"ok":true,"supportsPlain":true,"scheduled":true,"items":pool.iter().map(|s|json!({"id":s.id,"stage":stage(s),"clicks":s.clicks,"reconnected":s.reconnected,"previous":s.previous,"queued":!s.launched && !s.failed,"ready":s.ready && !s.failed,"failed":s.failed,"peaks":s.peaks,"duration":s.length,"scan":s.scan,"buffer":s.buffer,"complete":s.finished})).collect::<Vec<_>>()}),
+            json!({"ok":true,"supportsPlain":true,"scheduled":true,"items":pool.iter().map(|s|json!({"id":s.id,"stage":stage(s),"clicks":s.clicks,"reconnected":s.reconnected,"previous":s.previous,"queued":!s.launched && !s.failed,"parked":s.parked,"ready":s.ready && !s.failed,"failed":s.failed,"peaks":s.peaks,"duration":s.length,"scan":s.scan,"buffer":s.buffer,"complete":s.finished})).collect::<Vec<_>>()}),
         ));
     }
     if matches!(action, "warm" | "stream") {
@@ -191,6 +255,8 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
             }
         }
         let s = &mut pool[index];
+        // 面板已有完整波形的不再扫一遍
+        if warm && body["scanned"] == true { s.finished = true; }
         // 对照模式使用全新的网页播放器，避免沿用已经采样过的音频元素。
         let plain = body["plain"] == true;
         if !warm && s.plain != plain {
@@ -207,7 +273,7 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
         if !s.complete && complete {
             s.complete = true;
             s.retries = 0;
-            if !s.ready && (s.failed || s.started.is_some_and(|t| t.elapsed().as_secs() > 22)) {
+            if !s.ready && (s.failed || stalled(s, 22)) {
                 reset(s);
             }
         }
@@ -218,14 +284,12 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
         }
         s.reconnected = false;
         s.previous = "";
-        if s.failed
-            || (!s.ready
-                && s.started
-                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(START_TIMEOUT)))
-        {
+        if s.failed || (!s.ready && stalled(s, START_TIMEOUT)) {
             reset(s);
         }
         s.launched = true;
+        s.parked = false;
+        s.moved = None;
         s.played = true;
         s.warm = false;
         s.region_end = false;
@@ -248,17 +312,19 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
         s.revision = s.revision.wrapping_add(1);
     }
     if retry_active(s) {
-        crate::fleet::preview(stage(s));
+        let now = stage(s);
+        crate::fleet::preview(now);
         let reason = if s.failed { "失败" } else { "超时" };
         s.paused = true;
         s.warm = true;
         s.failed = true;
         s.retries = s.retries.max(3);
         return Some(bad(format!(
-            "Suno 暂时无法播放。首次卡在{}。自动重连{}（{}）。点 ▶ 重新连接。",
+            "Suno 暂时无法播放。首次卡在{}。自动重连{}（{}）。{}点 ▶ 重新连接。",
             s.previous,
             reason,
-            stage(s)
+            now,
+            hint(now)
         )));
     }
     let playing = !s.paused && !(s.ready && s.length > 0. && s.position >= s.length - 0.04);
@@ -286,6 +352,7 @@ pub fn control(action: &str, body: &Value) -> Option<ApiResult<Value>> {
 fn open() {
     use tao::{event_loop::EventLoopBuilder, platform::windows::EventLoopBuilderExtWindows};
     let event_loop = EventLoopBuilder::<()>::new().with_any_thread(true).build();
+    // 播放器有自己的线程：系统组件卡住时，后台窗口照样能操作、能关掉。
     let mut pump = player_window(&event_loop);
     event_loop.run(move |_, _, flow| pump(flow));
 }
@@ -307,6 +374,44 @@ fn mute(view: &wry::WebView, value: bool) -> windows_core::Result<()> {
         Ok(())
     }
 }
+// 只许停在这首歌自己的页面，允许网站加语言前缀或参数
+fn allowed(url: &str, id: &str) -> bool {
+    if url == "about:blank" { return true; }
+    let Some(rest) = url.strip_prefix("https://suno.com/").or_else(|| url.strip_prefix("https://www.suno.com/")) else { return false };
+    let path = rest.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    let mut parts = path.rsplit('/');
+    parts.next() == Some(id) && parts.next() == Some("song") && parts.next().is_none_or(|lang| lang.len() <= 7 && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) && parts.next().is_none()
+}
+fn listen(view: &wry::WebView, seq: u64) -> windows_core::Result<()> {
+    use webview2_com::{ContentLoadingEventHandler, NavigationCompletedEventHandler, ProcessFailedEventHandler, Microsoft::Web::WebView2::Win32::*};
+    unsafe {
+        let engine = view.controller().CoreWebView2()?;
+        let mut token = Default::default();
+        engine.add_ContentLoading(&ContentLoadingEventHandler::create(Box::new(move |_, args| {
+            let mut bad = windows_core::BOOL::default();
+            if let Some(a) = args { let _ = a.IsErrorPage(&mut bad); }
+            if !bad.as_bool() { host(seq, "page", false); }
+            Ok(())
+        })), &mut token)?;
+        engine.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let Some(a) = args else { return Ok(()) };
+            let (mut ok, mut error, mut http) = (windows_core::BOOL::default(), COREWEBVIEW2_WEB_ERROR_STATUS::default(), 0);
+            let _ = a.IsSuccess(&mut ok);
+            let _ = a.WebErrorStatus(&mut error);
+            if let Ok(more) = a.cast::<ICoreWebView2NavigationCompletedEventArgs2>() { let _ = more.HttpStatusCode(&mut http); }
+            if let Some((key, fatal)) = navigation(ok.as_bool(), error.0, http) { host(seq, key, fatal); }
+            Ok(())
+        })), &mut token)?;
+        engine.add_ProcessFailed(&ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            if let Some(a) = args { let _ = a.ProcessFailedKind(&mut kind); }
+            // 只有浏览器或页面进程没了才算失败，辅助进程会自己恢复
+            if matches!(kind, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) { host(seq, "crashed", true); }
+            Ok(())
+        })), &mut token)?;
+    }
+    Ok(())
+}
 fn report(seq: u64, v: Value) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = pool.iter_mut().find(|s| s.seq == seq) else {
@@ -319,7 +424,12 @@ fn apply_report(s: &mut State, v: &Value) {
         return;
     }
     if let Some(key) = v["stage"].as_str() {
-        s.stage = stage_label(key);
+        let next = stage_label(key);
+        // 被网站拒绝时页面上也没有播放按钮，保留更准确的原因
+        if !(key == "button" && s.stage == stage_label("denied")) && next != s.stage {
+            s.stage = next;
+            s.moved = Some(Instant::now());
+        }
         s.clicks = v["clicks"].as_u64().unwrap_or(0).min(2) as u8;
     }
     if v["error"] == true {
@@ -382,20 +492,39 @@ fn apply_report(s: &mut State, v: &Value) {
 fn check_preloads(pool: &mut [State]) {
     for s in pool.iter_mut().filter(|s| s.warm && !s.ready) {
         let timeout = if s.complete { START_TIMEOUT } else { 20 };
-        let elapsed = s
-            .started
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(timeout));
+        let elapsed = stalled(s, timeout);
+        // 连不上时网页会立刻报错，隔几秒再试，避免一口气用完重试次数
+        let rested = s.started.is_some_and(|t| t.elapsed().as_secs() >= 4);
         if elapsed {
             s.failed = true;
         }
         // 生成中的地址可能还未发布。即使网页立刻报错，也等到下一次检查窗口再重试。
-        if (s.complete && s.failed && s.retries < 2) || (!s.complete && elapsed && s.retries < 3) {
+        if (s.complete && s.failed && rested && s.retries < 2) || (!s.complete && elapsed && s.retries < 3) {
             s.previous = stage(s);
             reset(s);
         }
     }
 }
+// 收回一个网页，波形留着。没扫完的回到队列里等
+fn park(s: &mut State) {
+    let (retries, buffer) = (s.retries, s.buffer);
+    let done = s.finished || s.plain;
+    let finished = s.finished;
+    reset(s);
+    s.retries = retries;
+    s.buffer = buffer;
+    s.finished = finished;
+    s.parked = done;
+    s.revision = s.revision.wrapping_add(1);
+}
+fn live(s: &State) -> bool {
+    s.warm && s.launched && !s.failed
+}
 fn schedule(pool: &mut [State]) {
+    while pool.iter().filter(|s| live(s)).count() > PAGES {
+        let Some(s) = pool.iter_mut().filter(|s| live(s)).min_by_key(|s| (!s.finished && !s.plain, s.played, s.seen)) else { break };
+        park(s);
+    }
     if pool.iter().any(|s| !s.warm && !s.ready && !s.failed) {
         return;
     }
@@ -407,20 +536,29 @@ fn schedule(pool: &mut [State]) {
     {
         return;
     }
+    let waiting = |s: &State| s.warm && !s.failed && !s.launched && !s.parked;
+    if !pool.iter().any(waiting) {
+        return;
+    }
+    if pool.iter().filter(|s| live(s)).count() >= PAGES {
+        // 只有扫完波形的才让位，没扫完的先做完
+        let Some(s) = pool.iter_mut().filter(|s| live(s) && s.ready && (s.finished || s.plain)).min_by_key(|s| (s.played, s.seen)) else { return };
+        park(s);
+    }
     if let Some(s) = pool
         .iter_mut()
-        .filter(|s| s.warm && !s.failed && !s.launched)
+        .filter(|s| waiting(s))
         .min_by_key(|s| (s.retries, !s.complete))
     {
         s.launched = true;
         s.started = Some(Instant::now());
     }
 }
-pub fn player_window(
+fn player_window(
     event_loop: &tao::event_loop::EventLoop<()>,
 ) -> impl FnMut(&mut tao::event_loop::ControlFlow) + 'static {
     use tao::{event_loop::ControlFlow, window::WindowBuilder};
-    let windows: Vec<_> = (0..LIMIT)
+    let windows: Vec<_> = (0..PAGES + 3)
         .filter_map(|_| {
             WindowBuilder::new()
                 .with_visible(false)
@@ -461,6 +599,8 @@ pub fn player_window(
                 .collect::<Vec<_>>()
         };
         commands.sort_by_key(|x| x.4);
+        // 有歌在放或在连接时先不扫波形，带宽和 CPU 留给正在听的
+        let busy = commands.iter().any(|x| !x.4);
         next = Instant::now()
             + Duration::from_millis(if commands.iter().any(|x| !x.4 || !x.6 || (x.5 && !x.8)) {
                 80
@@ -480,19 +620,23 @@ pub fn player_window(
             }
             true
         });
-        for (seq, id, revision, at, paused, warm, ready, end, _finished, plain) in commands {
+        for (seq, id, revision, at, paused, warm, ready, end, finished, plain) in commands {
             if !views.iter().any(|v| v.0 == seq) {
                 let Some(slot) = (0..windows.len()).find(|i| !views.iter().any(|v| v.1 == *i))
                 else {
+                    if windows.is_empty() { host(seq, "webview", true); }
                     continue;
                 };
+                host(seq, "create", false);
+                *BUILDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 let url = format!("https://suno.com/song/{id}");
-                let target = url.clone();
                 let result = wry::WebViewBuilder::new_with_web_context(&mut context)
-                    .with_incognito(true)
+                    // 播放器用自己的缓存目录（和后台界面、浏览器登录分开），重连时不用整页重新下载
                     .with_autoplay(true)
                     .with_navigation_handler(move |u| {
-                        u == target || u.starts_with(&(target.clone() + "?"))
+                        let ok = allowed(&u, &id);
+                        if !ok { host(seq, "redirect", true); }
+                        ok
                     })
                     .with_initialization_script(include_str!("online.js"))
                     .with_ipc_handler(move |req| {
@@ -500,10 +644,14 @@ pub fn player_window(
                             report(seq, v);
                         }
                     })
-                    .with_url(url)
                     .build(&windows[slot]);
+                *BUILDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 match result {
-                    Ok(w) if mute(&w, true).is_ok() => views.push((seq, slot, w, true)),
+                    // 先静音、挂好连接监听，再打开网页
+                    Ok(w) if mute(&w, true).is_ok() && listen(&w, seq).is_ok() && w.load_url(&url).is_ok() => {
+                        host(seq, "connect", false);
+                        views.push((seq, slot, w, true))
+                    }
                     _ => {
                         report(
                             seq,
@@ -527,8 +675,9 @@ pub fn player_window(
                 *muted = false;
             }
             let priming = warm && !ready;
+            let scan = warm && !finished && !busy;
             if w.evaluate_script(&format!(
-                "window.__axTick?.({revision},{at},{paused},{priming},{warm},{end},{plain})"
+                "window.__axTick?.({revision},{at},{paused},{priming},{scan},{end},{plain})"
             ))
             .is_err()
             {
@@ -557,6 +706,7 @@ mod tests {
         schedule(&mut pool);
         pool[0].stage = stage_label("no_data");
         pool[0].started = Some(Instant::now() - Duration::from_secs(16));
+        pool[0].moved = None;
         check_preloads(&mut pool);
         schedule(&mut pool);
         assert!(pool[2].launched && !pool[0].launched);
@@ -565,6 +715,52 @@ mod tests {
         pool[0].failed = true;
         check_preloads(&mut pool);
         assert!(pool[0].failed);
+    }
+    #[test]
+    fn slow_page_keeps_waiting_while_moving() {
+        let mut pool = active();
+        let seq = pool[0].seq;
+        pool[0].started = Some(Instant::now() - Duration::from_secs(20));
+        host_stage(&mut pool[0], "page", false);
+        assert!(!retry_active(&mut pool[0]) && pool[0].seq == seq, "有进展就继续等");
+        pool[0].started = Some(Instant::now() - Duration::from_secs(46));
+        assert!(!retry_active(&mut pool[0]) && pool[0].seq != seq, "总时间到上限才重连");
+    }
+    #[test]
+    fn network_errors_are_named() {
+        for (error, http, key) in [(9, 0, "offline"), (13, 0, "dns"), (7, 0, "timeout"), (2, 0, "cert"), (0, 404, "gone"), (0, 503, "server")] {
+            let (name, fatal) = navigation(false, error, http).unwrap();
+            assert_eq!((name, fatal), (key, true));
+        }
+        assert_eq!(navigation(false, 0, 403), Some(("denied", false)));
+        assert!(navigation(true, 0, 200).is_none() && navigation(false, 14, 0).is_none());
+        let mut pool = active();
+        host_stage(&mut pool[0], "offline", true);
+        handle(&mut pool, "status", &json!({})).unwrap().ok().unwrap();
+        host_stage(&mut pool[0], "offline", true);
+        let Some(Err(crate::store::ApiError::Bad(msg))) = handle(&mut pool, "status", &json!({})) else { panic!() };
+        assert!(msg.contains("连不上 Suno 网站") && msg.contains("suno.com"), "{msg}");
+    }
+    #[test]
+    fn only_the_song_page() {
+        for ok in ["https://suno.com/song/A", "https://suno.com/song/A?x=1", "https://www.suno.com/song/A/", "https://suno.com/zh-CN/song/A"] { assert!(allowed(ok, "A"), "{ok}"); }
+        for no in ["https://suno.com/song/B", "https://suno.com.evil.test/song/A", "http://suno.com/song/A", "https://suno.com/login?next=/song/A", "https://suno.com/a/b/song/A"] { assert!(!allowed(no, "A"), "{no}"); }
+    }
+    #[test]
+    fn finished_pages_give_way() {
+        let mut pool = vec![];
+        for i in 0..6 { handle(&mut pool, "warm", &json!({"id":format!("c{i}")})).unwrap().ok().unwrap(); }
+        for _ in 0..12 {
+            schedule(&mut pool);
+            assert!(pool.iter().filter(|s| s.launched).count() <= PAGES);
+            for s in pool.iter_mut().filter(|s| s.launched) { s.ready = true; s.finished = true; s.peaks[0] = 50; }
+        }
+        assert!(pool.iter().all(|s| s.finished && s.peaks[0] == 50), "每首都轮到，波形都留着");
+        assert_eq!(pool.iter().filter(|s| s.parked).count(), 3);
+        let i = pool.iter().position(|s| s.parked).unwrap();
+        let id = pool[i].id.clone();
+        handle(&mut pool, "stream", &json!({"id":id})).unwrap().ok().unwrap();
+        assert!(pool[i].launched && !pool[i].parked && pool[i].finished);
     }
     fn active() -> Vec<State> {
         let mut pool = vec![];
@@ -590,6 +786,7 @@ mod tests {
         assert!(!retry_active(&mut pool[0]));
         assert_eq!(first, pool[0].seq);
         pool[0].started = Some(Instant::now() - Duration::from_secs(16));
+        pool[0].moved = None;
         let status = handle(&mut pool, "status", &json!({}))
             .unwrap()
             .ok()
@@ -600,6 +797,7 @@ mod tests {
         assert_eq!(status["previous"], stage_label("no_data"));
         assert_eq!((pool[0].position, pool[0].end), (5., 9.));
         pool[0].started = Some(Instant::now() - Duration::from_secs(16));
+        pool[0].moved = None;
         let Some(Err(crate::store::ApiError::Bad(msg))) = handle(&mut pool, "status", &json!({}))
         else {
             panic!()
@@ -688,7 +886,7 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(pool[0].seq, after);
-        pool[0].seen = Some(Instant::now() - Duration::from_secs(8));
+        pool[0].seen = Some(Instant::now() - Duration::from_secs(17));
         expire(&mut pool);
         assert!(pool.is_empty());
     }

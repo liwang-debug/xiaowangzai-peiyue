@@ -15,24 +15,68 @@ mod online;
 mod prompts;
 mod store;
 mod suno;
+mod update;
 
 use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn already_running(port: u16) -> bool {
-    let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(Duration::from_millis(1500))).build());
-    agent.get(&format!("http://127.0.0.1:{port}/health")).call()
-        .ok()
-        .and_then(|mut r| r.body_mut().read_to_string().ok())
-        .map_or(false, |body| body.contains("ax-suno-library"))
+fn local_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(Duration::from_millis(1500))).proxy(None).build())
+}
+/// 占着端口的曲库后台是哪个版本；不是曲库后台返回 None
+pub fn running_version(port: u16) -> Option<String> {
+    let body: serde_json::Value = local_agent().get(&format!("http://127.0.0.1:{port}/health")).call().ok()?.body_mut().read_json().ok()?;
+    (body["service"] == "ax-suno-library").then(|| body["version"].as_str().unwrap_or("").to_string())
+}
+/// 对已经开着的后台说一声：/show 叫出窗口，/quit 退出。旧版后台没有这两个接口，返回 false
+fn ask_running(port: u16, path: &str) -> bool {
+    // 前台权限在刚被双击的这个进程手里，先让出去，对方的窗口才能到最前
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); }
+    local_agent().post(&format!("http://127.0.0.1:{port}{path}")).header("X-AX-Page", "1").send_json(serde_json::json!({}))
+        .ok().and_then(|mut r| r.body_mut().read_json::<serde_json::Value>().ok()).is_some_and(|v| v["ok"] == true)
+}
+pub fn headless() -> bool {
+    std::env::args().any(|a| a == "--headless") || std::env::var("AX_LIBRARY_HEADLESS").as_deref() == Ok("1")
 }
 
-fn open_window(port: u16) -> Result<(), String> {
+/// 别的线程发给窗口的事
+#[derive(Clone, Copy)]
+enum Ui { Show, Quit }
+static WINDOW: std::sync::Mutex<Option<tao::event_loop::EventLoopProxy<Ui>>> = std::sync::Mutex::new(None);
+fn tell(ui: Ui) -> bool {
+    WINDOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.send_event(ui).is_ok())
+}
+/// 把已经开着的窗口叫到前面；没有窗口返回 false
+pub fn show_window() -> bool { tell(Ui::Show) }
+/// 界面请求退出：有窗口走窗口，没有就直接收尾
+pub fn quit_soon(app: Arc<api::App>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));   // 先让回复发出去
+        if tell(Ui::Quit) { std::thread::sleep(Duration::from_secs(4)); }
+        leave(&app);
+    });
+}
+/// 收尾后立刻结束进程，不等任何网页组件。内置桥接跟着进程一起退
+fn leave(app: &api::App) -> ! {
+    online::stop();
+    // 正在写曲库的等它写完，最多两秒
+    let until = Instant::now() + Duration::from_secs(2);
+    let _guard = loop {
+        if let Ok(g) = app.store.lock.try_lock() { break Some(g); }
+        if Instant::now() > until { break None; }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), 0); }
+    std::process::exit(0)
+}
+
+fn open_window(app: Arc<api::App>) -> Result<(), String> {
+    let port = app.port;
     use tao::event::{Event, WindowEvent};
-    use tao::event_loop::{ControlFlow, EventLoop};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::window::WindowBuilder;
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("AX 曲库后台")
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
@@ -46,12 +90,17 @@ fn open_window(port: u16) -> Result<(), String> {
         .with_background_color((14, 15, 19, 255))
         .build(&window)
         .map_err(|e| format!("打不开界面（需要系统自带的 WebView2）：{e}"))?;
-    let mut preview=online::player_window(&event_loop);
+    *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(event_loop.create_proxy());
     event_loop.run(move |event, _, control_flow| {
         let _keep = &webview;
-        preview(control_flow);
-        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
-            *control_flow = ControlFlow::Exit;
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(Ui::Show) => { window.set_minimized(false); window.set_visible(true); window.set_focus(); }
+            Event::UserEvent(Ui::Quit) | Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                window.set_visible(false);
+                leave(&app)
+            }
+            _ => {}
         }
     });
 }
@@ -78,9 +127,11 @@ fn begin(app: &Arc<api::App>) {
 }
 
 fn main() {
-    let headless = std::env::args().any(|a| a == "--headless") || std::env::var("AX_LIBRARY_HEADLESS").as_deref() == Ok("1");
-    if !headless { online::desktop(); }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--self-check") { println!("{}", env!("CARGO_PKG_VERSION")); return; }
     let port: u16 = std::env::var("AX_LIBRARY_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(17881);
+    if args.first().is_some_and(|a| a == "--guard-update") { return update::guard(&args[1..], port); }
+    let headless = headless();
     let store = Arc::new(store::Store::new());
     let bridge = Arc::new(bridge::Bridge::new(store.clone()));
     let suno = Arc::new(suno::Suno::new(store.clone(), bridge.clone()));
@@ -90,12 +141,19 @@ fn main() {
         Ok(()) => begin(&app),
         // 端口被占：如果是另一个曲库后台在跑，就只开窗口连过去；否则报错
         Err(e) => {
-            if !already_running(port) {
+            let Some(running) = running_version(port) else {
                 fail(&format!("端口 {port} 被别的程序占用，后台起不来：{e}"));
-            }
+            };
             if headless {
                 eprintln!("已有曲库后台在 {port} 端口运行，不再重复启动。");
                 return;
+            }
+            // 同一个版本（或更新的）已经开着窗口：把它叫到前面就行，免得开两个、关了一个另一个还在。
+            // 开着的比较旧：让它退出，由这个接手。
+            if update::version(&running) >= Some(update::own()) {
+                if ask_running(port, "/show") { return; }
+            } else {
+                ask_running(port, "/quit");
             }
             // 先开的那个退出后由这个窗口接手，不然窗口还在、后台却没了
             let app = app.clone();
@@ -109,7 +167,7 @@ fn main() {
     if headless {
         loop { std::thread::park(); }
     }
-    if let Err(e) = open_window(port) {
+    if let Err(e) = open_window(app) {
         fail(&e);
     }
 }

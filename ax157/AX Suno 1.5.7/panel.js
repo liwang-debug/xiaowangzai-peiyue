@@ -125,6 +125,50 @@ async function showConnection() {
 
 // ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
 const hotFolderKey = 'ax-hot-folder';
+// 这一版面板配套的后台版本。发版时 release_ax.py 会核对它和后台源码一致
+const NEED_BACKEND = '2.6.11';
+let backendReady;   // 检查到的后台更新包：再点一次才换
+let backendSeen = '';
+const plainVersion = (v) => String(v || '').replace(/-rust$/, '');
+const backendOld = () => Boolean(backendSeen) && Hot.compare(backendSeen, NEED_BACKEND) < 0;
+
+function showBackendVersion() {
+  const old = backendOld();
+  byId('backend-version').className = old ? 'description note warn' : 'description note';
+  byId('backend-version').textContent = !backendSeen ? `曲库后台没打开。这版面板配套后台 ${NEED_BACKEND}。`
+    : old ? `曲库后台 ${backendSeen}，配套版本是 ${NEED_BACKEND}，需要更新。` : `曲库后台 ${backendSeen}，版本配套。`;
+  byId('backend-update').style.display = old ? 'block' : 'none';
+  if (!old) backendReady = undefined;
+  if (!backendReady) byId('backend-update').textContent = '更新曲库后台';
+}
+
+async function updateBackend() {
+  const folder = await hotSourceFolder(false);
+  if (!folder) return;
+  const top = Hot.pickBackend((await folder.getEntries()).filter((entry) => entry.isFile).map((entry) => entry.name))[0];
+  if (!top || Hot.compare(top.version, backendSeen) <= 0) throw new Error(`「${folder.nativePath}」里没有比 ${backendSeen} 新的「AX曲库后台-版本-Windows.zip」。`);
+  if (backendReady !== top.name) {
+    backendReady = top.name;
+    byId('backend-update').textContent = `确认更新到 ${top.version}`;
+    notice(`找到后台 ${top.version}（当前 ${backendSeen}）。再点一次更新：后台会自动重开，正在下载或试听的歌会中断，曲库和登录都保留。`);
+    return;
+  }
+  backendReady = undefined;
+  const { nativePath } = await folder.getEntry(top.name);
+  notice(`正在校验并更换后台 ${top.version}，请稍等…`);
+  stopSound();
+  await libraryServer.update(nativePath);
+  // 没起来时后台会自己换回旧版，所以要等够它的检查时间
+  const from = backendSeen;
+  for (const end = Date.now() + 75_000; Date.now() < end;) {
+    await new Promise((done) => setTimeout(done, 1000));
+    const v = plainVersion((await libraryServer.health())?.version);
+    if (v === top.version) { await checkBackend(); notice(`曲库后台已更新到 ${top.version}。`); return; }
+    if (v === from && end - Date.now() < 35_000) break;
+  }
+  await checkBackend();
+  throw new Error(backendSeen ? `新后台没有启动成功，已换回 ${backendSeen}。` : '后台还没有重新打开，请手动打开「AX曲库后台」。');
+}
 let hotReady;   // 检查到的新版本：再点一次才安装
 
 function showBundle() {
@@ -285,12 +329,12 @@ async function showTracks() {
   const current=await readSequence(ppro);
   const choices = await tracks(ppro,current.sequence,job?.sequence===current.id ? job.placedMusic : undefined); // 每次重新取，编辑后旧序列对象会失效
   trackLabels = new Map(choices.map((track) => [String(track.index), track.name]));
-  const options = choices.map((track) => ({ value: String(track.index), label: track.name }));
-  const firstMusic=choices.find(t=>t.music || /^(mx|bgm|music)([^a-z]|$)|音乐|配乐/i.test(t.name));
+  const options = choices.map((track) => ({ value: String(track.index), label: track.name + (track.others ? ' · 已有素材' : '') }));
+  const firstMusic=choices.find(t=>!t.others && (t.music || /^(mx|bgm|music)([^a-z]|$)|音乐|配乐/i.test(t.name)));
   const main=options.slice();
   if (firstMusic) main.unshift(...main.splice(choices.indexOf(firstMusic),1));
   else if (main.length) main.unshift({value:'',label:'请选择目标音乐轨'});
-  setOptions(byId('track'), main, '没有空音轨，请在 PR 加一条');
+  setOptions(byId('track'), main, '没有可用的音乐轨，请在 PR 加一条');
   if (trackSequence!==current.id) byId('track').value=main[0]?.value ?? '';
   trackSequence=current.id;
   if (byId('local-track')) setOptions(byId('local-track'), options.filter((_,i)=>!choices[i].occupied), '没有空音轨，请在 PR 加一条');
@@ -1233,8 +1277,11 @@ function placementState(clip) {
   const state=placementStates.get(clip.id);
   return state?.owner===job && state.track===byId('track').value ? state : null;
 }
+// 只上报分类编号，不带路径、歌名和原文。编号和后台设备页的说明对应
+const placeReasons=[/已有|其他素材|MP3/,/转场/,/序列已变化|序列或候选|音乐轨已变化|目标轨已变化/,/素材箱|拒绝导入/,/持续失效|no longer valid/,/锁定|覆盖编辑|裁短/,/确认写入/,/下载|Suno|桥接|登录/];
+const placeReason=text=>placeReasons.findIndex(r=>r.test(text||''))+1 || 9;
 function placementStep(clip,track,phase,text) {
-  if ((phase==='error'||phase==='done') && typeof reportPanel==='function') reportPanel(phase);
+  if ((phase==='error'||phase==='done') && typeof reportPanel==='function') reportPanel(phase,phase==='error' ? placeReason(text) : 0);
   placementStates.set(clip.id,{owner:job,track,phase,text});
   renderTakes();
 }
@@ -1297,7 +1344,7 @@ async function placeChosen(clip,current,value,progress) {
   const moved=await focusPlaced(current,part.start);
   const archive=await archivePlaced([archiveItem(clip,source,path,current)]);
   await showTracks();
-  notice('已放到 '+slot.label+' · '+clock(part.start)+(moved?'，已定位。':'，播放头未移动。')+(done[0].short?'音频较短，尾部留空。':'')+(slot.raw?'MP3 未压低对白。':'')+archive);
+  notice('已放到 '+slot.label+' · '+clock(part.start)+(moved?'，已定位。':'，播放头未移动。')+(done[0].short?'音频较短，尾部留空。':'')+(done[0].touched?'注意：同轨另有 '+done[0].touched+' 段的边缘有变化，请检查，可在 PR 撤销。':'')+(slot.raw?'MP3 未压低对白。':'')+archive);
 }
 async function useAndPlace(clip) {
   if (busy) {notice('正在处理上一个操作，请稍后再试。');return;}
@@ -1400,7 +1447,13 @@ async function followSound() {
   if (!sound?.on) return;
   const active = sound;
   try {
-    const now = await libraryServer.player('status');
+    let now;
+    try { now = await libraryServer.player('status'); active.missed = 0; } catch (error) {
+      // 后台偶尔慢一拍不算失败，连着几次没回应才停；播放器自己报的错马上显示
+      if (!/超时|HTTP|fetch|network|connect/i.test(error.message) || (active.missed = (active.missed || 0) + 1) > 4) throw error;
+      if (sound === active && active.on) soundTimer = setTimeout(followSound, 400);
+      return;
+    }
     if (sound !== active || !active.on) return;
     if (active.buffering && !now.buffering && now.playing) notice('正在在线试听，点击进度条可跳转。');
     sound.buffering = now.buffering;
@@ -1435,7 +1488,7 @@ byId('listen-mode').addEventListener('click',async()=>{
   const old=sound;
   try {
     if (!plainMode && !(await libraryServer.player('warm-status',{})).supportsPlain)
-      throw new Error('原速直听需要 AX 曲库后台 2.6.8。');
+      throw new Error(`原速直听需要 AX 曲库后台 ${NEED_BACKEND}，请到「设置 → 插件更新」更新。`);
     plainMode=!plainMode;
     byId('listen-mode').textContent=plainMode?'试听 · 原速直听':'试听 · 波形模式';
     if (sound===old && old?.on && old.online && old.length) {
@@ -1485,7 +1538,7 @@ async function playTake(clip, at, end) {
     if (request !== playRequest || job !== owner) return;
     if (online) offerPreviewRetry(clip, at, end);
     takePaths.delete(clip.id);   // 文件可能被删或移走，下次重新找
-    const reason = /没有这个操作/.test(error.message) ? '在线试听需要新版 AX 曲库后台 2.6.8，请先更新后台。' : friendly(error);
+    const reason = /没有这个操作/.test(error.message) ? `在线试听需要 AX 曲库后台 ${NEED_BACKEND}，请到「设置 → 插件更新」更新。` : friendly(error);
     if (!clip.browse) { takeState.set(clip.id, reason); renderTakes(); }
     notice(reason, true);
   }
@@ -1817,7 +1870,7 @@ function warmVersions(clips) {
     if (prev && prev.pending === pending && Date.now()-prev.sent < (prev.state === 'offline' || prev.state==='idle' ? 15000 : 240000)) continue;
     const record = { ...prev, pending, sent:Date.now(), state:prev?.state === 'ready' ? 'ready' : 'loading' };
     warmStates.set(clip.id,record);
-    libraryServer.player('warm',{id:clip.id,length:clip.duration,pending}).then(result => {
+    libraryServer.player('warm',{id:clip.id,length:clip.duration,pending,...(prev?.complete ? {scanned:true} : {})}).then(result => {
       record.state = result.ready ? 'ready' : 'loading';
     }).catch(() => {record.state='offline';});
   }
@@ -1877,7 +1930,7 @@ async function checkWarm() {
     for (const [id,r] of warmStates) {
       const item=result.items.find(i=>i.id===id);
       if (item) {
-        r.state=item.failed ? 'failed' : item.ready ? 'ready' : item.queued ? 'queued' : 'loading';
+        r.state=item.failed ? 'failed' : item.ready ? 'ready' : item.parked ? 'parked' : item.queued ? 'queued' : 'loading';
         r.stage=item.stage;
         r.buffer=item.buffer;
         r.duration=item.duration;
@@ -1912,7 +1965,7 @@ async function checkWarm() {
 }
 function warnBackend(old) {
   const p=byId('warm-warning');
-  p.textContent=old ? '当前后台不支持优先播放，热更新只更新了面板。请退出旧后台，再启动 AX 曲库后台 2.6.8。' : '';
+  p.textContent=old ? `曲库后台版本较旧，试听可能不稳定。请到「设置 → 插件更新」更新到 ${NEED_BACKEND}。` : '';
   p.style.display=old?'block':'none';
 }
 function showWarmNotes() {
@@ -1924,7 +1977,7 @@ function showWarmNotes() {
     const state=r?.state;
     const playing=sound?.id === node.id && sound.on;
     const label = playing ? (sound.buffering ? (sound.loadStage || '缓冲中…') : '正在试听')
-      : state==='ready' ? '可试听' : state==='queued' ? '等待预载，点播放优先连接' : state==='loading' ? '预加载中，可直接点播放'
+      : state==='ready' ? '可试听' : state==='parked' ? '波形已就绪，点 ▶ 连接试听' : state==='queued' ? '等待预载，点播放优先连接' : state==='loading' ? '预加载中，可直接点播放'
       : state==='failed' ? '预加载未完成，点 ▶ 重试' : '点 ▶ 在线试听';
     const phase = !playing && (state==='failed' || state==='loading') && r?.stage ? ' · '+r.stage : '';
     const message = label + phase + (plainMode ? ' · 原速直听，不扫描波形' : state==='ready' && r.buffer!=null ? ' · 音频缓冲 '+r.buffer+'% · 波形 '+(r.scan||0)+'%' : '');
@@ -3184,6 +3237,8 @@ function renderBackend() {
 
 async function checkBackend() {
   const health = await libraryServer.health();
+  backendSeen = plainVersion(health?.version);
+  showBackendVersion();
   backend = health
     ? { online: true, tracks: health.tracks ?? 0, root: health.root ?? '' }
     : { online: false, tracks: 0, root: '' };
@@ -3194,6 +3249,7 @@ async function checkBackend() {
 
 on('hot-check', () => checkHotUpdate(false));
 on('hot-folder', () => checkHotUpdate(true));
+on('backend-update', updateBackend);
 
 on('local-backend-connect', async () => {
   const url = (textOf('local-backend-url') || DEFAULT_BASE).trim().replace(/\/+$/, '');
@@ -3799,7 +3855,7 @@ function reportPanel() {
   const phase=arguments[0];
   const pr=typeof host!=='undefined' && host?.version;
   const extra=(pr && /^\d+(?:\.\d+){1,3}$/.test(pr)?'&pr='+pr:'')+
-    (phase==='error'||phase==='done'?'&placement='+phase:'');
+    (phase==='error'||phase==='done'?'&placement='+phase:'')+(phase==='error' && Number.isInteger(arguments[1])?'&reason='+arguments[1]:'');
   const v = globalThis.__bundle?.version || byId('app-ver').textContent.replace(/^v/,'');
   if (/^\d+\.\d+\.\d+$/.test(v)) void libraryServer._get('/health?panelVersion=' + v + extra, 3000).catch(() => {});
 }

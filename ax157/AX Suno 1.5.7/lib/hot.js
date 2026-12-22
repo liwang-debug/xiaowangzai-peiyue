@@ -93,7 +93,13 @@ function pickLatest(names) {
     .sort((a, b) => compare(b.version, a.version));
 }
 
+// 同一个文件夹里的曲库后台包「AX曲库后台-版本-Windows….zip」，按版本从高到低
+function pickBackend(names) {
+  return names.map((name) => ({ name, version: (String(name).match(/^AX曲库后台-(\d+\.\d+\.\d+)-Windows[^/\\]*\.zip$/) || [])[1] })).filter((x) => x.version)
+    .sort((a, b) => compare(b.version, a.version));
+}
+
 // 热更新目录里不建子文件夹：lib/x.js 存成 lib__x.js（外壳 boot.js 按同样规则读）
 function flatName(name) { return String(name).replace(/\//g, '__'); }
 
-module.exports = { compare, crc32, readZip, checkBundle, bundleFiles, pickLatest, flatName, utf8 };
+module.exports = { compare, crc32, readZip, checkBundle, bundleFiles, pickLatest, pickBackend, flatName, utf8 };
