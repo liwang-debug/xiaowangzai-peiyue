@@ -364,6 +364,7 @@ const saveJob = () => { persistDraft(); try { if (job) localStorage.setItem(jobK
 
 // 只收起明确选择过的分段。默认高亮的第一版不算用户选择。
 function visibleResult(clip) {
+  if (clip.lib) return true;   // 歌曲库的歌只在候选页出现，不能因为选了别的版本就看不到
   const n=clip.part ?? 0;
   const id=job?.picks?.[n];
   return !id || clip.id===id || !job.clips.some(c=>(c.part ?? 0)===n && c.completed && c.id===id);
@@ -376,13 +377,14 @@ function refresh() {
   byId('preview').disabled = busy || !ready.length;
   const selected=selectedTakes();
   byId('import').disabled = busy || !selected.length || !byId('track').value;
-  byId('import').textContent = selected.length ? '按时间顺序导入已选 '+selected.length+' 首' : '请先在配乐方案中选版';
+  byId('import').textContent = selected.length ? '按时间顺序导入已选 '+selected.length+' 首' : '请先选好要用的版本';
   byId('part-picks').textContent = picks.length ? picks.map(({part,clip,version})=>{
     const chosen=clip && job.picks?.[part.n]===clip.id;
     return '第 '+part.n+' 首 · '+clock(part.start)+' · '+(chosen ? takeName(clip,version) : '未选');
   }).join('　') : '';
   // 标签上直接看到候选进度，不用切过去
   byId('view-results').textContent = job?.status === 'generating' ? '候选落轨 …' : ready.length ? `候选落轨 · ${ready.filter(visibleResult).length}` : '候选落轨';
+  showRemoved();
   renderTakes();
   renderPieces();
   renderShelf();
@@ -416,7 +418,7 @@ function fitJob(duration) {
   const last = parts[parts.length - 1];
   for (const gone of job.parts.slice(parts.length)) {
     if (gone.ids) last.ids = [...(last.ids ?? []), ...gone.ids];
-    for (const clip of job.clips) if (clip.part === gone.n) clip.part = last.n;
+    for (const clip of [...job.clips, ...(job.removed ?? [])]) if (clip.part === gone.n) { clip.part = last.n; delete clip.v; }
     if (job.picks) delete job.picks[gone.n];
   }
   for (const part of parts) part.end = Math.min(part.end, duration);
@@ -1218,7 +1220,7 @@ async function generatePieces(current, sending, only) {
   }).map((part) => (part.start < current.duration ? { ...part, end: Math.min(part.end, current.duration) } : part));
   job = {
     key: old?.key ?? `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration,
-    placedMusic:old?.placedMusic, prompt: textOf('prompt'), parts, picks: old?.picks ?? keptPicks(kept), status: 'generating', created: Date.now(),
+    placedMusic:old?.placedMusic, removed:old?.removed, prompt: textOf('prompt'), parts, picks: old?.picks ?? keptPicks(kept), status: 'generating', created: Date.now(),
     clips: [...kept, ...good.flatMap((part) => part.ids.map((id) => ({ id, part: part.n })))].sort(byPart),
   };
   saveJob();
@@ -1450,10 +1452,15 @@ function useTake(clip) {
   job.picks = { ...job.picks, [clip.part ?? 0]: clip.id };
   saveJob();
   refresh();
+  showTake(clip.id);
+}
+// 切到候选页并滚到这一首
+function showTake(id) {
+  if (job) job.focusTake = id;
   showView('results');
   setTimeout(() => {
-    if (view !== 'results' || job?.focusTake !== clip.id) return;
-    const card = takeNodes.find(n => n.result && n.id === clip.id)?.card;
+    if (view !== 'results' || job?.focusTake !== id) return;
+    const card = takeNodes.find(n => n.result && n.id === id)?.card;
     if (!card) return;
     try { card.scrollIntoView({block:'center'}); }
     catch { byId('workspace').scrollTop = Math.max(0, (card.offsetTop || 0) - 35); }
@@ -1510,10 +1517,8 @@ async function loadWaves() {
         if (await libraryServer.health()) waveBad.add(path); else return;
       }
     }
-  } finally { wavesBusy = false; if (job === owner && waveBad.size) warmLibrary(); }
+  } finally { wavesBusy = false; }
 }
-setInterval(loadWaves, 4000);
-
 async function preparePreview(clip) {
   if (clip.peaks && takePaths.has(clip.id)) return takePaths.get(clip.id);
   const owner = job;
@@ -1837,13 +1842,15 @@ function cancelWave(){
 document.addEventListener('pointercancel',cancelWave);
 globalThis.addEventListener?.('blur',cancelWave);
 
+// 这一首移除过几版：剩下的版本号不跟着变
+const goneFrom = (n) => (job?.removed ?? []).filter((clip) => (clip.part ?? 0) === n).length;
 function takeName(clip,version) {
   const title=String(clip.title || '').trim();
   const part=job?.parts?.find(p=>p.n===clip.part);
   const use=part?.use || (episode && job?.sequence===episode.id && clip.part ? pieces[clip.part-1]?.use : '');
   const fallback=String(use || '').split(/[，。；、：]/)[0].trim().slice(0,16) || ((episode?.name || '本集')+' · '+(clip.part?'第 '+clip.part+' 首':'整集配乐'));
   const name=title && title!==clip.id && !/^(?:untitled|无标题)(?: [0-9]+)?$/i.test(title) ? title : fallback;
-  return (clip.completed?'':'生成中 · ')+(clip.lib?'歌曲库 · '+name:name+' · 版本 '+version);
+  return (clip.completed?'':'生成中 · ')+(clip.lib?'歌曲库 · '+name:name+' · 版本 '+(clip.v || version+goneFrom(clip.part ?? 0)));
 }
 // 只拖已有本地原曲。独立手柄不占用波形事件，拖动也不会触发自动落轨。
 const localPath = (clip) => takePaths.get(clip.id) || clip.local || (clip.lib && songs.find(s=>s.id===clip.id)?.local) || '';
@@ -1952,7 +1959,16 @@ function drawTake(box, clip, title, picked) {
     });
     head.append(download);
   }
-  if (clip.lib) {
+  if (result && clip.lib && !selected) {
+    const pick = part('button', 'take-use', '选用');
+    pick.addEventListener('click', () => {
+      if (busy) {notice('正在处理上一个操作，请稍后再试。');return;}
+      useTake(clip);
+      notice('已选第 '+(clip.part||1)+' 首，批量导入时会用这首。');
+    });
+    head.append(pick);
+  }
+  if (clip.completed) {
     const drop = part('button', 'take-drop', '移除');
     drop.addEventListener('click', () => dropFromResults(clip));
     head.append(drop);
@@ -2021,7 +2037,7 @@ function renderMade() {
     const picked = n ? partPicks().find((pick) => pick.part.n === n)?.clip : chosenClip();
     const made = all.filter((clip) => !clip.lib);
     if (made.length && made.every((clip) => clip.failed)) box.append(part('p', 'take-note', 'Suno 没生成出来，可以改改提示词再试一次。'));
-    all.forEach((clip, i) => { if (clip.completed || warmStates.get(clip.id)?.state==='ready') drawTake(box, clip, takeName(clip,i+1), clip.id === picked?.id); });
+    all.forEach((clip, i) => { if (!clip.lib && (clip.completed || warmStates.get(clip.id)?.state==='ready')) drawTake(box, clip, takeName(clip,i+1), clip.id === picked?.id); });
   }
 }
 
@@ -2035,8 +2051,9 @@ function warmVersions(clips, shelf=false) {
   for (const clip of clips) {
     if (!clip.id || (clip.lib && !clip.waveOnly) || clip.failed || takePaths.has(clip.id)) continue;
     const pending = !clip.completed, prev = warmStates.get(clip.id);
-    if (prev && prev.pending === pending && Date.now()-prev.sent < (prev.state === 'offline' || prev.state==='idle' ? 15000 : 240000)) continue;
-    const record = { ...prev, pending, sent:Date.now(), state:prev?.state === 'ready' ? 'ready' : 'loading' };
+    // 推荐时只预载、没扫波形的，进了候选要重新申请扫
+    if (prev && !(prev.shelf && !shelf) && prev.pending === pending && Date.now()-prev.sent < (prev.state === 'offline' || prev.state==='idle' ? 15000 : 240000)) continue;
+    const record = { ...prev, shelf, pending, sent:Date.now(), state:prev?.state === 'ready' ? 'ready' : 'loading' };
     warmStates.set(clip.id,record);
     libraryServer.player('warm',{id:clip.id,length:clip.duration,pending,...(prev?.complete || (clip.scanned && clip.onlinePeaks?.length===BARS) ? {scanned:true} : {}),...(shelf ? {quick:true} : {}),...(typeof plainMode!=='undefined' && plainMode ? {plain:true} : {})}).then(result => {
       record.state = result.ready ? 'ready' : 'loading';
@@ -2161,6 +2178,7 @@ function showWarmNotes() {
   }
 }
 setInterval(checkWarm,1200);
+setInterval(()=>{void loadWaves();if(job?.clips)warmLibrary();},4000);
 function renderTakes() {
   warmPairs();
   if (sound && !sound.browse && !job?.clips.some((clip) => clip.id === sound.id)) stopSound();
@@ -2657,7 +2675,7 @@ const songTracks = new Map();  // 歌曲 id → 打过标签的曲目，歌没�
 function shelfSongs() {
   const all = new Map();
   for (const song of [...songNotes.values(), ...recentSongs, ...songs]) all.set(song.id, { ...all.get(song.id), ...song });
-  const own = new Set((job?.clips ?? []).filter((clip) => !clip.lib).map((clip) => clip.id));
+  const own = new Set([...(job?.clips ?? []), ...(job?.removed ?? [])].filter((clip) => !clip.lib).map((clip) => clip.id));
   return [...all.values()].filter((song) => !own.has(song.id)).map((song) => ({ ...song, tags: songNotes.get(song.id)?.tags ?? [], prompt: song.prompt || songNotes.get(song.id)?.prompt || '' }));
 }
 
@@ -2721,7 +2739,8 @@ function renderShelf() {
       const row = part('div', 'shelf-row');
       const add = part('button', 'take-use', added ? '✓ 已加入' : '加入候选');
       add.addEventListener('click', async () => {
-        if (busy || add.textContent !== '加入候选') return;
+        if (added) { showTake(song.id); return; }
+        if (busy) return;
         try { shelfNotice(addToResults(await currentEpisode(), [{ song, n: spansNow()[at]?.n }])); } catch (error) { notice(friendly(error), true); }
       });
       row.append(part('span', 'take-title', text), songListenButton(box,song,'take-use shelf-listen'), add);
@@ -2740,7 +2759,7 @@ function shelfNotice(count) {
   notice((count ? `已把歌曲库的 ${count} 首放进「候选落轨」，点 ▶ 试听，点「导入时间线」写入音乐轨。` : '这些歌已经在「候选落轨」里了。') + extra);
 }
 
-const byPart = (a, b) => (a.part ?? 0) - (b.part ?? 0) || Number(Boolean(a.lib)) - Number(Boolean(b.lib));
+const byPart = (a, b) => (a.part ?? 0) - (b.part ?? 0) || Number(Boolean(a.lib)) - Number(Boolean(b.lib)) || (a.v ?? 999) - (b.v ?? 999);
 
 // 现在的分段放进当前画面长度里（和 fitJob 同样的收法）：画面剪短几秒不算换了分法
 function splitNow(duration) {
@@ -2761,7 +2780,7 @@ function adoptSplit(duration) {
     if (old.ids?.length) to.ids = [...(to.ids ?? []), ...old.ids];
     return [old.n, to.n];
   }));
-  for (const clip of job.clips) clip.part = moved.get(clip.part ?? 0);
+  for (const clip of [...job.clips, ...(job.removed ?? [])]) { clip.part = moved.get(clip.part ?? 0); delete clip.v; }
   const picks = {};
   for (const [n, id] of Object.entries(job.picks ?? {})) picks[moved.get(Number(n)) ?? 0] ??= id;
   Object.assign(job, { parts, picks, duration });
@@ -2800,12 +2819,42 @@ function addToResults(current, entries) {
 }
 
 function dropFromResults(clip) {
+  if (busy) {notice('正在处理上一个操作，请稍后再试。');return;}
   if (sound?.id === clip.id) stopSound();
+  if (!clip.lib) {
+    numberVersions(clip.part ?? 0);
+    job.removed = [...(job.removed ?? []), job.clips.find((item) => item.id === clip.id)];
+  }
   job.clips = job.clips.filter((item) => item.id !== clip.id);
   if (job.picks?.[clip.part ?? 0] === clip.id) delete job.picks[clip.part ?? 0];
   if (!job.clips.length && job.status === 'library') { try { localStorage.removeItem(jobKey(job.sequence)); } catch { /* 只影响恢复 */ } job = undefined; } else saveJob();
   refresh();
+  notice(clip.lib ? '已从候选移除，歌曲库里还在。' : '已从候选移除，可在「候选落轨」恢复。Suno 账号、已下载的文件和时间线都没动。');
 }
+function numberVersions(n) {
+  const gone = goneFrom(n);
+  job.clips.filter((clip) => !clip.lib && (clip.part ?? 0) === n).forEach((clip, i) => { clip.v ??= i + 1 + gone; });
+}
+function showRemoved() {
+  const last = job?.removed?.[job.removed.length - 1];
+  byId('removed-takes').style.display = last ? 'flex' : 'none';
+  if (last) byId('removed-text').textContent = `已移除 ${job.removed.length} 首，最近一首：${takeName(last, 1)}`;
+}
+on('removed-restore', async () => {
+  const clip = job?.removed?.[job.removed.length - 1];
+  if (!clip) return;
+  const n = clip.part ?? 0;
+  numberVersions(n);
+  job.removed = job.removed.slice(0, -1);
+  if (!job.clips.some((item) => item.id === clip.id)) {
+    const used = job.clips.filter((item) => !item.lib && (item.part ?? 0) === n).map((item) => item.v);
+    if (!clip.v || used.includes(clip.v)) clip.v = Math.max(0, ...used) + 1;
+    job.clips = [...job.clips, clip].sort(byPart);
+  }
+  saveJob();
+  refresh();
+  notice(`已恢复「${takeName(clip, clip.v)}」。`);
+});
 
 // 歌曲库的歌走歌曲库自己的下载：本机有就用，要额度时走桥接
 async function shelfFile(clip) {

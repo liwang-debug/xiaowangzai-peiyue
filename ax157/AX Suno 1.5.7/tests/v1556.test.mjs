@@ -16,13 +16,13 @@ test('波形：没数据的是灰线，旧任务的 64 格铺满，数据没变�
 });
 test('本机文件的波形：后台没开或太旧时等着，恢复后补画；文件坏了改在线扫',async()=>{
   const calls=[],bad=new Set(),job={clips:[{id:'a',local:'C:/a.wav',onlinePeaks:[1]},{id:'b',local:'C:/b.wav'},{id:'c'}]};
-  let health=null,scans=0;
-  const run=new Function('BARS','job','localPath','libraryServer','saveJob','showSound','Hot','NEED_BACKEND','setInterval','warmLibrary',cut('const waveBad','async function preparePreview(')+';return loadWaves')(BARS,job,c=>c.local||'',
+  let health=null;
+  const run=new Function('BARS','job','localPath','libraryServer','saveJob','showSound','Hot','NEED_BACKEND',cut('const waveBad','async function preparePreview(')+';loadWaves.bad=waveBad;return loadWaves')(BARS,job,c=>c.local||'',
     {health:async()=>health,player:async(_,o)=>{calls.push(o.path);if(o.path.includes('b'))throw Error('x');return {peaks:Array(BARS).fill(7)};}},()=>{},()=>{},
-    {compare:(a,b)=>a===b?0:-1},'9',()=>{},()=>scans++);
+    {compare:(a,b)=>a===b?0:-1},'9');
   await run();health={version:'8-rust'};await run();assert.deepEqual(calls,[]);
   health={version:'9-rust'};await run();await run();
-  assert.deepEqual(calls,['C:/a.wav','C:/b.wav']);assert.equal(job.clips[0].peaks.length,BARS);assert.ok(scans);
+  assert.deepEqual(calls,['C:/a.wav','C:/b.wav']);assert.equal(job.clips[0].peaks.length,BARS);assert.deepEqual([...run.bad],['C:/b.wav']);
 });
 test('歌曲库候选没有本机文件时也在线扫波形，扫过的不再扫',()=>{
   const sent=[],job={clips:[{id:'a',lib:true,completed:true},{id:'b',lib:true,completed:true,scanned:true,onlinePeaks:Array(BARS).fill(1)},{id:'c',lib:true,completed:true,local:'x'}]};
