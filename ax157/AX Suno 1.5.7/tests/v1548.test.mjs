@@ -75,3 +75,32 @@ test('导入失败只上报分类编号',()=>{
   const f=vm.runInNewContext(part+';placeReason');
   assert.equal(f('检查音乐轨 · 这段时间（0:30–1:00）已有其他素材'),1);assert.equal(f('素材没进「04 音乐」素材箱'),4);assert.equal(f('说不清'),9);
 });
+// 1.5.51：热更新只换了面板、后台还是旧的，用户一直停在「正在连接」
+const slice=(a,b)=>panel.slice(panel.indexOf(a),panel.indexOf(b));
+test('后台落后时每页顶部有提醒，换好后消失',()=>{
+  const nodes={},env={Hot,byId:id=>nodes[id]??={style:{}}};
+  const set=vm.runInNewContext(slice('const NEED_BACKEND','let hotReady;')+';v=>{backendSeen=v;showBackendVersion();}',env);
+  set('2.6.12');assert.equal(nodes['backend-banner'].style.display,'flex');assert.match(nodes['backend-banner-text'].textContent,/2\.6\.12.*2\.6\.13/);
+  set('2.6.13');assert.equal(nodes['backend-banner'].style.display,'none');
+  set('');assert.equal(nodes['backend-banner'].style.display,'none');
+});
+test('热更新一次把面板和后台都换掉，后台失败也不挡面板',async()=>{
+  for(const fail of [false,true]){
+    const nodes={},notes=[],order=[];
+    const env={Hot:{...Hot,readZip:()=>({}),checkBundle:()=>({manifest:{version:'9.9.9'},files:['f']})},storage:{formats:{}},friendly:e=>e.message,
+      byId:id=>nodes[id]??={style:{}},notice:m=>notes.push(m),stopSound(){},__bundle:{version:'1.0.0',shell:21},setTimeout(){},
+      folder:{nativePath:'U',getEntries:async()=>[{isFile:true,name:'AX-Suno-Premiere-9.9.9-hot.zip'},{isFile:true,name:'AX曲库后台-2.6.13-Windows（含FFmpeg）.zip'}],getEntry:async n=>({nativePath:n,read:async()=>0})},
+      order,checkBackend:async()=>{}};
+    const run=vm.runInNewContext(slice('const NEED_BACKEND','async function hotSourceFolder')+slice('async function hotList','async function removeTree')+slice('async function checkHotUpdate','// ---------- 文件 ----------')
+      +`;hotSourceFolder=async()=>folder;installHot=async()=>order.push('面板');replaceBackend=async(f,t)=>{order.push('后台'+t.version);if(${fail})throw new Error('坏了');};backendSeen='2.6.12';checkHotUpdate`,env);
+    await run(false);assert.equal(order.length,0);assert.match(notes.at(-1),/后台也会一起更新到 2\.6\.13/);
+    await run(false);assert.deepEqual(order,['后台2.6.13','面板']);
+  }
+});
+test('没出声播放器就停了，会说没连上并给重试',async()=>{
+  const notes=[],retry=[];
+  const env={libraryServer:{player:async()=>({ok:true,playing:false,position:0,length:0})},notice:(m,bad)=>notes.push([m,bad]),friendly:e=>e.message,offerPreviewRetry:c=>retry.push(c),
+    takeState:new Map(),renderTakes(){},showSound(){},rememberSound(){},clearTimeout(){},setTimeout(){},backendOld:()=>true,backendSeen:'2.6.12'};
+  const f=vm.runInNewContext(`let soundTimer,playRequest=1,sound={id:'a',clip:'c',on:true,online:true,buffering:true,request:1};`+slice('async function followSound','// 仅用于本机试听对照')+';({followSound,get on(){return sound.on}})',env);
+  await f.followSound();assert.match(notes[0][0],/没有连上.*2\.6\.12.*更新后台/);assert.equal(notes[0][1],true);assert.equal(retry.length,1);assert.equal(f.on,false);
+});

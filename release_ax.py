@@ -210,7 +210,8 @@ def main():
     print(f"[OK] {package.name}  {len(entries)} 个文件  sha256 {sha256(package)}")
 
     if hot.resolve().is_relative_to((HERE / 'dist').resolve()):
-        from ax_hot_sync import sync_hot
+        from ax_hot_sync import sync_hot, sync_backend
+        sync_backend(back_zip)
         sync_hot(hot)
     if not share:
         print("[OK] --no-share：没有复制到共享目录")

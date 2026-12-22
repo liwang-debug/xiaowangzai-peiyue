@@ -140,6 +140,16 @@ function showBackendVersion() {
   byId('backend-update').style.display = old ? 'block' : 'none';
   if (!old) backendReady = undefined;
   if (!backendReady) byId('backend-update').textContent = '更新曲库后台';
+  // 热更新只换面板，后台没跟上时在每一页顶部都提醒
+  byId('backend-banner').style.display = old ? 'flex' : 'none';
+  byId('backend-banner-text').textContent = old ? `正在运行的曲库后台还是 ${backendSeen}，这版要配 ${NEED_BACKEND}。不更新的话，试听可能一直连不上。` : '';
+  byId('backend-banner-go').textContent = backendReady ? '确认更新后台' : '更新后台';
+}
+
+// 更新文件夹里比正在运行的后台更新的那个包
+async function newerBackend(folder) {
+  const top = Hot.pickBackend((await folder.getEntries()).filter((entry) => entry.isFile).map((entry) => entry.name))[0];
+  return top && backendSeen && Hot.compare(top.version, backendSeen) > 0 ? top : null;
 }
 
 async function updateBackend() {
@@ -149,11 +159,16 @@ async function updateBackend() {
   if (!top || Hot.compare(top.version, backendSeen) <= 0) throw new Error(`「${folder.nativePath}」里没有比 ${backendSeen} 新的「AX曲库后台-版本-Windows.zip」。`);
   if (backendReady !== top.name) {
     backendReady = top.name;
+    showBackendVersion();
     byId('backend-update').textContent = `确认更新到 ${top.version}`;
     notice(`找到后台 ${top.version}（当前 ${backendSeen}）。再点一次更新：后台会自动重开，正在下载或试听的歌会中断，曲库和登录都保留。`);
     return;
   }
   backendReady = undefined;
+  await replaceBackend(folder, top);
+}
+
+async function replaceBackend(folder, top) {
   const { nativePath } = await folder.getEntry(top.name);
   notice(`正在校验并更换后台 ${top.version}，请稍等…`);
   stopSound();
@@ -236,19 +251,24 @@ async function checkHotUpdate(pickNew) {
   if (Hot.compare(top.version, b.version) <= 0) {
     hotReady = undefined;
     byId('hot-check').textContent = '检查热更新';
-    notice(`已经是最新：当前 ${b.version}，更新文件夹里最高 ${top.version}。`);
+    notice(backendOld() ? `面板已经是最新 ${b.version}，但曲库后台还是 ${backendSeen}。点上方「更新后台」。`
+      : `已经是最新：当前 ${b.version}，更新文件夹里最高 ${top.version}。`);
     return;
   }
   const entry = await folder.getEntry(top.name);
   const pack = Hot.checkBundle(Hot.readZip(await entry.read({ format: storage.formats.binary })), b.shell);
   if (pack.manifest.version !== top.version) throw new Error(`${top.name} 里的版本是 ${pack.manifest.version}，和文件名对不上，请重新打包。`);
   if (pack.needsShell) throw new Error(`${top.version} 改了插件外壳，不能热更新。请关掉 PR，用 ${top.version} 的安装包（Install-Windows.cmd）重装。`);
+  await checkBackend();
+  const server = await newerBackend(folder);
   if (!hotReady || hotReady.version !== top.version) {
     hotReady = { version: top.version, files: pack.files, name: top.name };
     byId('hot-check').textContent = `更新到 ${top.version} 并重新加载`;
-    notice(`找到 ${top.version}（当前 ${b.version}）。再点一次「更新到 ${top.version}」安装，面板会重新加载，不用关 PR。`);
+    notice(`找到 ${top.version}（当前 ${b.version}）。再点一次「更新到 ${top.version}」安装，面板会重新加载，不用关 PR。${server ? `曲库后台也会一起更新到 ${server.version}，正在下载或试听的歌会中断。` : ''}`);
     return;
   }
+  // 后台先换。换不成会自动退回旧版，面板照常更新，重新加载后顶部会继续提醒
+  if (server) try { await replaceBackend(folder, server); } catch (error) { notice(friendly(error), true); }
   await installHot(hotReady.files);
   notice(`已更新到 ${top.version}，正在重新加载面板…`);
   setTimeout(() => {
@@ -1456,6 +1476,9 @@ async function followSound() {
     }
     if (sound !== active || !active.on) return;
     if (active.buffering && !now.buffering && now.playing) notice('正在在线试听，点击进度条可跳转。');
+    // 还没出声播放器就停了：说清楚没连上，不能一直挂着「正在连接」
+    if (active.online && active.buffering && !now.buffering && !now.playing && !now.position)
+      throw new Error(`这首没有连上，播放器已停止。${typeof backendOld==='function' && backendOld() ? `曲库后台还是旧版 ${backendSeen}，请先点上方「更新后台」。` : '再点一次试听重试。'}`);
     sound.buffering = now.buffering;
     sound.loadStage = now.buffering && now.stage
       ? (now.reconnected ? '自动重连 · ' : '') + now.stage + (now.clicks > 1 ? ' · 已重试播放' : '')
@@ -3250,6 +3273,9 @@ async function checkBackend() {
 on('hot-check', () => checkHotUpdate(false));
 on('hot-folder', () => checkHotUpdate(true));
 on('backend-update', updateBackend);
+on('backend-banner-go', updateBackend);
+// 用安装包换好后台后，顶部的提醒自己消失
+setInterval(() => { if (backendOld()) checkBackend().catch(() => {}); }, 5000);
 
 on('local-backend-connect', async () => {
   const url = (textOf('local-backend-url') || DEFAULT_BASE).trim().replace(/\/+$/, '');

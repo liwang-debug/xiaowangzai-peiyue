@@ -2,6 +2,8 @@ from pathlib import Path
 import hashlib
 import re
 import json
+import os
+import shutil
 import zipfile
 
 def sync_hot(source):
@@ -32,4 +34,20 @@ def sync_hot(source):
             tmp.rename(target)
         if hashlib.sha256(target.read_bytes()).hexdigest()!=digest:
             raise ValueError(f'同名热更新内容不同，保留原文件 {target}')
+        print('[OK]',target)
+
+def sync_backend(source):
+    """后台包也放进各更新目录，面板热更新时才能一起换。用硬链接，不多占空间。"""
+    source=Path(source).resolve()
+    root=Path(__file__).resolve().parent/'dist'
+    for folder in [root]+[root/f'preview-1.5.{n}' for n in range(33,39)]:
+        target=folder/source.name
+        if not folder.is_dir() or folder.resolve()!=folder or folder.is_symlink() or target==source:
+            continue
+        if target.exists():
+            if target.stat().st_size!=source.stat().st_size:
+                raise ValueError(f'同名后台包内容不同，保留原文件 {target}')
+        else:
+            try: os.link(source,target)
+            except OSError: shutil.copy2(source,target)
         print('[OK]',target)
