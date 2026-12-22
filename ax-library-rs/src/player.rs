@@ -154,7 +154,7 @@ pub fn handle(body: &Value) -> ApiResult<Value> {
         let (reply, _) = channel();
         let _=deck().lock().unwrap().send(Order{action:"stop".into(),path:String::new(),at:0.,end:None,reply});
     }
-    if matches!(action.as_str(),"warm-status"|"warm"|"stream"|"pause"|"stop"|"status") {
+    if matches!(action.as_str(),"login"|"warm-status"|"warm"|"stream"|"pause"|"stop"|"status") {
         if let Some(result)=crate::online::control(&action,body) {return result;}
     }
     let (reply, answer) = channel();

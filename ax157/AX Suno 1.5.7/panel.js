@@ -150,7 +150,7 @@ async function showConnection() {
 // ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
 const hotFolderKey = 'ax-hot-folder';
 // 这一版面板配套的后台版本。发版时 release_ax.py 会核对它和后台源码一致
-const NEED_BACKEND = '2.6.14';
+const NEED_BACKEND = '2.6.15';
 let backendReady;   // 检查到的后台更新包：再点一次才换
 let backendSeen = '';
 const plainVersion = (v) => String(v || '').replace(/-rust$/, '');
@@ -1580,6 +1580,12 @@ byId('listen-mode').addEventListener('click',async()=>{
     } else notice(plainMode?'下次在线播放将用独立播放器，不扫波形。':'已恢复波形试听。');
   } catch(e){notice(friendly(e),true);}
 });
+byId('listen-login-go').addEventListener('click',async()=>{
+  try {
+    await libraryServer.player('login',{});
+    notice('登录窗口已打开。登录好后关掉那个窗口，再点一次试听。');
+  } catch(e){notice(friendly(e),true);}
+});
 async function playTake(clip, at, end) {
   clearPreviewRetry();
   let online = false;
@@ -1973,14 +1979,14 @@ let checkingWarm = false;
 function latestPair(clips,n) {
   return clips.filter(c => (c.part || 0) === n && c.id && !c.lib && !c.failed).slice(-2);
 }
-function warmVersions(clips) {
+function warmVersions(clips, shelf=false) {
   for (const clip of clips) {
     if (!clip.id || clip.lib || clip.failed || takePaths.has(clip.id)) continue;
     const pending = !clip.completed, prev = warmStates.get(clip.id);
     if (prev && prev.pending === pending && Date.now()-prev.sent < (prev.state === 'offline' || prev.state==='idle' ? 15000 : 240000)) continue;
     const record = { ...prev, pending, sent:Date.now(), state:prev?.state === 'ready' ? 'ready' : 'loading' };
     warmStates.set(clip.id,record);
-    libraryServer.player('warm',{id:clip.id,length:clip.duration,pending,...(prev?.complete ? {scanned:true} : {})}).then(result => {
+    libraryServer.player('warm',{id:clip.id,length:clip.duration,pending,...(prev?.complete ? {scanned:true} : {}),...(shelf ? {quick:true} : {}),...(typeof plainMode!=='undefined' && plainMode ? {plain:true} : {})}).then(result => {
       record.state = result.ready ? 'ready' : 'loading';
     }).catch(() => {record.state='offline';});
   }
@@ -2022,7 +2028,7 @@ function warmShelf(items,targets) {
       continue;
     }
     if (used.size>=10 || sound?.id===c.id || (prior && Date.now()-prior.sent<15000)) continue;
-    warmVersions([c]);
+    warmVersions([c],true);
     const r=warmStates.get(c.id);
     if (r) r.shelf=true;
     used.add(c.id);
@@ -2060,6 +2066,7 @@ async function checkWarm() {
     if (typeof showSound==='function') {
       if (plainMode && !result.supportsPlain) {plainMode=false;byId('listen-mode').textContent='试听 · 波形模式';}
       warnBackend(!result.scheduled);
+      byId('listen-login').style.display=result.guest?'flex':'none';
       if (job?.status==='generating') renderTakes();
       showSound();
     } else showWarmNotes();

@@ -7,9 +7,9 @@ def get(u):
     try:
         with urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0'}), timeout=20) as r: return r.read().decode('utf-8', 'replace')
     except OSError: return ''
-found = sorted(set(re.findall(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}', get('https://suno.com/explore'))))[part * 20:part * 20 + 20]
+found = sorted(set(re.findall(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}', get('https://suno.com/explore'))))[part * 50:part * 50 + 50]
 with cf.ThreadPoolExecutor(8) as pool: ids = [i for i, page in zip(found, pool.map(lambda i: get('https://suno.com/song/' + i), found)) if page][:8]
-assert len(ids) >= 5, '公开歌曲不够'
+assert len(ids) >= 4, '公开歌曲不够'
 home = Path(tempfile.mkdtemp(prefix='ax-pre-')); (home / 'AX-Suno-Bridge').mkdir(); (home / 'AX-Suno-Bridge' / 'library_config.json').write_text('{"bridgeAuto": false}')
 def free():
     with socket.socket() as s: s.bind(('127.0.0.1', 0)); return s.getsockname()[1]

@@ -103,7 +103,7 @@
       scanning=false;scanDone=true;
     }
   }
-  window.__axTick = (revision, at, paused, priming, warm, end, plain) => {
+  window.__axTick = (revision, at, paused, priming, warm, end, plain, fast) => {
     if (revisionSeen !== revision) {
       revisionSeen = revision;
       lastStage = '';
@@ -155,12 +155,16 @@
       if (!clicked && !hasData) {
         // 官网页面先渲染按钮，播放器稍后才会接管。过早点播可能走到尚未可用的音源。
         const nav = globalThis.performance?.getEntriesByType?.('navigation')?.[0];
-        if (nav?.domInteractive && performance.now() < Math.min(nav.domInteractive + 6500, 9700)) return stage('initializing');
+        // 这台后台已经成功放过一首，网站的播放组件有缓存，不用再等这么久（fast）
+        const wired = fast && Object.keys(button).some(k => k.startsWith('__reactProps')); // 按钮已接上网页脚本，点了才有用
+        if (!wired && nav?.domInteractive && performance.now() < Math.min(nav.domInteractive + 6500, 9700)) return stage('initializing');
       }
       if (!clicked && Date.now()-since < (hasData ? 80 : 350)) return;
       since = Date.now();
       clicked = true;
       clicks++;
+      // 页面上还有「登录」按钮就是没登录，Suno 只让听开头一段
+      send({guest:[...document.querySelectorAll('button,a')].some(e => /^(log ?in|sign ?in|登录)$/i.test(e.textContent.trim()))});
       stage('clicked');
       button.click();
       return;

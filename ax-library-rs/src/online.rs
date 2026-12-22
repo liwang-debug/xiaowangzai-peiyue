@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -83,7 +83,22 @@ struct State {
     previous: &'static str,
     moved: Option<Instant>,
     parked: bool,
+    /// 只为快点出声，不用扫波形（歌曲库推荐）
+    quick: bool,
+    /// 提前点播放没成功过，这首改回等网页完全就绪
+    slow: bool,
+    fast: bool,
+    /// 这个播放器接过音量分析，原速直听不能沿用
+    tapped: bool,
 }
+impl State {
+    fn scanned(&self) -> bool { self.finished || self.plain || self.quick }
+}
+// 这次运行里成功放过一首后，网站组件有缓存，后面的歌可以早点按播放
+static FAST: AtomicBool = AtomicBool::new(false);
+// 网页是不是没登录 Suno。没登录时网站只让听开头，后面声音会变闷
+static GUEST: AtomicBool = AtomicBool::new(false);
+static LOGIN: AtomicBool = AtomicBool::new(false);
 static POOL: Mutex<Vec<State>> = Mutex::new(Vec::new());
 static THREAD: OnceLock<()> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -206,6 +221,8 @@ fn retry_active(s: &mut State) -> bool {
     false
 }
 fn reset(s: &mut State) {
+    if s.clicks > 0 && !s.ready { s.slow = true; }
+    s.tapped = false;
     s.stage = "";
     s.moved = None;
     s.parked = false;
@@ -241,7 +258,7 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
     rescue(pool);
     if action == "warm-status" {
         return Some(Ok(
-            json!({"ok":true,"supportsPlain":true,"scheduled":true,"items":pool.iter().map(|s|json!({"id":s.id,"stage":stage(s),"clicks":s.clicks,"reconnected":s.reconnected,"previous":s.previous,"queued":!s.launched && !s.failed,"parked":s.parked,"ready":s.ready && !s.failed,"failed":s.failed,"peaks":s.peaks,"duration":s.length,"scan":s.scan,"buffer":s.buffer,"complete":s.finished})).collect::<Vec<_>>()}),
+            json!({"ok":true,"supportsPlain":true,"guest":GUEST.load(Ordering::SeqCst),"scheduled":true,"items":pool.iter().map(|s|json!({"id":s.id,"stage":stage(s),"clicks":s.clicks,"reconnected":s.reconnected,"previous":s.previous,"queued":!s.launched && !s.failed,"parked":s.parked,"ready":s.ready && !s.failed,"failed":s.failed,"peaks":s.peaks,"duration":s.length,"scan":s.scan,"buffer":s.buffer,"complete":s.finished})).collect::<Vec<_>>()}),
         ));
     }
     if matches!(action, "warm" | "stream") {
@@ -295,10 +312,15 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
         if warm && body["scanned"] == true { s.finished = true; }
         // 对照模式使用全新的网页播放器，避免沿用已经采样过的音频元素。
         let plain = body["plain"] == true;
-        if !warm && s.plain != plain {
+        // 预载好的网页没接过分析，直接沿用，不用重连
+        if !warm && plain && !s.plain && s.tapped {
             reset(s);
-            s.plain = plain;
             s.retries = 0;
+        }
+        if !warm || (plain && !s.tapped) { s.plain = plain; }
+        if warm {
+            s.quick = body["quick"] == true;
+            if !s.scanned() { s.parked = false; }
         }
         if s.warm || !warm {
             s.seen = Some(Instant::now());
@@ -373,6 +395,11 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
     Some(Ok(result))
 }
 pub fn control(action: &str, body: &Value) -> Option<ApiResult<Value>> {
+    if action == "login" {
+        LOGIN.store(true, Ordering::SeqCst);
+        THREAD.get_or_init(|| { std::thread::spawn(open); });
+        return Some(Ok(json!({"ok":true})));
+    }
     let result = handle(
         &mut POOL.lock().unwrap_or_else(|e| e.into_inner()),
         action,
@@ -399,7 +426,7 @@ fn open() {
     });
     // 播放器有自己的线程：系统组件卡住时，后台窗口照样能操作、能关掉。
     let mut pump = player_window(&event_loop, generation);
-    event_loop.run_return(move |_, _, flow| pump(flow));
+    event_loop.run_return(move |event, _, flow| pump(&event, flow));
 }
 fn mute(view: &wry::WebView, value: bool) -> windows_core::Result<()> {
     // 页面脚本开始前在宿主层静音，切版时先静音旧页，再允许新页出声。
@@ -520,7 +547,18 @@ fn apply_report(s: &mut State, v: &Value) {
         }
         s.clicks = v["clicks"].as_u64().unwrap_or(0).min(2) as u8;
     }
+    if let Some(guest) = v["guest"].as_bool() { GUEST.store(guest, Ordering::SeqCst); }
     if v["error"] == true {
+        // 早点播没成功：马上换回稳妥的等法再来一次，不算重试
+        if s.clicks > 0 && !s.ready && !s.slow && s.fast {
+            let (retries, end) = (s.retries, s.end);
+            reset(s);
+            s.retries = retries;
+            s.end = end;
+            s.launched = true;
+            s.started = Some(Instant::now());
+            return;
+        }
         s.failed = true;
         return;
     }
@@ -551,6 +589,7 @@ fn apply_report(s: &mut State, v: &Value) {
             }
         }
         if v["primed"] == true {
+            FAST.store(true, Ordering::SeqCst);
             s.ready = true;
             s.failed = false;
         }
@@ -570,6 +609,7 @@ fn apply_report(s: &mut State, v: &Value) {
         }
         s.position = p;
         s.ready = true;
+        FAST.store(true, Ordering::SeqCst);
     }
     if v["ended"] == true {
         s.position = s.length;
@@ -596,7 +636,7 @@ fn check_preloads(pool: &mut [State]) {
 // 收回一个网页，波形留着。没扫完的回到队列里等
 fn park(s: &mut State) {
     let (retries, buffer) = (s.retries, s.buffer);
-    let done = s.finished || s.plain;
+    let done = s.scanned();
     let finished = s.finished;
     reset(s);
     s.retries = retries;
@@ -610,7 +650,7 @@ fn live(s: &State) -> bool {
 }
 fn schedule(pool: &mut [State]) {
     while pool.iter().filter(|s| live(s)).count() > PAGES {
-        let Some(s) = pool.iter_mut().filter(|s| live(s)).min_by_key(|s| (!s.finished && !s.plain, s.played, s.seen)) else { break };
+        let Some(s) = pool.iter_mut().filter(|s| live(s)).min_by_key(|s| (!s.scanned(), s.played, s.seen)) else { break };
         park(s);
     }
     if pool.iter().any(|s| !s.warm && !s.ready && !s.failed) {
@@ -630,7 +670,7 @@ fn schedule(pool: &mut [State]) {
     }
     if pool.iter().filter(|s| live(s)).count() >= PAGES {
         // 只有扫完波形的才让位，没扫完的先做完
-        let Some(s) = pool.iter_mut().filter(|s| live(s) && s.ready && (s.finished || s.plain)).min_by_key(|s| (s.played, s.seen)) else { return };
+        let Some(s) = pool.iter_mut().filter(|s| live(s) && s.ready && s.scanned()).min_by_key(|s| (s.played, s.seen)) else { return };
         park(s);
     }
     if let Some(s) = pool
@@ -645,7 +685,7 @@ fn schedule(pool: &mut [State]) {
 fn player_window(
     event_loop: &tao::event_loop::EventLoop<()>,
     generation: u64,
-) -> impl FnMut(&mut tao::event_loop::ControlFlow) + 'static {
+) -> impl FnMut(&tao::event::Event<()>, &mut tao::event_loop::ControlFlow) + 'static {
     use tao::{event_loop::ControlFlow, window::WindowBuilder};
     let windows: Vec<_> = (0..PAGES + 3)
         .filter_map(|_| {
@@ -658,9 +698,26 @@ fn player_window(
         .collect();
     let mut context = wry::WebContext::new(Some(crate::store::data_dir().join(if generation % 2 == 0 { "preview-webview" } else { "preview-webview-2" }))); // 救援时换个目录，避开卡住的浏览器进程
     let mut pages: Vec<Page> = vec![];
+    // 试听登录：和播放器共用同一份网页资料，用户自己在里面登录，程序不读账号密码
+    let login = WindowBuilder::new()
+        .with_visible(false)
+        .with_title("登录 Suno（试听用）· 登录好后关掉这个窗口")
+        .with_inner_size(tao::dpi::LogicalSize::new(1080., 760.))
+        .build(event_loop)
+        .ok();
+    let mut login_view: Option<wry::WebView> = None;
     let mut next = Instant::now();
-    move |flow: &mut ControlFlow| {
+    move |event: &tao::event::Event<()>, flow: &mut ControlFlow| {
+        if let (Some(w), tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::CloseRequested, .. }) = (&login, event) {
+            if *window_id == w.id() && login_view.take().is_some() {
+                w.set_visible(false);
+                // 重新打开网页，登录才生效
+                GUEST.store(false, Ordering::SeqCst);
+                restart_pages(&mut POOL.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
         if GENERATION.load(Ordering::SeqCst) != generation {
+            login_view = None;
             pages.clear();
             *flow = ControlFlow::Exit;
             return;
@@ -669,14 +726,36 @@ fn player_window(
         if Instant::now() < next {
             return;
         }
+        if LOGIN.swap(false, Ordering::SeqCst) {
+            if let Some(w) = &login {
+                if login_view.is_none() {
+                    *building() = Some((generation, Instant::now()));
+                    let made = wry::WebViewBuilder::new_with_web_context(&mut context)
+                        .with_navigation_handler(|u| u.starts_with("https://") || u.starts_with("about:"))
+                        .with_url("https://suno.com/")
+                        .build(w);
+                    if GENERATION.load(Ordering::SeqCst) != generation { return; }
+                    *building() = None;
+                    login_view = made.ok();
+                }
+                if login_view.is_some() && std::env::var_os("AX_TEST_HIDDEN").is_none() {
+                    w.set_minimized(false);
+                    w.set_visible(true);
+                    w.set_focus();
+                }
+            }
+        }
         let mut commands = {
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             expire(&mut pool);
             check_preloads(&mut pool);
             schedule(&mut pool);
-            pool.iter()
+            let busy = pool.iter().any(|s| !s.failed && s.launched && !s.paused);
+            pool.iter_mut()
                 .filter(|s| !s.failed && s.launched)
                 .map(|s| {
+                    s.fast = !s.slow && FAST.load(Ordering::SeqCst);
+                    s.tapped |= !s.plain && (!s.paused || (s.warm && s.ready && !s.scanned() && !busy));
                     (
                         s.seq,
                         s.id.clone(),
@@ -686,8 +765,9 @@ fn player_window(
                         s.warm,
                         s.ready,
                         s.end,
-                        s.finished || s.plain,
+                        s.scanned(),
                         s.plain,
+                        s.fast,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -712,7 +792,7 @@ fn player_window(
             }
             true
         });
-        for (seq, id, revision, at, paused, warm, ready, end, finished, plain) in commands {
+        for (seq, id, revision, at, paused, warm, ready, end, finished, plain, fast) in commands {
             if !pages.iter().any(|p| p.seq() == seq) {
                 if let Some(p) = pages.iter_mut().find(|p| p.seq() == 0) {
                     if !p.assign(seq, &id) { host(seq, "webview", true); p.tag.dead.set(true); }
@@ -770,7 +850,7 @@ fn player_window(
             let priming = warm && !ready;
             let scan = warm && !finished && !busy;
             if p.view.evaluate_script(&format!(
-                "window.__axTick?.({revision},{at},{paused},{priming},{scan},{end},{plain})"
+                "window.__axTick?.({revision},{at},{paused},{priming},{scan},{end},{plain},{fast})"
             ))
             .is_err()
             {
@@ -1208,7 +1288,7 @@ mod tests {
     fn plain_isolated() {
         let mut pool = vec![];
         let start = json!({"id":"A","plain":true});
-        for flag in [true, true, false] {
+        for flag in [true, true] {
             let previous = pool.first().map(|s: &State| s.seq);
             handle(&mut pool, "stream", &json!({"id":start["id"],"plain":flag}))
                 .unwrap()
@@ -1219,5 +1299,35 @@ mod tests {
                 assert_eq!(pool[0].seq == seq, flag);
             }
         }
+        // 预载好、没接过分析的直接沿用；接过的换新网页
+        for (tapped, kept) in [(false, true), (true, false)] {
+            pool[0].plain = false;
+            pool[0].tapped = tapped;
+            let seq = pool[0].seq;
+            handle(&mut pool, "stream", &start).unwrap().ok().unwrap();
+            assert!(pool[0].plain && !pool[0].tapped);
+            assert_eq!(pool[0].seq == seq, kept);
+        }
+    }
+    #[test]
+    fn quick_songs_skip_scan_until_needed() {
+        let mut pool = vec![];
+        handle(&mut pool, "warm", &json!({"id":"A","quick":true})).unwrap().ok().unwrap();
+        assert!(pool[0].scanned() && !pool[0].finished);
+        pool[0].parked = true;
+        handle(&mut pool, "warm", &json!({"id":"A"})).unwrap().ok().unwrap();
+        assert!(!pool[0].scanned() && !pool[0].parked);
+    }
+    #[test]
+    fn early_click_falls_back_once() {
+        let mut pool = active();
+        pool[0].fast = true;
+        let revision = pool[0].revision;
+        let (seq, bad) = (pool[0].seq, json!({"revision":revision,"stage":"unsupported","error":true,"clicks":1}));
+        apply_report(&mut pool[0], &bad);
+        assert!(pool[0].seq != seq && pool[0].slow && pool[0].launched && !pool[0].failed);
+        assert_eq!((pool[0].position, pool[0].end, pool[0].retries), (5., 9., 0));
+        apply_report(&mut pool[0], &bad);
+        assert!(pool[0].failed, "稳妥的等法也失败才算失败");
     }
 }
