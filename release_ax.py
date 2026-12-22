@@ -107,6 +107,8 @@ def main():
     for src in (HERE / "ax-library-rs" / "src").iterdir():
         if src.is_file() and src.read_bytes() != (tree / "library" / "rust-src" / "src" / src.name).read_bytes():
             fail(f"library/rust-src 里的 {src.name} 和 ax-library-rs 不一致")
+    if b"api-ms-win-crt-" in (tree / "library" / "AX曲库后台.exe").read_bytes():
+        fail("后台没有把运行库编进去（要在 ax-library-rs 目录里编译），别的电脑可能打不开")
     said = subprocess.run([str(tree / "library" / "AX曲库后台.exe"), "--self-check"], capture_output=True, text=True, timeout=30).stdout.strip()
     if said != backend:
         fail(f"包里的后台程序是 {said or '旧版'}，应为 {backend}")

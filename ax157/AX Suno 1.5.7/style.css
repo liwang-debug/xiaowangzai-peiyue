@@ -309,3 +309,5 @@ button.take-drop { width: auto; min-height: 24px; padding: 2px 9px; margin: 0 0 
 .full-text { margin-top: 6px; padding: 7px 8px; border: 1px solid #2a2e36; border-radius: 8px; background: #0d0e11; color: #eef0f4; cursor: text; }
 .full-text:hover { border-color: #4a5162; }
 .full-line { line-height: 1.5; font-size: 13px; font-weight: 400; }
+
+.take-head-place { margin: 5px 0 0; padding: 5px 8px; font-size: 11px; color: #c6ceff; background: #212741; border-radius: 5px; }

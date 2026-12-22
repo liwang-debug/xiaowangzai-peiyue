@@ -11,6 +11,8 @@ const PAGE: &str = include_str!("ui.html");
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-rust");
 
 // 版本和心跳一起记录，普通请求不能让旧版本重新显示为在线。
+/// 面板请求窗口打开后停在哪一页
+static VIEW: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 static PANEL: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
 pub fn panel_recent()->bool{
     PANEL.lock().unwrap_or_else(|e|e.into_inner()).as_ref().is_some_and(|(_,t)|t.elapsed().as_secs()<90)
@@ -158,6 +160,7 @@ impl App {
             "/bridge" => Ok(self.bridge.status()),
             "/suno" => Ok(self.suno.status()),
             "/songs" => self.store.songs(),
+            "/music" => Ok(crate::music::view(self)),
             "/llm" => Ok(self.store.llm_status(false)),
             "/moods" => Ok(json!({"ok": true, "moods": moods::MOODS.iter().map(|m| json!({"id": m.id, "label": m.label, "energy": m.energy, "kinds": m.kinds})).collect::<Vec<_>>()})),
             "/logs" => Ok(json!({"ok": true, "lines": *self.store.log.lock().unwrap_or_else(|e| e.into_inner())})),
@@ -165,7 +168,7 @@ impl App {
                 let report = PANEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let panel = report.map(|(version, at)| json!({"version":version,"age":at.elapsed().as_secs()}));
                 let last = self.last_client.load(Ordering::Relaxed);
-                Ok(json!({"ok": true, "version": VERSION, "port": self.port, "uptime": self.started.elapsed().as_secs(),
+                Ok(json!({"ok": true, "view": VIEW.lock().unwrap_or_else(|e| e.into_inner()).take(), "version": VERSION, "port": self.port, "uptime": self.started.elapsed().as_secs(),
                           "panel":panel, "lastClient": last, "revision": self.store.revision()?, "now": crate::store::now()}))
             }
             _ => bad("没有这个接口。"),
@@ -256,10 +259,19 @@ impl App {
                 self.store.save_config(&cfg);
                 Ok(json!({"ok": true}))
             }
-            "/show" => Ok(json!({"ok": crate::show_window()})),
+            "/show" => {
+                // 面板点「在后台修改」时，窗口打开后直接停在设置页
+                if body["view"].as_str() == Some("settings") { *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some("settings"); }
+                Ok(json!({"ok": crate::show_window()}))
+            }
             // 原生选文件夹对话框（网页拿不到完整路径，所以由后台弹）
             "/pick-folder" => {
-                let picked = rfd::FileDialog::new().set_title("选择音乐库文件夹").pick_folder();
+                let picked = {
+                    let music = body["for"].as_str() == Some("music");
+                    let mut dialog = rfd::FileDialog::new().set_title(if music { "选择歌曲保存位置" } else { "选择音乐库文件夹" });
+                    if let Some(now) = body["start"].as_str().filter(|p| std::path::Path::new(p).is_dir()) { dialog = dialog.set_directory(now); }
+                    dialog.pick_folder()
+                };
                 Ok(json!({"ok": true, "path": picked.map(|p| p.display().to_string())}))
             }
             _ => bad("没有这个接口。"),
@@ -318,6 +330,26 @@ impl App {
         if home {
             return respond(request, 200, PAGE.as_bytes().to_vec(), "text/html; charset=utf-8");
         }
+        // 下载好的歌由后台读写，正文是音频，要赶在按文字读取之前处理
+        if path == "/music/file" {
+            let q = query_map(&query);
+            let (dir, name) = (q.get("dir").cloned().unwrap_or_default(), q.get("name").cloned().unwrap_or_default());
+            if !request.headers().iter().any(|h| h.field.equiv("X-AX-Panel")) {
+                return respond_json(request, 403, &json!({"ok": false, "error": "只能从 Premiere 面板操作。"}));
+            }
+            if method == Method::Get {
+                return match crate::music::file(self, &dir, &name) {
+                    Ok(p) => respond_audio(request, &p.display().to_string()),
+                    Err(ApiError::Bad(m)) | Err(ApiError::Internal(m)) => respond_json(request, 404, &json!({"ok": false, "error": m})),
+                };
+            }
+            let length = request.body_length();
+            let saved = crate::music::write(self, &dir, &name, length, request.as_reader());
+            return match saved {
+                Ok(v) => respond_json(request, 200, &v),
+                Err(ApiError::Bad(m)) | Err(ApiError::Internal(m)) => { self.store.log(format!("保存歌曲失败：{m}")); respond_json(request, 400, &json!({"ok": false, "error": m})) }
+            };
+        }
         let result = if method == Method::Post {
             let mut raw = String::new();
             let _ = request.as_reader().read_to_string(&mut raw);
@@ -325,7 +357,10 @@ impl App {
             // 再核对 Host，防止有人把自己的域名指到本机冒充同源
             let head = |name: &'static str| request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
             let local = head("Host").map_or(false, |h| h == format!("127.0.0.1:{}", self.port) || h == format!("localhost:{}", self.port));
-            if matches!(path.as_str(), "/fleet" | "/show" | "/quit") && !(local && from_page) {
+            if path == "/music" && !(local && (from_page || head("X-AX-Panel").is_some())) {
+                return respond_json(request, 403, &json!({"ok": false, "error": "只能从曲库后台或 Premiere 面板操作。"}));
+            }
+            if (matches!(path.as_str(), "/fleet" | "/quit") && !(local && from_page)) || (path == "/show" && !(local && (from_page || head("X-AX-Panel").is_some()))) {
                 return respond_json(request,403,&json!({"ok":false}));
             }
             let mcp = path == "/suno/mcp";
@@ -348,6 +383,7 @@ impl App {
             let body: Value = serde_json::from_str(if raw.trim().is_empty() { "{}" } else { &raw }).unwrap_or(json!({}));
             if let Some(action) = path.strip_prefix("/bridge/") { self.bridge.post(action, &body) }
             else if let Some(action) = path.strip_prefix("/suno/") { self.suno.post(action) }
+            else if path == "/music" { crate::music::post(self, &body, from_page) }
             else { self.post(&path, &body) }
         } else {
             self.get(&path, &query)

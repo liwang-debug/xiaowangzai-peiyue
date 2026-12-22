@@ -119,6 +119,48 @@ class LibraryClient {
     }
   }
 
+  // 歌曲下载的保存位置和格式，在后台「设置与日志」里改。后台没开或太旧返回 null
+  async music() {
+    try { const set = await this._get('/music', HEALTH_TIMEOUT_MS); return set?.ok ? set : null; } catch { return null; }
+  }
+
+  // 把面板里以前选过的位置交给后台；后台已经设过就不动
+  async adoptMusic(folder, format) { return this._post('/music', { action: 'adopt', folder, format }); }
+
+  // 让后台窗口打开到设置页
+  async openSettings() { return this._post('/show', { view: 'settings' }, null, 5000); }
+
+  // 后台读写的保存位置，用法和 Premiere 自己的文件夹对象一样（只含面板用到的几样）
+  musicDir(dir) {
+    const client = this;
+    const url = (name) => `/music/file?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`;
+    const ask = (body) => client._post('/music', { dir, ...body }, null, 15000);
+    const entry = ({ name, path, size }) => ({
+      name, nativePath: path, isFile: true, isFolder: false,
+      async getMetadata() { return { size: (await ask({ action: 'stat', name })).size ?? size }; },
+      async read() {
+        const response = await client.fetch(client.base + url(name), { headers: { 'X-AX-Panel': '1' } });
+        if (!response.ok) throw new Error(`读不到「${name}」，请检查后台里的保存位置。`);
+        return response.arrayBuffer();
+      },
+      async write(bytes) {
+        const response = await client.fetch(client.base + url(name), {
+          method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-AX-Panel': '1' }, body: bytes,
+        });
+        let data = null;
+        try { data = JSON.parse(await response.text()); } catch { /* 按失败处理 */ }
+        if (!response.ok || !data?.ok || data.size !== bytes.byteLength) throw new Error(data?.error || `「${name}」没有存完整，请再试一次。`);
+      },
+      async moveTo(_folder, { newName }) { await ask({ action: 'rename', name, to: newName }); },
+    });
+    return {
+      remote: true, nativePath: dir, isFolder: true,
+      async getEntry(name) { return entry(await ask({ action: 'stat', name })); },
+      async getEntries() { return (await ask({ action: 'list' })).files.map(entry); },
+      async createFile(name) { return entry({ name, path: (await ask({ action: 'path', name })).path }); },
+    };
+  }
+
   async stats() {
     try { return await this._get('/stats'); } catch { return null; }
   }

@@ -3,7 +3,7 @@
       <div class="brand brand-row">
         <div class="logo" aria-hidden="true">AX</div>
         <div class="brand">
-          <h1>小旺仔配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.52</span></h1>
+          <h1>小旺仔配乐 <span id="app-ver" class="ver" title="面板版本">v1.5.53</span></h1>
           <p id="connection" class="connection" role="status" title="点击打开连接设置">Suno 未连接</p>
         </div>
       </div>
@@ -206,19 +206,15 @@
         </div>
         <div class="card">
           <h2>下载勾选的歌到本集</h2>
-          <label class="field">格式
-            <select id="batch-format"><option value="wav">WAV（约 35 MB/首）</option><option value="mp3">MP3（约 4 MB/首）</option></select>
-          </label>
-          <p class="description note">桥接下载的 WAV 由播放器音频转成，方便剪辑，但音质不会比原来的更高。</p>
-          <button id="batch-folder" class="full">选择保存位置</button>
-          <p id="batch-folder-name" class="description note">还没选保存位置。建议选浏览器的下载文件夹，这样网页上下载的歌也能自动导入。</p>
+          <p id="batch-folder-name" class="description note">正在读取后台的下载设置…</p>
+          <button id="batch-folder" class="full">在后台修改格式和保存位置</button>
           <button id="batch-start" class="primary full">下载并导入本集素材箱</button>
           <button id="batch-cancel" class="full" style="display: none">取消剩余</button>
           <div class="button-row">
             <button id="lib-import-local" class="half">导入已下载文件</button>
             <button id="lib-place" class="half half-last" title="把勾选的第一首放到「候选落轨」里所选的空轨，从 0 秒开始">第一首放到空轨</button>
           </div>
-          <p class="description note">候选卡片支持在线播放，正式下载和落轨使用上面的保存位置。导入后的歌曲在项目面板「04 音乐 / 当前序列名」，从那里拖到时间线。Premiere 27.0 起也可从插件面板直接拖。</p>
+          <p class="description note">候选卡片支持在线播放，正式下载和落轨都用后台设置的保存位置。导入后的歌曲在项目面板「04 音乐 / 当前序列名」，从那里拖到时间线。Premiere 27.0 起可从插件面板直接拖；更早的版本用「放到播放头」。</p>
           <p id="batch-status" class="status" role="status"></p>
           <p id="batch-list" class="description note batch-list"></p>
           <p id="watch-status" class="description note"></p>

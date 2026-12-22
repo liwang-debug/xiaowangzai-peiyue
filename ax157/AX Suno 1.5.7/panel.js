@@ -14,7 +14,7 @@ const { fitSpeech } = require('./lib/speech.js');
 const { writeSunoPrompts } = require('./lib/sunoPrompt.js');
 const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
 const { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines } = require('./lib/tree.js');
-const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, importToEpisode, placeOnTrack, placeSegments, checkMusicSlot } = require('./lib/premiere.js');
+const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, checkMusicSlot } = require('./lib/premiere.js');
 const {
   MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
   parseCues, cueFromPlan, matchCues, serialize, deserialize, libraryStats,
@@ -150,7 +150,7 @@ async function showConnection() {
 // ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
 const hotFolderKey = 'ax-hot-folder';
 // 这一版面板配套的后台版本。发版时 release_ax.py 会核对它和后台源码一致
-const NEED_BACKEND = '2.6.13';
+const NEED_BACKEND = '2.6.14';
 let backendReady;   // 检查到的后台更新包：再点一次才换
 let backendSeen = '';
 const plainVersion = (v) => String(v || '').replace(/-rust$/, '');
@@ -311,10 +311,31 @@ async function selectMusicFolder() {
 }
 // 歌曲库保存位置
 function showFolderName(folder) {
-  byId('batch-folder-name').textContent = folder.nativePath;
+  byId('batch-folder-name').textContent = folder ? `${musicFormat.toUpperCase()} · ${folder.nativePath}` : '还没选保存位置。点「在后台修改」去选。';
+}
+// 保存位置和格式都在后台设置里改。后台没开或太旧时，沿用面板以前选过的位置
+let musicManaged = false;
+async function refreshMusic() {
+  let set = await libraryServer.music();
+  if (!set) return;
+  if (!set.folder && batchFolder && !batchFolder.remote) {
+    try { set = await libraryServer.adoptMusic(batchFolder.nativePath, musicFormat); } catch { return; /* 旧位置不在了，先不动 */ }
+  }
+  const changed = !musicManaged || set.format !== musicFormat || set.folder !== (batchFolder?.nativePath ?? '');
+  musicManaged = true;
+  if (!changed) return;
+  musicFormat = set.format;
+  if (!set.folder) batchFolder = undefined;
+  else if (!batchFolder?.remote || batchFolder.nativePath !== set.folder) batchFolder = libraryServer.musicDir(set.folder);
+  showFolderName(batchFolder);
+  renderSongs();
 }
 async function musicFolder() {
-  return batchFolder ?? await selectMusicFolder();
+  await refreshMusic();
+  if (batchFolder) return batchFolder;
+  if (!musicManaged) return selectMusicFolder();
+  await libraryServer.openSettings().catch(() => {});
+  throw new Error('还没选保存位置。请在曲库后台「设置与日志」的「歌曲下载」里选好，再点一次。');
 }
 async function restoreCachedMusic(folder, name, cache, cacheName = name) {
   let bytes;
@@ -1771,8 +1792,34 @@ function takeDragPath(clip) {
   if (!path || !/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(path) || /[\\/]ax-preview-/i.test(path)) return '';
   return dragPayload([path]) ? path : '';
 }
+// 27 之前的 PR 不能从面板拖歌：给一个「放到播放头」，效果相当于拖到播放头那里
+async function toPlayhead(path, duration, title) {
+  const value = byId('track').value;
+  if (!value || !trackLabels.has(value)) throw new Error('请先在「候选落轨」选好音乐轨。');
+  notice(`正在把「${title}」放到播放头…`);
+  const placed = await placeAtPlayhead(ppro, Number(value), path, Number(duration), trackLabels.get(value));
+  await showTracks();
+  notice(`已把「${title}」放到 ${stamp(placed.at)}，${trackLabels.get(value) ?? '所选轨'}。可在 PR 里撤销。`);
+}
+async function playheadClick(button, work) {
+  if (busy || button.disabled) { notice('正在处理上一个操作，请稍后再试。'); return; }
+  button.disabled = true;
+  try { await work(); } catch (error) { notice(friendly(error), true); } finally { button.disabled = false; }
+}
+function playheadButton(clip) {
+  const node = part('button', 'take-head-place', '');
+  const paint = () => { node.textContent = takeDragPath(clip) ? '放到播放头 · 原曲' : '下载后可放到播放头'; };
+  node.addEventListener('click', () => playheadClick(node, async () => {
+    const path = takeDragPath(clip);
+    if (!path) throw new Error('请先下载这首音频。');
+    await toPlayhead(path, clip.duration, clip.title || 'Suno');
+  }));
+  paint();
+  return { node, paint };
+}
 function takeDragHandle(clip, result) {
-  if (!canDragToTimeline || !clip.completed) return null;
+  if (!clip.completed) return null;
+  if (!canDragToTimeline) return result ? playheadButton(clip) : null;
   const owner=job, folder=batchFolder;
   const node=part('div','take-drag');
   let lastEnabled;
@@ -1834,7 +1881,7 @@ function drawTake(box, clip, title, picked) {
   });
   head.append(play, part('span', 'take-title', title), time);
   if (clip.completed) head.append(use);
-  if (result && (picked || selected || (canDragToTimeline && clip.completed))) {
+  if (result && (picked || selected || clip.completed)) {
     const download = part('button', 'take-use', downloads.has(clip.id) ? '下载中…' : '下载');
     download.disabled = downloads.has(clip.id);
     download.addEventListener('click', async () => {
@@ -2320,12 +2367,12 @@ function showBatchSource() {
 
 // 下载格式：默认 WAV，手动改过就记住
 const formatKey = 'ax-download-format-suno';
-const downloadFormat = () => byId('batch-format').value;
+let musicFormat = 'wav';
+const downloadFormat = () => musicFormat;
 function showFormat() {
   let saved = '';
   try { saved = localStorage.getItem(formatKey) || ''; } catch { /* 用默认 */ }
-  const value = ['mp3', 'wav'].includes(saved) ? saved : 'wav';
-  byId('batch-format').value = value;
+  musicFormat = ['mp3', 'wav'].includes(saved) ? saved : 'wav';
 }
 const isFormat = (path, format) => String(path ?? '').toLowerCase().endsWith(`.${format}`);
 
@@ -2821,6 +2868,12 @@ function renderSongs() {
       hint.textContent = '可拖到时间线';
       title.appendChild(hint);
     }
+    if (item.local && !canDragToTimeline) {
+      const put = document.createElement('button');
+      put.className = 'quiet download'; put.textContent = '放到播放头';
+      put.addEventListener('click', () => playheadClick(put, () => toPlayhead(item.local, item.duration, item.title)));
+      row.appendChild(put);
+    }
     row.setAttribute('draggable', item.local && canDragToTimeline ? 'true' : 'false');
     row.addEventListener('dragstart', (event) => dragSong(event, item));
     list.appendChild(row);
@@ -3088,7 +3141,15 @@ function showBatch(current) {
   byId('batch-start').disabled = s.status === 'working';
 }
 
-on('batch-folder', selectMusicFolder);
+on('batch-folder', async () => {
+  await refreshMusic();
+  if (!musicManaged) {
+    if ((await checkBackend()).online) throw new Error('现在的后台还没有这项设置，请先更新后台。');
+    throw new Error('曲库后台没有打开。请先打开「AX曲库后台」再改。');
+  }
+  await libraryServer.openSettings();
+  notice('已打开曲库后台。在「设置与日志」的「歌曲下载」里改，改完这里会自动更新。');
+});
 
 async function importPaths(paths) {
   if (!paths.length) return null;
@@ -3106,14 +3167,14 @@ on('lib-import-local', async () => {
   const folder = await musicFolder();
   if (!folder) return;
   const files = await fs.getFileForOpening({
-    initialLocation: folder, allowMultiple: true, types: Object.keys(AUDIO_TYPES),
+    ...(folder.remote ? {} : { initialLocation: folder }), allowMultiple: true, types: Object.keys(AUDIO_TYPES),
   });
   const selected = Array.isArray(files) ? files : (files ? [files] : []);
   await importLocalMusic(selected.map((file) => file.nativePath));
 });
 
 on('batch-start', async () => {
-  if (!batchFolder) throw new Error('请先选择保存位置。');
+  if (!await musicFolder()) throw new Error('请先选择保存位置。');
   await ensureConnected();
   const current = await currentEpisode();
   const picked = songs.filter((item) => item.checked);
@@ -3233,7 +3294,7 @@ on('lib-place', async () => {
   if (!first) throw new Error('请先勾选一首。');
   const trackValue = byId('track').value;
   if (!trackValue) throw new Error('没有空音轨。请在 PR 加一条空轨后点「刷新」。');
-  if (!batchFolder) throw new Error('请先选择保存位置。');
+  if (!await musicFolder()) throw new Error('请先选择保存位置。');
   const format = downloadFormat();
   const name = fileName(first, format);
   let entryPath = first.local;
@@ -3251,10 +3312,6 @@ on('lib-place', async () => {
 });
 
 byId('batch-source').addEventListener('change', showBatchSource);
-byId('batch-format').addEventListener('change', () => {
-  try { localStorage.setItem(formatKey, downloadFormat()); } catch { /* 只影响下次默认 */ }
-  renderSongs();
-});
 
 // ---------- 设置：账号 ----------
 async function showAccount() {
@@ -3970,6 +4027,9 @@ void (async () => {
     const token = localStorage.getItem(folderPreference);
     if (token) { batchFolder = await fs.getEntryForPersistentToken(token); showFolderName(batchFolder); }
   } catch { /* 文件夹被移动后重新选择即可 */ }
+  await refreshMusic().catch(() => {});
+  // 在后台改了设置，回到面板几秒内就跟上
+  setInterval(() => { if (!scrollingNow()) refreshMusic().catch(() => {}); }, 5000);
   // 本地库：先加载本机缓存的索引（不等后台，后台离线也能马上用），再看后台在不在
   try {
     const restored = await loadLibrary();

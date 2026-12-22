@@ -335,6 +335,14 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
           <div class="field" id="cfg-key-field"><label>API Key <span id="cfg-keytail" class="sub"></span></label><input class="in" id="cfg-key" type="password" placeholder="留空不改" autocomplete="off"></div>
           <div class="inrow"><span class="sub" id="cfg-data" style="flex:1"></span><button class="btn pri" id="btn-save">保存设置</button></div>
         </div>
+        <div class="card" id="card-music">
+          <div class="cardhead"><h2>歌曲下载</h2></div>
+          <p class="sub" style="margin:0 0 12px">Premiere 面板下载 Suno 歌曲时用这里的设置，改完马上生效。</p>
+          <div class="field"><label>保存位置</label>
+            <div class="inrow"><input class="in" id="music-folder" readonly placeholder="还没选。建议选本集的文件夹"><button class="btn pri" id="music-pick">选择…</button></div></div>
+          <div class="field"><label>格式</label><select class="in" id="music-format"><option value="wav">WAV（约 35 MB/首，落轨能自动裁剪、渐变、压低对白）</option><option value="mp3">MP3（约 4 MB/首，原样放进时间线）</option></select></div>
+          <p class="sub" id="music-note" style="margin:0">桥接下载的 WAV 由播放器音频转成，方便剪辑，但音质不会比原来的更高。想让网页上下载的歌也自动导入，就选浏览器的下载文件夹。</p>
+        </div>
         <div class="card"><div class="cardhead"><h2>运行日志</h2><button class="link" id="btn-log">刷新</button></div><pre class="log" id="log"></pre></div>
       </div>
     </div>
@@ -531,6 +539,7 @@ let revision = '';
 async function poll() {
   try {
     const s = await api('/status');
+    if (s.view === 'settings') { showView('settings'); $('card-music').scrollIntoView({ block: 'center' }); }
     // 面板收进新歌时列表自动跟上；正在播放和选中的不受影响
     if (revision && revision !== s.revision) await reloadAll();
     revision = s.revision;
@@ -558,7 +567,7 @@ function fleetRow(r,now,newest){
  const older=(a,b)=>{const x=String(a).split('.').map(Number),y=String(b).split('.').map(Number);for(let i=0;i<3;i++)if((x[i]||0)!==(y[i]||0))return (x[i]||0)<(y[i]||0);return false};
  if(newest&&r.panel&&older(r.panel,newest.panel))notes.push('插件不是最新（'+newest.panel+'）');
  if(newest&&older(r.backend,newest.backend))notes.push('后台不是最新（'+newest.backend+'）');
- if(r.pr && parseInt(r.pr,10)<27)notes.push('PR 低于 27，不能从插件直接拖出，请点导入时间线或从素材箱拖动');
+ if(r.pr && parseInt(r.pr,10)<27)notes.push('PR 低于 27，不能从插件直接拖出，请用「导入时间线」「放到播放头」或从素材箱拖动');
  const causes=['','网页未回报','音源无数据','网络错误','播放器创建失败','音源或解码异常','播放脚本异常','未取得音源','播放失败或超时','连接 Suno 超时','连不上 Suno 网站','网站证书异常','网站拒绝访问或跳转','播放组件没有响应','网页加载太慢','网页没有播放按钮'];
  const places=['','目标时间已有素材','目标位置有转场','序列或音轨已变化','素材箱导入失败','PR 对象失效','音轨锁定或裁短失败','PR 未确认写入','音频没取到','其他原因'];
  function event(t,ok,label){
@@ -617,7 +626,7 @@ function showView(name) {
   else if (name === 'library' && state.tag === '_none') { state.tag = ''; loadTracks(); }
   if (name === 'fleet') refreshFleet();
   if (name === 'bridge') loadBridge();
-  if (name === 'settings') { loadConfig().catch(() => {}); loadLlm().catch(() => {}); loadLog(); }
+  if (name === 'settings') { loadMusic(); loadConfig().catch(() => {}); loadLlm().catch(() => {}); loadLog(); }
 }
 function filterTag(tag) { state.tag = tag; state.limit = 200; state.checked.clear(); showView('library'); renderStats(); loadTracks(); }
 document.querySelectorAll('.nav').forEach((n) => n.onclick = () => showView(n.dataset.view));
@@ -804,6 +813,21 @@ $('btn-save').onclick = () => busy($('btn-save'), '保存中…', async () => {
   await api('/config', { root: $('cfg-root').value.trim(), apiProvider: $('cfg-provider').value, apiModel: $('cfg-model').value.trim(), apiKey: $('cfg-key').value.trim() });
   $('cfg-key').value = ''; await loadConfig(); const llm = await loadLlm(true); toast(llm.ready ? '设置已保存' : llm.message, { err: !llm.ready });
 });
+// ---------- 歌曲下载：保存位置和格式 ----------
+const MUSIC_NOTE = $('music-note').textContent;
+function showMusic(m) {
+  $('music-folder').value = m.folder; $('music-format').value = m.format;
+  $('music-note').textContent = m.folder && !m.exists ? '这个文件夹打不开了，可能被移动或磁盘没连上，请重新选择。' : MUSIC_NOTE;
+}
+async function loadMusic() { try { showMusic(await api('/music')); } catch {} }
+$('music-pick').onclick = () => busy($('music-pick'), '…', async () => {
+  const r = await api('/pick-folder', { for: 'music', start: $('music-folder').value });
+  if (r.path) { showMusic(await api('/music', { action: 'set', folder: r.path })); toast('保存位置已改好'); }
+});
+$('music-format').onchange = async () => {
+  try { showMusic(await api('/music', { action: 'set', format: $('music-format').value })); toast('下载格式已改好'); }
+  catch (e) { toast(e.message, { err: true }); loadMusic(); }
+};
 async function loadLog() { try { const lines = (await api('/logs')).lines; $('log').textContent = lines.slice().reverse().join('\n') || '（暂无）'; } catch {} }
 $('btn-log').onclick = loadLog;
 
@@ -944,7 +968,8 @@ $('btn-match').onclick = () => busy($('btn-match'), '匹配中…', async () => 
     const m = await api('/moods'); MOODS = m.moods; MOODS.forEach((x, i) => moodIndex[x.id] = i);
     await reloadAll();
   } catch (e) { toast('读取曲库失败：' + e.message, { err: true }); }
-  poll(); setInterval(poll, 5000);
+  poll(); setInterval(poll, 5000); window.addEventListener('focus', poll);
+  loadMusic();
   loadBridge(); setInterval(loadBridge, 5000);
   if (['#bridge', '#settings'].includes(location.hash)) showView(location.hash.slice(1));
 })();

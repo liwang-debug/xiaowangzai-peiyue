@@ -10,6 +10,7 @@ mod llm;
 mod script;
 mod speech;
 mod moods;
+mod music;
 mod player;
 mod online;
 mod prompts;

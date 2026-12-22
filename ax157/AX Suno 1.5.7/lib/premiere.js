@@ -113,6 +113,16 @@ async function recoverObject(label, operation, progress) {
   }
 }
 
+// 所有写入都走这里。26.3 起 PR 要求在 lockedAccess 里创建操作，更早的版本也支持这种写法；没有这个接口就直接提交。
+// 锁里抛出的错误先记下来，出来后再抛，免得被 PR 吞掉。
+async function transact(project, build, label) {
+  let ok, failure;
+  const run = () => { try { ok = project.executeTransaction(build, label); } catch (error) { failure = error; } };
+  if (typeof project.lockedAccess === 'function') await project.lockedAccess(run); else run();
+  if (failure) throw failure;
+  return await ok;
+}
+
 async function matchingSequence(ppro, expected, allowExtension=false) {
   const fresh=await readSequence(ppro);
   if (expected && (fresh.id!==expected.id ||
@@ -189,7 +199,7 @@ async function ensureBins(ppro, names) {
     if (!await folderNamed(ppro, parent, name)) {
       try {
         const project = await ppro.Project.getActiveProject();
-        project.executeTransaction((transaction) => {
+        await transact(project, (transaction) => {
           transaction.addAction(parent.createBinAction(name, true));
         }, `新建素材箱 ${name}`);
       } catch (error) { if (invalidObject(error)) throw error; break; /* 旧版 PR 没有 createBinAction */ }
@@ -269,7 +279,7 @@ async function putScore(ppro, expected, index, path, fittedDuration) {
   if (beforeWrite.occupied) throw new Error('目标音轨已经有素材。WAV 已进入项目素材中。');
   const time = ppro.TickTime.createWithSeconds(0);
   // The source is audio-only. Use the existing empty track and an overwrite edit to avoid ripple edits.
-  const success = latest.project.executeTransaction((transaction) => {
+  const success = await transact(latest.project, (transaction) => {
     transaction.addAction(editor.createOverwriteItemAction(item, time, -1, index));
   }, '添加 Suno 剧集配乐');
   if (!success) throw new Error('Premiere 没有把 WAV 放入目标轨。请检查音轨是否锁定。');
@@ -319,7 +329,7 @@ async function placeOnTrack(ppro, index, path, seconds = 0) {
   const latest = await readSequence(ppro); // 导入后重新取序列和工程，旧对象可能失效
   if (latest.id !== current.id) throw new Error('当前序列已变化，音频已在「04 音乐」素材箱，可手动拖到时间线。');
   const editor = await ppro.SequenceEditor.getEditor(latest.sequence);
-  const ok = latest.project.executeTransaction((transaction) => {
+  const ok = await transact(latest.project, (transaction) => {
     transaction.addAction(editor.createOverwriteItemAction(item, ppro.TickTime.createWithSeconds(seconds), -1, index));
   }, '放置 Suno 音乐');
   if (!ok) throw new Error('Premiere 没有把音频放入目标轨，请检查音轨是否锁定。');
@@ -472,7 +482,7 @@ async function placeSegments(ppro, index, placements, expected, slot) {
         const latest=await matchingSequence(ppro,current);
         await requireSafe(latest.sequence);
         const editor=await ppro.SequenceEditor.getEditor(latest.sequence);
-        const ok=await latest.project.executeTransaction(transaction=>{
+        const ok=await transact(latest.project,transaction=>{
           const action=editor.createOverwriteItemAction(projectItem,ppro.TickTime.createWithSeconds(item.seconds),-1,index);
           submitted=true;
           transaction.addAction(action);
@@ -484,7 +494,7 @@ async function placeSegments(ppro, index, placements, expected, slot) {
       const placed=await recoverObject(stage,async()=>{
         const hit=await confirmPlaced();
         if (hit.end<=item.end+.005) return hit;
-        const trimmed=await hit.project.executeTransaction(transaction=>{
+        const trimmed=await transact(hit.project,transaction=>{
           transaction.addAction(hit.clip.createSetEndAction(ppro.TickTime.createWithSeconds(item.end)));
         },'裁短本段本地配乐');
         if (!trimmed) throw new Error('音乐已写入但裁短失败，请检查时间线。');
@@ -501,6 +511,57 @@ async function placeSegments(ppro, index, placements, expected, slot) {
     }
   }
   return { bin: imported.bin, placed: done.length, done, failed, items: imported.items };
+}
+
+// 老版本 PR 不能从面板拖歌，用这个代替：把原曲放到播放头。只在目标时间段是空的时候写入，不覆盖任何素材。
+async function placeAtPlayhead(ppro, index, path, length, label) {
+  const target = mediaPath(path);
+  const span_ = Number.isFinite(length) && length > 0 ? length + .5 : Infinity; // 不知道多长就要求后面全空
+  async function look(expected) {
+    const now = await matchingSequence(ppro, expected, true);
+    if (!Number.isInteger(index) || index < 0 || index >= await now.sequence.getAudioTrackCount()) throw new Error('请重新选择音乐轨。');
+    const track = await now.sequence.getAudioTrack(index);
+    const name = await trackName(track);
+    if (label && (name ? `${name}（A${index + 1}）` : `A${index + 1}`) !== label) throw new Error('音乐轨已变化，请刷新后重新选择。');
+    return { ...now, items: await trackItems(ppro, track) };
+  }
+  async function requireFree(items, at) {
+    for (const item of [...items.clips, ...items.transitions]) {
+      const [start, end] = await span(item);
+      if (!(end <= at + .005 || start >= at + span_)) throw new Error('播放头后面这段已有素材，放不下整首。请移动播放头或换一条轨。');
+    }
+  }
+  const first = await recoverObject('检查音乐轨', () => look());
+  if (typeof first.sequence.getPlayerPosition !== 'function') throw new Error('这个版本的 PR 读不到播放头，请从「04 音乐」素材箱拖到时间线。');
+  const at = (await first.sequence.getPlayerPosition()).seconds;
+  if (!Number.isFinite(at) || at < 0) throw new Error('没有读到播放头位置，请点一下时间线再试。');
+  await requireFree(first.items, at);
+  const names = await ensureBins(ppro, [musicBin, binName(first.name)]);
+  await recoverObject('导入素材箱', () => importToEpisode(ppro, [path], first.name, names, first));
+  let submitted = false;
+  await recoverObject('写入时间线', async () => {
+    if (submitted) return;
+    const bin = await resolveBin(ppro, names);
+    const item = bin && await findInBin(ppro, bin, target);
+    if (!item) throw new Error('音频已导入但没找到，请在「04 音乐」素材箱里手动拖。');
+    const now = await look(first);
+    await requireFree(now.items, at);
+    const editor = await ppro.SequenceEditor.getEditor(now.sequence);
+    const ok = await transact(now.project, (transaction) => {
+      const action = editor.createOverwriteItemAction(item, ppro.TickTime.createWithSeconds(at), -1, index);
+      submitted = true;
+      transaction.addAction(action);
+    }, '放到播放头');
+    if (!ok) throw new Error('Premiere 没有把音频放入目标轨，请检查音轨是否锁定。');
+  });
+  for (const ms of [0, 150, 350]) {
+    if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
+    const { items } = await recoverObject('核对落轨', () => look(first));
+    for (const clip of items.clips) {
+      if (Math.abs((await span(clip))[0] - at) < .05 && await clipPath(ppro, await clip.getProjectItem()) === target) return { at, bin: names.at(-1) ?? '根目录' };
+    }
+  }
+  throw new Error('PR 还没确认写入，请检查目标轨，不要重复点。');
 }
 
 // 音效、对白等轨道不看；其余轨道里挑音乐
@@ -555,4 +616,4 @@ async function timelineMusic(ppro) {
   return [...found.values()];
 }
 
-module.exports = { checkMusicSlot, readCut, timelineMark, timelineMusic, readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, binName };
+module.exports = { checkMusicSlot, readCut, timelineMark, timelineMusic, readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, binName };
