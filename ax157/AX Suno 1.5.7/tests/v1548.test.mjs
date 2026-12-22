@@ -52,16 +52,16 @@ test('只认正式的后台包，按版本挑最高',()=>{
   assert.deepEqual(Hot.pickBackend(['AX曲库后台-2.6.9-Windows.zip','AX曲库后台-2.6.11-Windows（含FFmpeg）.zip','AX-Suno-Premiere-1.5.48-hot.zip','AX曲库后台-2.7.0-Windows.zip.partial']).map(x=>x.version),['2.6.11','2.6.9']);
 });
 test('后台旧了才出现更新按钮，确认后交给后台，失败说明已换回',async()=>{
-  const nodes={},notes=[],calls=[];let live='2.6.10-rust',next='2.6.11-rust',now=0;
+  const nodes={},notes=[],calls=[];let live='2.6.10-rust',next='2.6.12-rust',now=0;
   const part=panel.slice(panel.indexOf("const NEED_BACKEND"),panel.indexOf('let hotReady;'));
-  const folder={nativePath:'U',getEntries:async()=>[{isFile:true,name:'AX曲库后台-2.6.11-Windows（含FFmpeg）.zip'}],getEntry:async n=>({nativePath:'U/'+n})};
+  const folder={nativePath:'U',getEntries:async()=>[{isFile:true,name:'AX曲库后台-2.6.12-Windows（含FFmpeg）.zip'}],getEntry:async n=>({nativePath:'U/'+n})};
   const env={Hot,byId:id=>nodes[id]??={style:{}},notice:m=>notes.push(m),hotSourceFolder:async()=>folder,stopSound(){},Date:{now:()=>now},setTimeout:(f)=>{now+=1000;f();},
     libraryServer:{update:async p=>{calls.push(p);live=next;},health:async()=>({version:live})},checkBackend:async()=>env.seen()};
   const api=vm.runInNewContext(part+';({updateBackend,set(v){backendSeen=plainVersion(v);showBackendVersion();}})',env);
   env.seen=()=>api.set(live);api.set(live);
   assert.equal(nodes['backend-update'].style.display,'block');
   await api.updateBackend();assert.equal(calls.length,0);
-  await api.updateBackend();assert.equal(calls.length,1);assert.match(notes.at(-1),/已更新到 2\.6\.11/);
+  await api.updateBackend();assert.equal(calls.length,1);assert.match(notes.at(-1),/已更新到 2\.6\.12/);
   assert.equal(nodes['backend-update'].style.display,'none');
   live=next='2.6.10-rust';api.set(live);await api.updateBackend();await assert.rejects(api.updateBackend(),/已换回 2\.6\.10/);
 });

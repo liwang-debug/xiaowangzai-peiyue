@@ -3,15 +3,18 @@ import test from 'node:test';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 const html=readFileSync('library/rust-src/src/ui.html','utf8'), panel=readFileSync('panel.js','utf8');
-const nodes={}, $=k=>nodes[k]??={};
+const nodes={}, $=k=>nodes[k]??={style:{},append(x){this.has=x}};
 const ctx=vm.createContext({$,esc:String});
 vm.runInContext(html.slice(html.indexOf('function fleetRow('),html.indexOf('async function refreshFleet')),ctx);
 const r={id:'abcd123456789',at:99999,bridge:true,chrome:true,ffmpeg:true,pr:'26.5.3',panel:'1.5.47',backend:'2.6.10',active:true};
 const d={now:100000,read:99999,sent:99999,enabled:true,admin:true,id:r.id,rows:[r]};
 test('管理员分开显示兼容提示和故障',()=>{
  ctx.renderFleet(d);
+ assert.equal($('nav-fleet-item').style.display,'');assert.equal($('view-settings').has,undefined);
  assert.match($('fleet-list').innerHTML,/素材箱/);assert.match($('fleet-count').textContent,/异常 0/);
  ctx.renderFleet({...d,admin:false,rows:[]});assert.equal($('fleet-admin').hidden,true);
+ // 其他电脑没有设备监控入口，上报开关挪到设置页
+ assert.equal($('nav-fleet-item').style.display,'none');assert.equal($('view-settings').has,$('fleet-card'));
 });
 test('失联、恢复和异常过滤',()=>{
  const err={...r,preview:2,preview_at:99988,import_at:99999};

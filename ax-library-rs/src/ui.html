@@ -188,7 +188,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
     <div class="navlabel">工具</div>
     <button class="nav" data-view="match"><i>⇢</i>匹配测试</button>
     <button class="nav" data-view="bridge"><i>⇩</i>Suno 桥接<em id="nav-bridge">…</em></button>
-    <button class="nav" data-view="fleet"><i>◉</i>设备监控<em id="nav-fleet">…</em></button>
+    <button class="nav" data-view="fleet" id="nav-fleet-item" style="display:none"><i>◉</i>设备监控<em id="nav-fleet">…</em></button>
     <button class="nav" data-view="settings"><i>⚙</i>设置与日志</button>
     <div class="grow"></div>
     <div class="keys"><kbd>/</kbd> 搜索　<kbd>空格</kbd> 播放/暂停<br><kbd>↑</kbd><kbd>↓</kbd> 换曲目　<kbd>Ctrl</kbd>+点击 多选<br><kbd>Ctrl</kbd>+<kbd>A</kbd> 全选　<kbd>Esc</kbd> 取消选择</div>
@@ -309,7 +309,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
 
       <div class="view" id="view-fleet">
 <h1>设备管理与故障监控</h1>
-<div class="card" style="margin-top:14px">
+<div class="card" id="fleet-card" style="margin-top:14px">
 <div class="cardhead"><b id="fleet-id" style="user-select:text">正在读取本机编号…</b><label><input type="checkbox" disabled id="fleet-enable"> 自动上报</label></div>
 <label style="display:flex;gap:8px;align-items:center;margin:8px 0">这台电脑的备注名 <input id="fleet-name" type="text" maxlength="20" placeholder="例如：剪辑一号" style="flex:1;max-width:240px;background:#0b0d14;color:#e8ebf5;border:1px solid #2a2f42;border-radius:9px;padding:8px 10px;font:inherit"><button id="fleet-save" class="btn">保存</button></label>
 <div id="fleet-msg" role="status"></div>
@@ -568,12 +568,12 @@ function fleetRow(r,now,newest){
  event(r.import_at,r.imported,'导入时间线失败'+(places[r.import_error]?' · '+places[r.import_error]:''));
  return {r,faults,notes,lost,rank:lost?1:faults.length?2:0,stamp:time(r.at)};
 }
-let fleetCache;
+let fleetCache,fleetMoved=false;
 function renderFleet(d){
  fleetCache=d;
  const nav=$('nav-fleet');
  if(d.initError){$('fleet-msg').textContent='无法初始化本机编号，请检查本机应用数据目录权限';nav.textContent='异常';return}
- $('fleet-id').textContent='本机 '+d.id.slice(0,10).toUpperCase()+(d.admin?' · 管理员':'');
+ $('fleet-id').textContent=(d.admin?'本机 ':'状态上报 · 本机 ')+d.id.slice(0,10).toUpperCase()+(d.admin?' · 管理员':'');
  const box=$('fleet-enable');box.disabled=false;box.checked=d.enabled;
  if(globalThis.document?.activeElement!==$('fleet-name'))$('fleet-name').value=d.name||'';
  const bad=d.enabled&&(d.error||(d.sent&&d.now-d.sent>120)),unread=d.admin&&(d.readError||(d.read&&d.now-d.read>120));
@@ -581,6 +581,9 @@ function renderFleet(d){
  nav.textContent=bad||unread?'异常':!d.enabled?'暂停':d.sent?'正常':'等待';
  nav.className=bad||unread?'alert':'';
  $('fleet-admin').hidden=!d.admin;
+ // 只有管理员电脑有「设备监控」页。其他电脑把上报说明、开关和备注名放在「设置与日志」
+ $('nav-fleet-item').style.display=d.admin?'':'none';
+ if(!d.admin&&!fleetMoved){fleetMoved=true;$('view-settings').append($('fleet-card'))}
  if(!d.admin)return;
  const top=k=>d.rows.map(r=>r[k]).filter(Boolean).sort((a,b)=>a.localeCompare(b,'en',{numeric:true})).pop()||'';
  const newest={panel:top('panel'),backend:top('backend')};
