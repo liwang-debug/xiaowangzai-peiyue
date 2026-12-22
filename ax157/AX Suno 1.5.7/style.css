@@ -183,6 +183,7 @@ button.chip.active { background: #1f2340; border-color: #7b8cff; color: #c3caff;
 
 /* 1.5.4 交互细节 */
 .connection { cursor: pointer; }
+.rewrite { cursor: pointer; color: #aebcff; }
 .connection:hover { border-color: #4a3434; }
 .connection.connected:hover { border-color: #2c6a4b; }
 button.quiet.active { background: #1f222a; border-color: #7b8cff; color: #c3caff; font-weight: 700; }

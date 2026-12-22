@@ -242,11 +242,35 @@ function songFit({ song, track }, cues, length) {
   return { score, reasons: [...new Set(each.flatMap((item) => item.reasons))].slice(0, 3) };
 }
 
-// items: [{ song, track }] → 最合适的几首 [{ song, reasons }]。类型一个都对不上的、短于 shortest 秒的不推荐
+// Suno 一次出两版，歌名或提示词一样。有一个相同就算同一首歌
+function songKeys(song) {
+  const title = String(song.title ?? '').toLowerCase().replace(/[\s_-]*[（(\[]?\s*(?:v|ver\.?|version|版本?)\s*\d+\s*[）)\]]?\s*$/i, '').replace(/\s+/g, ' ').trim();
+  const prompt = String(song.prompt ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+  return [title && !/^(untitled|未命名|无标题)$/.test(title) ? `t:${title}` : '', prompt.length >= 40 ? `p:${prompt}` : ''].filter(Boolean);
+}
+
+// items: [{ song, track }] → 最合适的几首 [{ song, reasons }]。类型一个都对不上的、短于 shortest 秒的不推荐。
+// 同一首歌只留最合适的一版；合适程度差不多时，优先给不同类型的
 function pickSongs(items, cues, length, shortest = length * 0.6, count = 3) {
   if (!cues.length) return [];
-  return items.filter(({ song }) => !Number.isFinite(song.duration) || song.duration >= shortest).map((item) => ({ song: item.song, ...songFit(item, cues, length) })).filter((item) => item.reasons.length && item.score > 0)
-    .sort((a, b) => b.score - a.score).slice(0, count);
+  const left = items.filter(({ song }) => !Number.isFinite(song.duration) || song.duration >= shortest).map((item) => ({ song: item.song, ...songFit(item, cues, length) })).filter((item) => item.reasons.length && item.score > 0)
+    .sort((a, b) => b.score - a.score);
+  const picked = [];
+  const used = new Set();
+  // 和已选的某一首类型重合多少：0 完全不同，1 完全一样
+  const alike = (item) => Math.max(0, ...picked.map((one) => item.reasons.filter((x) => one.reasons.includes(x)).length / new Set([...item.reasons, ...one.reasons]).size));
+  while (picked.length < count) {
+    let best = null;
+    for (const item of left) {
+      if (songKeys(item.song).some((key) => used.has(key)) || picked.includes(item)) continue;
+      const value = item.score - alike(item) * 4;
+      if (!best || value > best.value) best = { item, value };
+    }
+    if (!best) break;
+    picked.push(best.item);
+    for (const key of songKeys(best.item.song)) used.add(key);
+  }
+  return picked;
 }
 
 // cues × tracks → [{ cue, track, score, reasons, weak }]，greedy 按分数挑，默认不重复用同一首。
@@ -486,7 +510,7 @@ function libraryStats(tracks) {
 }
 
 module.exports = {
-  songFit, pickSongs,
+  songFit, pickSongs, songKeys,
   AUDIO_EXT, MAX_TRACKS, MAX_DEPTH, MOODS, MOOD_BY_ID, KIND_LABEL, KIND_ENERGY,
   extOf, isAudio, baseName, stemOf, dirNames, tag, makeTrack, mergeTags,
   parseCues, cueFromPlan, cueText, scoreTrack, matchCues,

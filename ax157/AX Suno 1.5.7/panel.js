@@ -18,7 +18,7 @@ const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, i
 const {
   MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
   parseCues, cueFromPlan, matchCues, serialize, deserialize, libraryStats,
-  tag: tagText, KIND_LABEL, scriptSegments, analyzeScript, musicCues, tagCounts, songFit, pickSongs,
+  tag: tagText, KIND_LABEL, scriptSegments, analyzeScript, musicCues, tagCounts, songFit, pickSongs, songKeys,
 } = require('./lib/localLibrary.js');
 const { LibraryClient, DEFAULT_BASE } = require('./lib/libraryClient.js');
 const Hot = require('./lib/hot.js');
@@ -85,6 +85,30 @@ function friendly(error) {
   if (/no longer valid/i.test(message)) return 'Premiere 里的工程对象刚被改动过、已失效。请点右上「刷新」再试一次；已下载的文件不会丢。';
   return message;
 }
+
+// ---------- 滚动：UXP 自带的滚轮步子太小，在它的基础上再多走一段 ----------
+let scrolledAt = 0;   // 滚动中先不量尺寸、不重画动画，免得卡
+const scrollingNow = () => Date.now() - scrolledAt < 300;
+const SCROLL_BOXES = /(^|\s)(workspace|tree|episodes|song-list|preset-text|batch-list)(\s|$)/;
+const SCROLL_EXTRA = 1.6;
+function speedScroll(event) {
+  if (!event.deltaY || event.ctrlKey) return;
+  const down = event.deltaY > 0;
+  for (let node = event.target; node; node = node.parentNode) {
+    // 正在改字的输入框、下拉框自己滚
+    if (/^(textarea|select)$/i.test(node.tagName || '')) return;
+    if (!SCROLL_BOXES.test(String(node.className || ''))) continue;
+    const room = node.scrollHeight - node.clientHeight;
+    // 里面的小列表到头了，接着滚外面的整页
+    if (room <= 1 || (down ? node.scrollTop >= room - 1 : node.scrollTop <= 0)) continue;
+    scrolledAt = Date.now();
+    const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? node.clientHeight : 1;
+    const step = Math.max(-600, Math.min(600, event.deltaY * unit * SCROLL_EXTRA));
+    node.scrollTop = Math.max(0, Math.min(room, node.scrollTop + step));
+    return;
+  }
+}
+document.addEventListener('wheel', speedScroll);
 
 function on(id, callback) {
   const button = byId(id);
@@ -886,7 +910,7 @@ function fitTexts() {
   for (const [id, min, max] of GROWING) fitText(byId(id), min, max);
   for (const id of FULL_TEXT) showFull(id);
 }
-setInterval(fitTexts, 800);   // 面板拉宽拉窄、程序写入文字都会跟上
+setInterval(() => { if (!scrollingNow()) fitTexts(); }, 800);   // 面板拉宽拉窄、程序写入文字都会跟上
 
 function renderTree() {
   fitTexts();
@@ -1014,7 +1038,9 @@ function cuesChanged(message, next = null) {
   if (byId('local-source').value === 'cues') resetLocalAnalysis();
   keepEpisode();
   renderTree();
-  notice(`${message}改完点「按音乐 skill 写提示词」更新提示词。`);
+  rewriteOf = episode?.id ?? '';
+  showRewrite();
+  notice(`${message}改完点剧情点下面那行蓝字，按新的剧情点重写提示词。`);
 }
 
 on('edit-script', async () => { editingScript = !editingScript; });
@@ -1027,7 +1053,7 @@ byId('synopsis').addEventListener('input', () => {
   renderTree();
 });
 for (const id of ['brief', 'cues', 'prompt']) {
-  byId(id).addEventListener('input', () => { pickedCue = null; keepEpisode(); renderTree(); });
+  byId(id).addEventListener('input', () => { pickedCue = null; if (id !== 'prompt') { rewriteOf = episode?.id ?? ''; showRewrite(); } keepEpisode(); renderTree(); });
 }
 
 // ---------- 按剧情分段：剧情点并成多段音乐，各写一份提示词，一次提交 ----------
@@ -1037,6 +1063,19 @@ let pieces = [];       // [{ start, end, prompt }]，时间是时间线时间
 const sendKeys = new Map();   // 没确认成功的提交留着原来的标识，重试不会重复扣积分
 const threeMode = () => byId('prompt-mode').value === 'three';
 const pieceSpan = (piece) => `${clock(piece.start)}–${clock(piece.end)}`;
+
+// 「分析本集」会自动写好提示词，平时不用管。手改过剧情点或没写成时才出现这一行，点它只重写提示词、不动剧情点
+let rewriteOf;   // 哪条时间线的剧情点改过、提示词还没跟上
+function showRewrite() {
+  const row = byId('write-prompt');
+  const ready = Boolean(episode) && cueRows(textOf('cues')).length > 0;
+  const text = !ready ? '' : rewriteOf === episode.id ? '提示词还没按现在的剧情点写好，点这里重写'
+    : threeMode() ? (pieces.length && pieces.every((piece) => piece.use) ? '' : '提示词还是草稿，点这里写成完整的提示词')
+      : textOf('prompt').trim() ? '' : '还没有提示词，点这里写';
+  if (row.textContent !== text) row.textContent = text;
+  const show = text ? 'block' : 'none';
+  if (row.style.display !== show) row.style.display = show;
+}
 
 // 有剧情点但没有提示词（以前分析的、手写的）：直接写好列出来
 let autoTried = '';
@@ -1058,12 +1097,13 @@ function renderPieces() {
   autoPieces();
   byId('whole-field').style.display = three ? 'none' : 'block';
   byId('pieces').style.display = three ? 'block' : 'none';
-  byId('piece-hint').textContent = !pieces.length ? autoError || '还没有分段提示词。先点「分析本集」，或写好剧情点后点「按音乐 skill 写提示词」。'
+  byId('piece-hint').textContent = !pieces.length ? autoError || '还没有分段提示词。先点「分析本集」，或写好剧情点后点它下面那行蓝字。'
     : episode && Math.abs(pieces[pieces.length - 1].end - episode.duration) > 0.5 ? `画面现在到 ${clock(episode.duration)}，这些提示词是按 ${clock(pieces[pieces.length - 1].end)} 写的。请重新点「分析本集」。`
-    : pieces.some((piece) => !piece.use) ? `这一集分成 ${pieces.length} 首。现在是按剧情点直接拼的草稿，点上面的「按音乐 skill 写提示词」会重写成完整的提示词。`
-      : `这一集分成 ${pieces.length} 首，已按音乐 skill 写好。可以直接改，也可以每首单独生成。`;
-  if (three && pieces.length && pieces.length<3) byId('piece-hint').textContent+=' 这是旧方案，点「按音乐 skill 写提示词」可按 3–5 首重分。';
+    : pieces.some((piece) => !piece.use) ? `这一集分成 ${pieces.length} 首。现在是按剧情点直接拼的草稿，点上面剧情点下面的蓝字可写成完整的提示词。`
+      : `这一集分成 ${pieces.length} 首，提示词已写好。可以直接改，也可以每首单独生成。`;
+  if (three && pieces.length && pieces.length<3) byId('piece-hint').textContent+=' 这是旧方案，重新点「分析本集」可按 3–5 首重分。';
   if (three && pieces.length>=3 && episode?.duration<45) byId('piece-hint').textContent+=' 短段按至少 15 秒生成，自动导入时裁短。';
+  showRewrite();
   for (const n of PIECES) {
     const piece = pieces[n - 1];
     byId(`piece-field-${n}`).style.display = piece ? 'block' : 'none';
@@ -1124,8 +1164,8 @@ async function sendPart(current, part) {
 
 // 检查能不能提交，返回这次要交的几首；only 是单独生成的那一首
 function partsToSend(current, only) {
-  if (!pieces.length) throw new Error('还没有分段提示词：先点「分析本集」或「按音乐 skill 写提示词」。');
-  if (Math.abs(pieces[pieces.length - 1].end - current.duration) > 0.5) throw new Error('序列长度和写提示词时不一样了，请点「按音乐 skill 写提示词」重新分段。');
+  if (!pieces.length) throw new Error('还没有分段提示词：先点「分析本集」。');
+  if (Math.abs(pieces[pieces.length - 1].end - current.duration) > 0.5) throw new Error('序列长度和写提示词时不一样了，请重新点「分析本集」。');
   const missing = unsentParts(current);
   const wanted = only ? [only] : missing.length ? missing : pieces.map((piece, i) => i + 1);
   return wanted.map((n) => {
@@ -1154,7 +1194,7 @@ async function generatePieces(current, sending, only) {
     const now = sent.find((part) => part.n === i + 1);
     if (!now) return before;
     return now.ids ? { ...now, ids: [...(before.ids ?? []), ...now.ids] } : { ...before, error: now.error };
-  });
+  }).map((part) => (part.start < current.duration ? { ...part, end: Math.min(part.end, current.duration) } : part));
   job = {
     key: old?.key ?? `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration,
     placedMusic:old?.placedMusic, prompt: textOf('prompt'), parts, picks: old?.picks ?? keptPicks(kept), status: 'generating', created: Date.now(),
@@ -1861,7 +1901,7 @@ function moveMaking() {
     if (node.text.textContent !== text) node.text.textContent = text;
   }
 }
-setInterval(() => { try { if (makingNodes.length || takeNodes.some((node) => node.waiting)) moveMaking(); } catch { /* 下一帧再画 */ } }, 140);
+setInterval(() => { try { if (!scrollingNow() && (makingNodes.length || takeNodes.some((node) => node.waiting))) moveMaking(); } catch { /* 下一帧再画 */ } }, 140);
 
 // 「配乐方案」页每首下面：正在生成就放动画，好了就地换成波纹
 function renderMade() {
@@ -2050,16 +2090,18 @@ async function writeWithSkill(current) {
       ask: askModel, duration: current.duration, name: current.name, brief: textOf('brief'), cues: cuesInCut(current.duration),
       marks: cueMarks, synopsis: textOf('synopsis'), whole, cut: await cutNow(),
     });
+    rewriteOf = undefined;
     if (whole) byId('prompt').value = made[0].prompt; else usePieces(made);
+    showRewrite();
     return '';
-  } catch (error) { return friendly(error); }
+  } catch (error) { rewriteOf = current.id; showRewrite(); return friendly(error); }
 }
 
 on('write-prompt', async () => {
   const current = await currentEpisode();
   const failed = await writeWithSkill(current);
   const count = threeMode() ? `${pieces.length} 份` : '';
-  notice(failed ? `没能按音乐 skill 写：${failed} 先放了按剧情点拼的草稿，可以再点一次。` : `${count}提示词已按音乐 skill 写好，可修改后再生成。`, Boolean(failed));
+  notice(failed ? `没能按音乐 skill 写：${failed} 先放了按剧情点拼的草稿，可以再点一次。` : `${count}提示词已写好，可修改后再生成。`, Boolean(failed));
 });
 
 on('srt', async () => {
@@ -2545,7 +2587,7 @@ function queueShelfWarm() {
   clearTimeout(shelfWarmTimer);
   if (view==='score') shelfWarmTimer=setTimeout(()=>{if(shelfTargets().length) void checkWarm();},220);
 }
-byId('workspace').addEventListener('scroll',queueShelfWarm);
+byId('workspace').addEventListener('scroll',()=>{scrolledAt=Date.now();queueShelfWarm();});
 function renderShelf() {
   findSuggested();
   const spans = spansNow();
@@ -2577,17 +2619,46 @@ function renderShelf() {
   byId('shelf-all').style.display = suggested.some((list) => list.length) ? 'block' : 'none';
 }
 
+let regrouped = false;   // 刚加歌时按新的分法重新归过组
 function shelfNotice(count) {
-  notice(count ? `已把歌曲库的 ${count} 首放进「候选落轨」，点 ▶ 试听，点「导入时间线」写入音乐轨。` : '这些歌已经在「候选落轨」里了。');
+  const extra = regrouped ? '之前生成的歌已按时间归到最接近的一首。' : '';
+  regrouped = false;
+  notice((count ? `已把歌曲库的 ${count} 首放进「候选落轨」，点 ▶ 试听，点「导入时间线」写入音乐轨。` : '这些歌已经在「候选落轨」里了。') + extra);
 }
 
 const byPart = (a, b) => (a.part ?? 0) - (b.part ?? 0) || Number(Boolean(a.lib)) - Number(Boolean(b.lib));
+
+// 现在的分段放进当前画面长度里（和 fitJob 同样的收法）：画面剪短几秒不算换了分法
+function splitNow(duration) {
+  const parts = pieces.map((piece, i) => ({ n: i + 1, start: piece.start, end: Math.min(piece.end, duration), prompt: piece.prompt.trim() }))
+    .filter((part, i) => !i || part.start < duration - 1);
+  if (parts.length) parts[parts.length - 1].end = duration;
+  return parts;
+}
+
+// 分法变了：已有的歌按时间归到重叠最多的那一首，一首都不丢
+function adoptSplit(duration) {
+  const before = job.parts ?? [{ n: 0, start: 0, end: job.duration, ids: job.clips.filter((clip) => !clip.lib).map((clip) => clip.id) }];
+  const parts = threeMode() ? splitNow(duration) : undefined;
+  const moved = new Map(before.map((old) => {
+    if (!parts) return [old.n, undefined];
+    const shared = parts.map((part) => Math.min(part.end, old.end) - Math.max(part.start, old.start));
+    const to = parts[shared.indexOf(Math.max(...shared))];
+    if (old.ids?.length) to.ids = [...(to.ids ?? []), ...old.ids];
+    return [old.n, to.n];
+  }));
+  for (const clip of job.clips) clip.part = moved.get(clip.part ?? 0);
+  const picks = {};
+  for (const [n, id] of Object.entries(job.picks ?? {})) picks[moved.get(Number(n)) ?? 0] ??= id;
+  Object.assign(job, { parts, picks, duration });
+}
 
 // 当前候选是不是按现在的分法来的
 function sameSplit(current) {
   if (!job || job.sequence !== current.id || Math.abs(job.duration - current.duration) > 0.005) return false;
   if (!threeMode()) return !job.parts;
-  return job.parts?.length === pieces.length && job.parts.every((item, i) => item.start === pieces[i].start && item.end === pieces[i].end);
+  const now = splitNow(current.duration);
+  return job.parts?.length === now.length && job.parts.every((item, i) => item.start === now[i].start && Math.abs(Math.min(item.end, current.duration) - now[i].end) <= 0.005);
 }
 
 // 重新生成时，已经放进来的歌曲库歌曲留着
@@ -2598,15 +2669,17 @@ const keptPicks = (kept) => Object.fromEntries(Object.entries(job?.picks ?? {}).
 function addToResults(current, entries) {
   if (threeMode() && !pieces.length) throw new Error('这一集还没按剧情分段：先在「配乐方案」点「分析本集」。');
   if (!sameSplit(current)) {
-    if (job?.sequence === current.id && job.clips.some((clip) => !clip.lib)) throw new Error('候选里是按另一种分法生成的歌。先重新生成，或把「怎么生成」切回原来那种，再加歌曲库的歌。');
-    job = {
+    if (job?.sequence === current.id && job.clips.some((clip) => !clip.lib)) { adoptSplit(current.duration); regrouped = true; }
+    else job = {
       key: `ax-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, sequence: current.id, duration: current.duration, prompt: textOf('prompt'),
-      parts: threeMode() ? pieces.map((piece, i) => ({ n: i + 1, start: piece.start, end: piece.end, prompt: piece.prompt.trim() })) : undefined,
+      parts: threeMode() ? splitNow(current.duration) : undefined,
       picks: {}, status: 'library', created: Date.now(), clips: [],
     };
   }
   const fresh = entries.filter(({ song }, i) => !job.clips.some((clip) => clip.id === song.id) && entries.findIndex((item) => item.song.id === song.id) === i);
-  job.clips = [...job.clips, ...fresh.map(({ song, n }) => ({ id: song.id, part: n, title: song.title, duration: song.duration, page: song.page, completed: true, lib: true }))].sort(byPart);
+  // 画面剪短后，已经在画面外的那一首并到最后一首
+  const place = (n) => (job.parts && !job.parts.some((part) => part.n === n) ? job.parts[job.parts.length - 1].n : n);
+  job.clips = [...job.clips, ...fresh.map(({ song, n }) => ({ id: song.id, part: place(n), title: song.title, duration: song.duration, page: song.page, completed: true, lib: true }))].sort(byPart);
   saveJob();
   refresh();
   return fresh.length;
@@ -2636,8 +2709,8 @@ on('shelf-all', async () => {
   const used = new Set();
   const entries = [];
   spansNow().forEach((span, i) => {
-    const best = (suggested[i] ?? []).find(({ song }) => !used.has(song.id));
-    if (best) { used.add(best.song.id); entries.push({ song: best.song, n: span.n }); }
+    const best = (suggested[i] ?? []).find(({ song }) => ![song.id, ...songKeys(song)].some((key) => used.has(key)));
+    if (best) { for (const key of [best.song.id, ...songKeys(best.song)]) used.add(key); entries.push({ song: best.song, n: span.n }); }
   });
   const count = addToResults(current, entries);
   showView('results');
@@ -2952,7 +3025,8 @@ function shelfClip(song,shelfId){
 function paintShelfSeek(entry,active){
   const seek=entry.seek;
   if(!seek)return;
-  seek.line.style.display=active?'flex':'none';
+  const show=active?'flex':'none';
+  if (seek.line.style.display!==show) seek.line.style.display=show;
   if(!active)return;
   const at=shelfDrag?.owner===active ? shelfDrag.at : active.at || 0;
   const length=active.length || entry.song.duration;

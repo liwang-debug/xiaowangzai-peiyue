@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import premiere from '../lib/premiere.js';
 import Hot from '../lib/hot.js';
 import client from '../lib/libraryClient.js';
+import library from '../lib/localLibrary.js';
 const panel=readFileSync(new URL('../panel.js',import.meta.url),'utf8').replaceAll('\r\n','\n');
 const S=s=>({seconds:s});
 // 一条轨：可以预先放别人的片段。覆盖编辑会像 PR 一样裁掉被盖住的部分
@@ -103,4 +104,63 @@ test('没出声播放器就停了，会说没连上并给重试',async()=>{
     takeState:new Map(),renderTakes(){},showSound(){},rememberSound(){},clearTimeout(){},setTimeout(){},backendOld:()=>true,backendSeen:'2.6.12'};
   const f=vm.runInNewContext(`let soundTimer,playRequest=1,sound={id:'a',clip:'c',on:true,online:true,buffering:true,request:1};`+slice('async function followSound','// 仅用于本机试听对照')+';({followSound,get on(){return sound.on}})',env);
   await f.followSound();assert.match(notes[0][0],/没有连上.*2\.6\.12.*更新后台/);assert.equal(notes[0][1],true);assert.equal(retry.length,1);assert.equal(f.on,false);
+});
+// 1.5.52：三首推荐里有两首是同一首歌的两个版本
+test('推荐不重复同一首歌，合适程度差不多时换类型',()=>{
+  const lib=library;
+  const style='dark industrial underscore with muted metallic percussion and guqin plucks';
+  const s=(id,title,duration,tags,prompt='')=>({song:{id,title,duration,prompt},track:lib.makeTrack({path:'song.wav',title,genre:prompt,llmTags:tags})});
+  const cues=[{time:0,text:'',kind:'tension',moods:['suspense','tension','grief']}];
+  const items=[s('a1','The Weight of Silence',68,['suspense','tension'],style),s('a2','The Weight of Silence',79,['suspense','tension'],style),s('a3','Another Name',80,['suspense','tension'],style),
+    s('b','Hesitant Motif',92,['suspense','tension']),s('c','Cold Rain',92,['suspense','grief'])];
+  const ids=lib.pickSongs(items,cues,53).map(x=>x.song.id);
+  assert.equal(ids.length,3);assert.equal(ids.filter(x=>x[0]==='a').length,1);assert.equal(ids[1],'c');
+  // 没名字也没提示词的歌不能互相当成同一首
+  assert.equal(lib.pickSongs([s('x','Untitled',90,['suspense']),s('y','Untitled',90,['suspense'])],cues,53).length,2);
+  assert.deepEqual(lib.songKeys({title:'Cold Rain (v2)'}),['t:cold rain']);
+});
+const splitCode=slice('function splitNow','function dropFromResults').replace(/\/\/ 重新生成时[\s\S]*?(?=\/\/ entries:)/,'');
+function splitEnv(job,pieces,three=true){
+  const env={job,pieces,threeMode:()=>three,byPart:(a,b)=>(a.part??0)-(b.part??0),textOf:()=>'',saveJob(){},refresh(){},regrouped:false};
+  return [env,vm.runInNewContext(splitCode+';({sameSplit,addToResults})',env)];
+}
+const cutPieces=[{start:0,end:52,prompt:'a'},{start:52,end:72,prompt:'b'}];
+test('画面剪短几秒后，歌曲库的歌照样能加入候选',()=>{
+  // 用户现场：提示词写到 72 秒，画面剪到 65.25 秒，候选已自动收到 65.25
+  const [env,api]=splitEnv({sequence:'s',duration:65.25,picks:{1:'g1'},parts:[{n:1,start:0,end:52,ids:['g1']},{n:2,start:52,end:65.25}],clips:[{id:'g1',part:1}]},cutPieces);
+  assert.equal(api.sameSplit({id:'s',duration:65.25}),true);
+  assert.equal(api.addToResults({id:'s',duration:65.25},[{song:{id:'x'},n:2}]),1);
+  assert.equal(env.regrouped,false);assert.equal(env.job.clips.map(c=>c.id+c.part).join(),'g11,x2');assert.equal(env.job.picks[1],'g1');
+});
+test('换了分法，生成过的歌按时间归组，不丢也不挡',()=>{
+  const [env,api]=splitEnv({sequence:'s',duration:65,status:'generating',picks:{3:'g3'},parts:[{n:1,start:0,end:20,ids:['g1']},{n:2,start:20,end:40,ids:['g2']},{n:3,start:40,end:65,ids:['g3']}],clips:[{id:'g1',part:1},{id:'g2',part:2},{id:'g3',part:3}]},[{start:0,end:42,prompt:'a'},{start:42,end:65,prompt:'b'}]);
+  assert.equal(api.addToResults({id:'s',duration:65},[{song:{id:'x'},n:1}]),1);
+  assert.equal(env.regrouped,true);assert.equal(env.job.clips.map(c=>c.id+c.part).join(),'g11,g21,x1,g32');
+  assert.equal(env.job.parts.map(p=>(p.ids||[]).join('+')).join(),'g1+g2,g3');assert.equal(env.job.picks[2],'g3');assert.equal(env.job.status,'generating');
+  // 整集一首的候选改成分段，再改回整集
+  const [e2,a2]=splitEnv({sequence:'s',duration:65,picks:{0:'w'},clips:[{id:'w'}]},cutPieces);
+  a2.addToResults({id:'s',duration:65},[{song:{id:'x'},n:2}]);assert.equal(e2.job.clips.find(c=>c.id==='w').part,1);assert.equal(e2.job.picks[1],'w');assert.equal(e2.job.parts[1].end,65);
+  const [e3,a3]=splitEnv(e2.job,cutPieces,false);a3.addToResults({id:'s',duration:65},[{song:{id:'y'}}]);
+  assert.equal(e3.job.parts,undefined);assert.equal(e3.job.picks[0],'w');assert.equal(e3.job.clips.length,3);
+  // 画面外的那一首并到最后一首
+  const [e4,a4]=splitEnv(undefined,[...cutPieces,{start:72,end:90,prompt:'c'}]);a4.addToResults({id:'s',duration:65},[{song:{id:'z'},n:3}]);assert.equal(e4.job.clips[0].part,2);
+});
+test('滚轮多走一段；小列表到头后滚整页，输入框不管',()=>{
+  const f=vm.runInNewContext(slice('let scrolledAt','document.addEventListener(\'wheel\'')+';speedScroll',{});
+  const page={className:'workspace',scrollTop:0,scrollHeight:3000,clientHeight:500},tree={className:'tree',scrollTop:0,scrollHeight:600,clientHeight:500,parentNode:page},text={tagName:'DIV',parentNode:tree};
+  f({deltaY:100,deltaMode:0,target:text});assert.equal(tree.scrollTop,100);assert.equal(page.scrollTop,0);
+  f({deltaY:100,deltaMode:0,target:text});assert.equal(page.scrollTop,160);
+  f({deltaY:-3,deltaMode:1,target:{parentNode:page}});assert.equal(page.scrollTop,0);
+  f({deltaY:100,deltaMode:0,target:{tagName:'TEXTAREA',parentNode:page}});assert.equal(page.scrollTop,0);
+});
+test('写提示词的按钮去掉了，只在剧情点改过或没写成时出现一行字',()=>{
+  const row={style:{}},env={byId:()=>row,episode:{id:'s'},cueRows:t=>t?[1]:[],textOf:id=>env.v[id]??'',v:{cues:'x'},pieces:[{use:'a'}],threeMode:()=>env.three,three:true};
+  const api=vm.runInNewContext(slice('let rewriteOf;','// 有剧情点但没有提示词')+';({show:showRewrite,edit(v){rewriteOf=v}})',env);
+  api.show();assert.equal(row.style.display,'none');
+  api.edit('s');api.show();assert.match(row.textContent,/还没按现在的剧情点/);assert.equal(row.style.display,'block');
+  api.edit('别的序列');api.show();assert.equal(row.style.display,'none');
+  env.pieces=[{}];api.show();assert.match(row.textContent,/草稿/);
+  env.three=false;api.show();assert.match(row.textContent,/还没有提示词/);env.v.prompt='p';api.show();assert.equal(row.style.display,'none');
+  env.v.cues='';api.edit('s');api.show();assert.equal(row.style.display,'none');
+  assert.ok(!/<button[^>]*write-prompt/.test(readFileSync(new URL('../app.html',import.meta.url),'utf8')));
 });
