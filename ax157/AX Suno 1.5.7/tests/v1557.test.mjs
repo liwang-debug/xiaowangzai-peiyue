@@ -29,7 +29,7 @@ test('歌曲库的歌移除后不进恢复列表；选了别的版本时仍看�
   s.dropFromResults(job.clips[2]);assert.equal(job.removed,undefined);assert.equal(job.clips.length,2);
 });
 test('加入候选不在配乐方案里插卡片，已加入的点了跳到候选页',()=>{
-  assert.match(cut('function renderMade()','// 新任务每段'),/if \(!clip\.lib && \(/);
+  assert.match(cut('function renderMade()','// 新任务每段'),/=> !clip\.lib && \(/);
   assert.match(cut('function renderShelf()','let regrouped'),/if \(added\) \{ showTake\(song\.id\)/);
 });
 test('推荐时只预载的歌，进候选后重新申请扫波形，之后不重复',()=>{

@@ -1946,7 +1946,8 @@ function drawTake(box, clip, title, picked) {
     useTake(clip);
     notice('已选第 '+(clip.part||1)+' 首。点「导入时间线」放到目标音乐轨。');
   });
-  head.append(play, part('span', 'take-title', title), time);
+  const old = earlierTake(clip);
+  head.append(play, part('span', 'take-title', title + (old ? ` · ${old} 生成` : '')), time);
   if (clip.completed) head.append(use);
   if (result && (picked || selected || clip.completed)) {
     const download = part('button', 'take-use', downloads.has(clip.id) ? '下载中…' : '下载');
@@ -2025,6 +2026,17 @@ function moveMaking() {
 setInterval(() => { try { if (!scrollingNow() && (makingNodes.length || takeNodes.some((node) => node.waiting))) moveMaking(); } catch { /* 下一帧再画 */ } }, 140);
 
 // 「配乐方案」页每首下面：正在生成就放动画，好了就地换成波纹
+// 这一首里不是最近这次生成的版本：返回生成时间，是最近这次的返回空
+const BATCH = 10 * 60000;
+const madeAt = (clip) => Date.parse(clip.created_at ?? clip.created ?? '') || 0;
+function earlierTake(clip) {
+  const at = madeAt(clip), n = clip.part ?? 0;
+  if (clip.lib || !at) return '';
+  const now = makingStage(n) ? Date.now() : Math.max(...job.clips.filter((item) => !item.lib && (item.part ?? 0) === n).map(madeAt));
+  if (!clip.regrouped && now - at <= BATCH) return '';
+  const day = new Date(at), two = (v) => String(v).padStart(2, '0');
+  return `${two(day.getMonth() + 1)}-${two(day.getDate())} ${two(day.getHours())}:${two(day.getMinutes())}`;
+}
 function renderMade() {
   const matching = job && episode && job.sequence===episode.id && sameSplit(episode);
   for (const n of [0,...PIECES]) {
@@ -2037,7 +2049,13 @@ function renderMade() {
     const picked = n ? partPicks().find((pick) => pick.part.n === n)?.clip : chosenClip();
     const made = all.filter((clip) => !clip.lib);
     if (made.length && made.every((clip) => clip.failed)) box.append(part('p', 'take-note', 'Suno 没生成出来，可以改改提示词再试一次。'));
-    all.forEach((clip, i) => { if (!clip.lib && (clip.completed || warmStates.get(clip.id)?.state==='ready')) drawTake(box, clip, takeName(clip,i+1), clip.id === picked?.id); });
+    const shown = all.map((clip, i) => ({ clip, name: takeName(clip,i+1), old: earlierTake(clip) }))
+      .filter(({ clip }) => !clip.lib && (clip.completed || warmStates.get(clip.id)?.state==='ready'));
+    // 这次生成的在前，以前生成的单独放在下面
+    for (const { clip, name, old } of shown) if (!old) drawTake(box, clip, name, clip.id === picked?.id);
+    const before = shown.filter(({ old }) => old);
+    if (before.length) box.append(part('p', 'take-note', '本集以前生成过的（不是这次的，没有再扣积分，不要可以移除）'));
+    for (const { clip, name } of before) drawTake(box, clip, name, clip.id === picked?.id);
   }
 }
 
@@ -2780,7 +2798,7 @@ function adoptSplit(duration) {
     if (old.ids?.length) to.ids = [...(to.ids ?? []), ...old.ids];
     return [old.n, to.n];
   }));
-  for (const clip of [...job.clips, ...(job.removed ?? [])]) { clip.part = moved.get(clip.part ?? 0); delete clip.v; }
+  for (const clip of [...job.clips, ...(job.removed ?? [])]) { clip.part = moved.get(clip.part ?? 0); delete clip.v; if (!clip.lib) clip.regrouped = true; }
   const picks = {};
   for (const [n, id] of Object.entries(job.picks ?? {})) picks[moved.get(Number(n)) ?? 0] ??= id;
   Object.assign(job, { parts, picks, duration });
