@@ -1485,24 +1485,34 @@ async function previewFile(clip) {
   return { path, kind };
 }
 
-// 本机有文件的，直接从文件算出完整波形。每个文件只试一次
-const waveTried = new Set();
+// 本机有文件的，直接从文件算出完整波形。后台没开或正在更新时不算失败，过几秒再来
+const waveBad = new Set();
+let wavesBusy = false;
 async function loadWaves() {
   const owner = job;
-  for (const { id } of owner?.clips ?? []) {
-    const clip = owner.clips.find((item) => item.id === id);
-    const path = clip && clip.peaks?.length !== BARS && localPath(clip);
-    if (!path || waveTried.has(path)) continue;
-    waveTried.add(path);
-    try {
-      const { peaks } = await libraryServer.player('peaks', { path, count: BARS });
-      const now = owner.clips.find((item) => item.id === id);
-      if (!now || peaks?.length !== BARS) continue;
-      now.peaks = peaks;
-      if (job === owner) { saveJob(); showSound(); }
-    } catch { /* 画不出来不影响试听；后台没开时下次打开面板再试 */ }
-  }
+  const need = (clip) => { const path = clip && clip.peaks?.length !== BARS && localPath(clip); return path && !waveBad.has(path) ? path : ''; };
+  if (wavesBusy || !owner?.clips?.some(need)) return;
+  wavesBusy = true;
+  try {
+    for (const { id } of owner.clips) {
+      const path = need(owner.clips.find((item) => item.id === id));
+      if (!path) continue;
+      const health = await libraryServer.health();
+      if (!health || Hot.compare(String(health.version).replace('-rust', ''), NEED_BACKEND) < 0) return;
+      try {
+        const { peaks } = await libraryServer.player('peaks', { path, count: BARS });
+        if (peaks?.length !== BARS) throw new Error('波形不完整');
+        const now = owner.clips.find((item) => item.id === id);
+        if (now) now.peaks = peaks;
+        if (job === owner) { saveJob(); showSound(); }
+      } catch {
+        // 后台还在却算不出来，才是文件的问题：这首改为在线扫
+        if (await libraryServer.health()) waveBad.add(path); else return;
+      }
+    }
+  } finally { wavesBusy = false; if (job === owner && waveBad.size) warmLibrary(); }
 }
+setInterval(loadWaves, 4000);
 
 async function preparePreview(clip) {
   if (clip.peaks && takePaths.has(clip.id)) return takePaths.get(clip.id);
@@ -2044,7 +2054,7 @@ function warmPairs() {
 // 从歌曲库加进候选、本机又没有文件的，也在后台扫出完整波形
 function warmLibrary() {
   if (typeof localPath !== 'function') return;
-  const waiting = job.clips.filter((c) => c.lib && c.completed && !localPath(c) && !(c.scanned && c.onlinePeaks?.length === BARS)).slice(0,3);
+  const waiting = job.clips.filter((c) => c.lib && c.completed && (!localPath(c) || waveBad.has(localPath(c))) && c.peaks?.length !== BARS && !(c.scanned && c.onlinePeaks?.length === BARS)).slice(0,3);
   warmVersions(waiting.map((c) => ({ id: c.id, duration: c.duration, completed: true, lib: true, waveOnly: true })));
 }
 // 推荐不要求先生成任务。只为当前可见的推荐申请空闲播放器，避免驱逐候选。
