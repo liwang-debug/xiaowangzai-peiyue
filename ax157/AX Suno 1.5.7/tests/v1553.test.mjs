@@ -87,3 +87,23 @@ test('存歌大小对不上就报错',async()=>{
   const f=await lib.musicDir('D:\\').createFile('a.wav');assert.equal(f.nativePath,'D:\\a.wav');
   await f.write(new ArrayBuffer(3));await assert.rejects(f.write(new ArrayBuffer(9)),/没有存完整/);
 });
+
+// 1.5.54：EP39 没有素材箱，新建时 PR 一直报对象失效，整次导入被放弃
+function stuck(f,{always,bad}={}) {
+  const root=f.ppro.Project.getActiveProject;let tries=0;
+  f.ppro.Project.getActiveProject=async()=>{const p=await root();if(!p.fixed){p.fixed=true;const r=p.getRootItem();const wrap=b=>{const make=b.createBinAction;b.createBinAction=n=>{
+    if(n==='EP1'&&(++tries<=(always?99:1)))throw new Error('The script object is no longer valid.');const a=make(n);return()=>{a();b.getItems().forEach(c=>{if(c.createBinAction&&!c.w){c.w=1;wrap(c);if(bad&&c.name==='04 音乐')c.getItems().push(bad);}});};};};wrap(r);}return p;};
+  return ()=>tries;
+}
+test('子素材箱第一次建失败会换新对象再建',async()=>{
+  const f=oldPremiere();stuck(f);const r=await premiere.placeSegments(f.ppro,0,[{path:'a.wav',seconds:0,end:20}]);
+  assert.equal(r.placed,1);assert.equal(r.bin,'EP1');
+});
+test('子素材箱怎么都建不了时，放进「04 音乐」继续落轨',async()=>{
+  const f=oldPremiere();const tries=stuck(f,{always:true});const r=await premiere.placeSegments(f.ppro,0,[{path:'a.wav',seconds:0,end:20}]);
+  assert.deepEqual(r.failed,[]);assert.equal(r.placed,1);assert.equal(tries(),3);assert.deepEqual(f.bins,['04 音乐']);
+});
+test('素材箱里有读不出来的旧素材，也不挡住导入',async()=>{
+  const f=oldPremiere();stuck(f,{always:true,bad:{name:'旧.wav',getMediaFilePath(){throw new Error('The script object is no longer valid.');}}});
+  const r=await premiere.placeSegments(f.ppro,0,[{path:'a.wav',seconds:0,end:20}]);assert.deepEqual(r.failed,[]);assert.equal(r.placed,1);
+});

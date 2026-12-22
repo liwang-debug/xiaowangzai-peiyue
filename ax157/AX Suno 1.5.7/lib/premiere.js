@@ -194,17 +194,23 @@ async function resolveBin(ppro, names) {
 async function ensureBins(ppro, names) {
   const made = [];
   for (const name of names) {
-    const parent = await resolveBin(ppro, made);
-    if (!parent) break;
-    if (!await folderNamed(ppro, parent, name)) {
+    // 每次都重新取对象再试。仍建不了就用上一级素材箱，绝不因为少一个子素材箱而放弃导入。
+    let ready = Boolean(await resolveBin(ppro, [...made, name]));
+    for (let attempt = 0; !ready && attempt < 3; attempt++) {
+      if (attempt) await new Promise((resolve) => setTimeout(resolve, 120 * attempt));
+      const parent = await resolveBin(ppro, made);
+      if (!parent) break;
+      let failure;
       try {
         const project = await ppro.Project.getActiveProject();
         await transact(project, (transaction) => {
           transaction.addAction(parent.createBinAction(name, true));
         }, `新建素材箱 ${name}`);
-      } catch (error) { if (invalidObject(error)) throw error; break; /* 旧版 PR 没有 createBinAction */ }
-      if (!await resolveBin(ppro, [...made, name])) break;
+      } catch (error) { failure = error; }
+      ready = Boolean(await resolveBin(ppro, [...made, name]));   // 报错也先看一眼，免得建出两个
+      if (failure && !invalidObject(failure)) break;              // 旧版 PR 没有 createBinAction
     }
+    if (!ready) break;
     made.push(name);
   }
   return made;
@@ -229,7 +235,10 @@ async function findInBin(ppro, folder, target) {
   const preferred = (item) => !item.name || [basename, stem].includes(item.name.toLowerCase());
   for (const sameName of [true, false]) {
     for (const item of items) {
-      if (preferred(item) === sameName && await clipPath(ppro, item) === target) return item;
+      if (preferred(item) !== sameName) continue;
+      try { if (await clipPath(ppro, item) === target) return item; }
+      // 名字都不同的旧素材读不出来时跳过，不能让它挡住这次导入
+      catch (error) { if (sameName) throw error; }
     }
   }
   return null;

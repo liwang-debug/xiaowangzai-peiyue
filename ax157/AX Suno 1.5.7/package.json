@@ -1,6 +1,6 @@
 {
   "name": "ax-suno-premiere",
-  "version": "1.5.53",
+  "version": "1.5.54",
   "private": true,
   "scripts": {
     "test": "node --test tests/*.test.mjs",
