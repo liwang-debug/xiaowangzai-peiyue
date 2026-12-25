@@ -88,7 +88,7 @@ fn open_window(app: Arc<api::App>) -> Result<(), String> {
     let mut context = wry::WebContext::new(Some(store::data_dir().join("webview2")));
     let webview = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_url(format!("http://127.0.0.1:{port}/"))
-        .with_background_color((14, 15, 19, 255))
+        .with_background_color((10, 13, 18, 255))
         .build(&window)
         .map_err(|e| format!("打不开界面（需要系统自带的 WebView2）：{e}"))?;
     *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(event_loop.create_proxy());
