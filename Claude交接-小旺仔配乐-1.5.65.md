@@ -1,6 +1,11 @@
-# 小旺仔配乐 1.5.64 / 后台 2.6.19 交接
+# 小旺仔配乐 1.5.65 / 后台 2.6.20 交接
 
 2026-12-25。源码唯一基线：根目录 ax157/AX Suno 1.5.7（面板）和 ax-library-rs（后台）。library/rust-src 是后台源码副本，发版时自动核对一致。build-local 只剩历史，不再当源码用。
+
+## 1.5.65 / 后台 2.6.20 改动（SHELL 仍是 22）
+- `llm.rs` 加 Claude：`claude_exe` 找本机 Claude Code（单独安装、npm、桌面版自带，含商店版包目录），`claude auth status` 判断登录，`/llm/login` 打开官方登录窗口（只认后台页面），`claude -p` 提问（不给工具、不带用户配置、不留会话，默认 sonnet）。后台不读凭证。
+- 桌面版的登录由桌面版自己管，命令行用不到，所以要单独登录。没指定平台且没 Key 时，GPT 没登录才自动用 Claude；明确选了 GPT 不会偷偷换。
+- 测试用假 Claude（`AX_CLAUDE`）。真实登录和真实分析还没跑过。
 
 ## 1.5.64 / 后台 2.6.19 改动（SHELL 22，必须关 PR 用安装包重装）
 - 歌曲库波形列表：`renderSongs` / `paintLibrary` / `fillLibWaves`，波形图由 `lib/waveImage.js` 生成 1 位 PNG，数据存 localStorage `ax-lib-waves`。只扫可见行，同时最多 2 首。

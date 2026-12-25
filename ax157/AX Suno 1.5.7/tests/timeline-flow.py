@@ -27,8 +27,21 @@ if "FAIL" in q: sys.stderr.write("ERROR: usage limit reached\\n"); sys.exit(1)
 open(a[a.index("-o") + 1], "w", encoding="utf-8").write('{"items":[{"i":0,"tags":["hero"],"energy":0.9}]}')
 ''', encoding='utf-8')
 (home / 'codex.cmd').write_text(f'@"{sys.executable}" "%~dp0fake.py" %*\r\n')
+# 假 Claude：auth status / auth login 看标记文件；-p 回一段带代码框的 JSON
+(home / 'fakeclaude.py').write_text('''import sys, os, json
+h = os.path.dirname(os.path.abspath(__file__)); a = sys.argv[1:]
+if a[:2] == ["auth", "status"]: sys.exit(0 if os.path.exists(h + "/cin") else 1)
+if a[:2] == ["auth", "login"]: open(h + "/cin", "w").close(); sys.exit(0)
+q = sys.stdin.buffer.read().decode("utf-8")
+json.dump({"args": a, "q": q, "env": [k for k in os.environ if k.upper().startswith(("CLAUDE", "ANTHROPIC"))]}, open(h + "/cseen.json", "w", encoding="utf-8"))
+bad = "usage limit" if "FAIL" in q else "Not logged in · Please run /login" if "OUT" in q else ""
+sys.stdout.reconfigure(encoding="utf-8")
+print(json.dumps({"type": "result", "is_error": bool(bad), "result": bad or '```json\\n{"items":[{"i":0,"tags":["love"],"说明":"好"}]}\\n```'}, ensure_ascii=False))
+sys.exit(1 if bad else 0)
+''', encoding='utf-8')
+(home / 'claude.cmd').write_text(f'@"{sys.executable}" "%~dp0fakeclaude.py" %*\r\n')
 port = free()
-env = dict(os.environ, APPDATA=str(home), AX_LIBRARY_PORT=str(port), AX_BRIDGE_PORT=str(free()), AX_CODEX=str(home / 'codex.cmd'))
+env = dict(os.environ, AX_CLAUDE=str(home / 'claude.cmd'), ANTHROPIC_API_KEY='sk-test-no', CLAUDECODE='1', APPDATA=str(home), AX_LIBRARY_PORT=str(port), AX_BRIDGE_PORT=str(free()), AX_CODEX=str(home / 'codex.cmd'))
 proc = subprocess.Popen([EXE, '--headless'], env=env, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 PANEL, PAGE = {'X-AX-Panel': '1'}, {'X-AX-Page': '1'}
 
@@ -94,6 +107,25 @@ try:
     api('/config', {'apiProvider': 'deepseek', 'apiKey': 'sk-test-0000'}); s = api('/llm')[1]
     check(s['provider'] == 'api' and s['label'] == 'DeepSeek', '填了 Key 就用所选平台')
     api('/config', {'apiProvider': 'codex'}); check(api('/llm')[1]['provider'] == 'codex', '可以切回本机 GPT')
+
+    api('/config', {'apiProvider': 'claude', 'apiModel': ''}); s = api('/llm')[1]
+    check(not s['ready'] and '登录 Claude' in s['message'], '选了 Claude 但没登录时说明怎么登录，不偷偷换别的')
+    check(api('/llm/login', {}, {})[0] == 403 and api('/llm/login', {}, PANEL)[0] == 403, '只有后台页面能打开登录窗口')
+    check(api('/llm/login', {}, PAGE)[0] == 200, '打开 Claude 自己的登录窗口')
+    for _ in range(50):
+        if api('/llm/check', {}, PAGE)[1]['ready']: break
+        time.sleep(.1)
+    s = api('/llm')[1]; check(s['ready'] and s['label'] == 'Claude', '登录后自动识别')
+    st, r = ask('剧本：主角反击'); seen = json.loads((home / 'cseen.json').read_text(encoding='utf-8')); a = seen['args']
+    check(st == 200 and json.loads(r['content'])['items'][0]['说明'] == '好' and '主角反击' in seen['q'], '中文剧本送到 Claude，代码框去掉')
+    check(a[a.index('--tools') + 1] == '' and a[a.index('--model') + 1] == 'sonnet' and not seen['env'], '不给工具、默认 sonnet，不受环境变量里的 Key 影响')
+    st, r = ask('FAIL'); check(st == 400 and 'usage limit' in r['error'], 'Claude 额度用完时说明原因')
+    st, r = ask('OUT'); check(st == 400 and '登录 Claude' in r['error'], 'Claude 登录失效时说明怎么办')
+    check(not list((data / 'claude-work').glob('*')), 'Claude 的剧本和回答不留在硬盘')
+    api('/config', {'apiProvider': 'claude', 'apiModel': 'opus'}); ask('x'); a = json.loads((home / 'cseen.json').read_text(encoding='utf-8'))['args']
+    check(a[a.index('--model') + 1] == 'opus', '可以指定模型')
+    cfg = data / 'library_config.json'; raw = json.loads(cfg.read_text(encoding='utf-8')); raw.update(apiProvider='', apiKey='', apiModel=''); cfg.write_text(json.dumps(raw), encoding='utf-8')
+    (home / 'in').unlink(); check(api('/llm/check', {}, PAGE)[1]['provider'] == 'claude', '没指定时，GPT 没登录就自动用 Claude')
 finally:
     proc.kill(); proc.wait()
 print('TIMELINE_FLOW_OK')

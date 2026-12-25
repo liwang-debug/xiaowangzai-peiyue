@@ -211,7 +211,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
       <label class="search" id="search"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.500"/><path d="m16 16 4 4"/></svg><input id="q" placeholder="搜文件名或路径…  按 / 快速定位"><button class="x" id="q-clear" title="清空">✕</button></label>
       <button class="btn" id="btn-pick">选择文件夹</button>
       <button class="btn" id="btn-scan">重新扫描</button>
-      <button class="btn pri" id="btn-llm" title="把还没被 AI 看过的曲目文件名发给 DeepSeek/GPT 补标签">AI 补标签</button>
+      <button class="btn pri" id="btn-llm" title="把还没被 AI 看过的曲目文件名发给所选的 AI 模型补标签">AI 补标签</button>
     </header>
     <div class="scroll" id="scroll">
       <!-- 全部曲目 -->
@@ -335,10 +335,10 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
           <div class="field"><label>音乐文件夹</label>
             <div class="inrow"><input class="in" id="cfg-root" placeholder="例如 D:\配乐素材"><button class="btn" id="btn-pick2">浏览…</button></div></div>
           <div class="inrow">
-            <div class="field" style="flex:1"><label>AI 模型（剧情分析、补标签）</label><select class="in" id="cfg-provider"><option value="codex">GPT · 用本机已登录的账号（免 Key）</option><option value="deepseek">DeepSeek</option><option value="openai">GPT · 用 OpenAI API Key</option></select></div>
+            <div class="field" style="flex:1"><label>AI 模型（剧情分析、补标签）</label><select class="in" id="cfg-provider"><option value="codex">GPT · 用本机已登录的账号（免 Key）</option><option value="claude">Claude · 用本机已登录的账号（免 Key）</option><option value="deepseek">DeepSeek</option><option value="openai">GPT · 用 OpenAI API Key</option></select></div>
             <div class="field" style="flex:1"><label>模型（留空用默认）</label><input class="in" id="cfg-model" placeholder="deepseek-chat"></div>
           </div>
-          <div class="inrow" style="margin-bottom:12px"><span class="dot" id="llm-dot"></span><span class="sub" id="llm-info" style="flex:1">正在检查…</span><button class="btn" id="btn-llm-check">重新检测</button></div>
+          <div class="inrow" style="margin-bottom:12px"><span class="dot" id="llm-dot"></span><span class="sub" id="llm-info" style="flex:1">正在检查…</span><button class="btn pri" id="btn-llm-login" style="display:none">登录 Claude</button><button class="btn" id="btn-llm-check">重新检测</button></div>
           <div class="field" id="cfg-key-field"><label>API Key <span id="cfg-keytail" class="sub"></span></label><input class="in" id="cfg-key" type="password" placeholder="留空不改" autocomplete="off"></div>
           <div class="inrow"><span class="sub" id="cfg-data" style="flex:1"></span><button class="btn pri" id="btn-save">保存设置</button></div>
         </div>
@@ -536,7 +536,7 @@ async function loadTracks() {
 async function reloadAll() { stats = await api('/stats'); renderStats(); await loadTracks(); }
 async function loadConfig() {
   const c = await api('/config');
-  $('cfg-root').value = c.root || ''; $('cfg-provider').value = c.hasKey ? c.apiProvider : 'codex'; $('cfg-model').value = c.apiModel || '';
+  $('cfg-root').value = c.root || ''; $('cfg-provider').value = c.hasKey || c.apiProvider === 'claude' ? c.apiProvider : 'codex'; $('cfg-model').value = c.apiModel || '';
   showProvider();
   $('cfg-keytail').textContent = c.hasKey ? `（已保存，尾号 ${c.apiKeyTail}）` : '（未填写）';
   $('cfg-data').textContent = '数据保存在 ' + (c.dataDir || '');
@@ -803,18 +803,34 @@ $('btn-llm').onclick = () => busy($('btn-llm'), 'AI 打标中…', async () => {
   if (!llm.ready) { showView('settings'); toast(llm.message, { err: true }); return; }
   const r = await api('/tag', {}); toast(r.tagged ? `AI 补了 ${r.tagged} 首的标签` : '没有需要 AI 补标签的曲目'); await reloadAll();
 });
+let claudeReady = false;
 function showProvider() {
   const name = $('cfg-provider').value;
-  $('cfg-model').placeholder = { codex: '默认模型', openai: 'gpt-4.1-mini', deepseek: 'deepseek-chat' }[name];
-  $('cfg-key-field').style.display = name === 'codex' ? 'none' : 'block';
+  $('cfg-model').placeholder = { codex: '默认模型', claude: 'sonnet', openai: 'gpt-4.1-mini', deepseek: 'deepseek-chat' }[name];
+  $('cfg-key-field').style.display = name === 'codex' || name === 'claude' ? 'none' : 'block';
+  $('btn-llm-login').style.display = name === 'claude' && !claudeReady ? '' : 'none';
 }
 async function loadLlm(fresh) {
   const s = await (fresh ? api('/llm/check', {}) : api('/llm'));
   setDot('llm-dot', s.ready ? 'ok' : 'warn'); $('llm-info').textContent = s.message;
+  // 没指定用谁时，后台可能自动认出 Claude
+  claudeReady = s.provider === 'claude'; if (claudeReady) $('cfg-provider').value = 'claude';
+  showProvider();
   return s;
 }
 // 换平台时清掉上一个平台的模型名
 $('cfg-provider').onchange = () => { $('cfg-model').value = ''; showProvider(); };
+// 登录在 Claude 自己的窗口和浏览器里完成，这里只等结果
+$('btn-llm-login').onclick = () => busy($('btn-llm-login'), '等待登录…', async () => {
+  await api('/config', { apiProvider: 'claude', apiModel: $('cfg-model').value.trim() });
+  await api('/llm/login', {});
+  toast('已打开 Claude 登录窗口，请在浏览器里登录。');
+  for (let i = 0; i < 60 && $('cfg-provider').value === 'claude'; i++) {
+    await new Promise((r) => setTimeout(r, 4000));
+    if ((await loadLlm(true)).ready) { toast('Claude 已登录'); return; }
+  }
+  toast('还没有检测到登录。登录好后点「重新检测」。', { err: true });
+});
 $('btn-llm-check').onclick = () => busy($('btn-llm-check'), '检测中…', () => loadLlm(true));
 $('btn-save').onclick = () => busy($('btn-save'), '保存中…', async () => {
   await api('/config', { root: $('cfg-root').value.trim(), apiProvider: $('cfg-provider').value, apiModel: $('cfg-model').value.trim(), apiKey: $('cfg-key').value.trim() });

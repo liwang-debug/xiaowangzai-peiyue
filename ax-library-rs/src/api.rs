@@ -212,6 +212,7 @@ impl App {
                 crate::llm::submit(self.store.clone(), messages.clone(), body["temperature"].as_f64().unwrap_or(0.3))
             }
             "/llm/result" => crate::llm::result(body["id"].as_str().unwrap_or("")),
+            "/llm/login" => crate::llm::sign_in_claude(),
             "/llm/check" => Ok(self.store.llm_status(true)),
             "/script" => crate::script::read(body["path"].as_str().unwrap_or("")),
             "/speech" => crate::speech::read(body["project"].as_str().unwrap_or(""), body["sequence"].as_str().unwrap_or("")),
