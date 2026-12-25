@@ -4,10 +4,10 @@
 const { splitPieces, mixInstruction } = require('./score.js');
 const { numbered, parsePlan } = require('./analyze.js');
 const Skill = require('./musicSkill.js');
-const { UPM_RULES, UPM_SHAPE, upmPlan } = require('./upm.js');
+const { upmRules, UPM_SHAPE, upmPlan } = require('./upm.js');
 const { placeCues, scriptRows, stamp } = require('./tree.js');
 
-const RULES = [
+const rules = (...texts) => [
   '你是短剧配乐导演，现在给 Suno 写提示词。配乐方案已经定好，你按下面的方法把每一首写成可以直接复制的英文提示词。',
   '先在心里弄清每一首：它推动观众从什么感受走到什么感受、观众此刻知道什么还不知道什么、人物表面行为和真实意图差在哪、哪件事让音乐进入、变化、退出。再把这些判断翻译成音乐语言，不要把剧情原文、人物名、台词抄进提示词。',
   ...Skill.WRITE,
@@ -28,7 +28,7 @@ const RULES = [
   '写法范例。是起点不是模板：按本集剧情改写，不照搬人物、道具、BPM 和配器：',
   ...[...Skill.RECIPES, Skill.VOICE_RECIPE].map(([use, prompt]) => `【${use}】${prompt}`),
   '写完逐首对照剧情检查：情绪、强度、发展、结尾是否一致，去掉没有依据的乐器和走向。',
-  ...UPM_RULES,
+  ...upmRules(...texts),
   '只输出一个 JSON 对象，不要其他文字：',
   '{"identity":"English, one sentence: the shared palette and motif","pieces":[{"piece":1,"use":"中文 40 字以内：这首用在哪段戏、起什么作用","prompt":"English prompt",' + UPM_SHAPE + '}]}',
 ].join('\n');
@@ -58,7 +58,7 @@ function sunoMessages({ duration, name, brief, synopsis, list, marks, cut }) {
     `每首包含的剧情点：\n${parts.join('\n')}`,
     synopsis?.trim() ? `剧本（行号| 内容）：\n${numbered(synopsis)}` : '',
   ].filter(Boolean).join('\n\n');
-  return [{ role: 'system', content: RULES }, { role: 'user', content: user }];
+  return [{ role: 'system', content: rules(name, brief, synopsis) }, { role: 'user', content: user }];
 }
 
 // 不合格的原因；合格返回空
@@ -103,7 +103,7 @@ async function writeSunoPrompts({ ask, duration, name, brief, cues, marks, synop
 async function writeUpmPlans({ ask, duration, name, brief, cues, marks, synopsis, pieces, cut }) {
   const list = pieces.map((piece) => ({ start: piece.start, end: piece.end, cues: cues.filter((cue) => cue.time >= piece.start && cue.time < piece.end) }));
   const user = sunoMessages({ duration, name, brief, synopsis, list, marks, cut })[1];
-  const system = { role: 'system', content: ['你是短剧配乐导演。配乐已经分好段，按剧情给每一段写找歌方案。', ...UPM_RULES, '只输出一个 JSON 对象，不要其他文字：', '{"pieces":[{"piece":1,' + UPM_SHAPE + '}]}'].join('\n') };
+  const system = { role: 'system', content: ['你是短剧配乐导演。配乐已经分好段，按剧情给每一段写找歌方案。', ...upmRules(name, brief, synopsis), '只输出一个 JSON 对象，不要其他文字：', '{"pieces":[{"piece":1,' + UPM_SHAPE + '}]}'].join('\n') };
   let made = [];
   try { made = parsePlan(await ask([system, user], 0.4)).pieces; } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
   const plans = list.map((piece, i) => upmPlan((Array.isArray(made) ? made : []).find((item) => Number(item?.piece) === i + 1)?.upm, piece));

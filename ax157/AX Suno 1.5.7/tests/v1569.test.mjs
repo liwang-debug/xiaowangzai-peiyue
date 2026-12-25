@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import upm from '../lib/upm.js';
 import suno from '../lib/sunoPrompt.js';
 import tree from '../lib/tree.js';
-const raw={label:'嘲讽',in:7.7,out:'00:27.1',flow:'反派得意、压迫',style:'低音合成脉冲',handoff:'提示音后进',search:'menacing villain underscore with low synth pulse',keywords:['villain tension','Dark Pulse','dark pulse','一个中文','one two three four'],bpm:[80,100],mood:'Dark / Tense'};
+const raw={label:'嘲讽',in:7.7,out:'00:27.1',flow:'反派得意、压迫',style:'低音合成脉冲',handoff:'提示音后进',search:'menacing villain underscore with low synth pulse',keywords:['villain tension','Dark Pulse','dark pulse','一个中文','one two three four','dramatic','no vocals'],bpm:[80,100],mood:'Dark / Tense'};
 test('UPM 链接：关键词带纯音乐和 BPM，整句走自然语言搜索',()=>{
   const k=new URL(upm.upmUrl('dark pulse',{instrumental:true,bpm:[80,100]})).searchParams;
   assert.deepEqual([k.get('searchType'),k.get('includedVersionTypes'),k.get('bpm')],['keyword','10687','[80 TO 100]']);

@@ -1248,7 +1248,8 @@ function renderPieces() {
   if (three && pieces.length && pieces.length<3) byId('piece-hint').textContent+=' 这是旧方案，重新点「分析本集」可按 3–5 首重分。';
   if (three && pieces.length>=3 && episode?.duration<45) byId('piece-hint').textContent+=' 短段按至少 15 秒生成，自动导入时裁短。';
   showRewrite();
-  byId('upm-plan').style.display = three && pieces.some((piece) => !piece.upm) ? 'flex' : 'none';
+  byId('upm-plan').style.display = three && pieces.length ? 'flex' : 'none';
+  byId('upm-plan').textContent = pieces.every((piece) => piece.upm) ? '重写 UPM 找歌方案（不改提示词）' : '写 UPM 找歌方案（不改提示词）';
   for (const n of PIECES) {
     const piece = pieces[n - 1];
     byId(`piece-field-${n}`).style.display = piece ? 'block' : 'none';
@@ -2920,7 +2921,8 @@ function drawUpmPlan(box, plan, n, voice) {
   const go = (text, look) => () => { openUpm(text, look).catch((error) => notice(friendly(error), true)); };
   const name = `UPM 方案 · M${n}${plan.label ? ` ${plan.label}` : ''}`;
   const lines = [['入出', `${stamp(plan.in)} → ${stamp(plan.out)}`], ['走向', plan.flow], ['风格', plan.style], ['交接', plan.handoff],
-    ['筛选', [voice ? '可带无词吟唱' : 'Instrumental', plan.bpm ? `${plan.bpm[0]}–${plan.bpm[1]} BPM` : '', plan.mood].filter(Boolean).join(' · ')]].filter(([, text]) => text);
+    ['筛选', [voice ? '可带无词吟唱' : 'Instrumental', plan.bpm ? `${plan.bpm[0]}–${plan.bpm[1]} BPM` : '', plan.mood].filter(Boolean).join(' · ')],
+    ['排除', (plan.avoid ?? []).join('、')], ['试听', plan.listen]].filter(([, text]) => text);
   const head = part('div', 'upm-head');
   head.append(part('span', 'upm-name', name), copyButton('复制整张', 'take-use', [name, ...lines.map(([label, text]) => `${label}：${text}`),
     plan.search && `整句：${plan.search}`, plan.keywords.length && `关键词：\n${plan.keywords.join('\n')}`].filter(Boolean).join('\n'), '整张方案'));
