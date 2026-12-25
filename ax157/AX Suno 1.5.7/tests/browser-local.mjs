@@ -12,6 +12,8 @@ function part(a,b) {
 }
 const html = readFileSync('app.html','utf8') + '<script>' + [
   "const byId=id=>document.getElementById(id), textOf=id=>byId(id).value ?? '', on=(id,fn)=>byId(id).onclick=fn, clock=String, notice=()=>{}, useSeason=()=>false, chosen=()=>undefined, backend={online:false};",
+  part('function asButton(','// ---------- 滚动') .split('\nlet ')[0].split('\nconst ')[0],
+  part('function part(tag','// 文字框跟着'),
   part('const placeText =','const readBackendUrl'),
   part('function syncLocalButtons()', '// 递归扫描'),
   part('function renderSegments()', 'async function libraryTracksForFilter'),
@@ -23,7 +25,7 @@ const html = readFileSync('app.html','utf8') + '<script>' + [
   const button=byId('local-place'), track=byId('local-track');
   track.add(new Option('A1','0'));track.add(new Option('A2','1'));track.value='0';
   const match={stem:'test',seconds:0,labels:[],reasons:[],score:8};
-  clearLocalMatches(); check(button.disabled,'初始禁用');
+  clearLocalMatches(); check(button.disabled,'初始禁用');let hits=0;const probe=()=>hits++;button.addEventListener('click',probe);button.click();check(!hits,'停用时点不动');turnOff(button,false);button.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));check(hits===1,'回车能按');button.removeEventListener('click',probe);clearLocalMatches();
   localMatches=[match]; renderMatches();check(!button.disabled,'匹配启用');
   button.click();check(localConfirm,'第一次确认');
   track.value='1';track.dispatchEvent(new Event('change'));check(!localConfirm,'换轨撤销');

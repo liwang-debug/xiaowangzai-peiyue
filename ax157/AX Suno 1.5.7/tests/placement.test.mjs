@@ -95,12 +95,13 @@ async function workflow(server, tracks) {
   const {ppro,clips,writes}=fixture();
   const nodes={}, handlers={};
   const node=()=>({style:{},addEventListener(){},appendChild(){}});
+  const turnOff=(n,off)=>{n.disabled=!!off;};
   const byId=id=>nodes[id]??=node();
   byId('local-source').value='script';
   byId('local-track').value='0';
   byId('local-script').value='00:00 温暖\n00:08 留白\n00:13 反击英雄\n00:37 悲伤';
   const ctx={...local, ...premiere, ppro, byId, textOf:id=>byId(id).value ?? '', document:{createElement:node}, setTimeout,clearTimeout,
-    on:(id,fn)=>{handlers[id]=fn;}, currentEpisode:()=>premiere.readSequence(ppro),
+    on:(id,fn)=>{handlers[id]=fn;}, turnOff, part:node, currentEpisode:()=>premiere.readSequence(ppro),
     showLlm:async()=>null, store:{get:async()=>null}, notice(){}, clock:String, trackLabels:new Map(),
     backend:{online:Boolean(server),tracks:tracks.length}, backendDuration:0, libraryServer:server,
     showTracks:async()=>{}, checkBackend:async()=>ctx.backend, initial:tracks,
@@ -256,4 +257,12 @@ test('同一音源不同起点分别定位裁短',async()=>{
   const result=await premiere.placeSegments(ppro,0,[{path:'a.wav',seconds:0},{path:'a.wav',seconds:10}]);
   assert.equal(result.placed,2);
   assert.deepEqual(clips.map(c=>c.end),[10,30]);
+});
+
+test('按钮都是自绘的：PR 会把自带 button 画成灰胶囊',()=>{
+  const read=n=>readFileSync(new URL('../'+n,import.meta.url),'utf8');
+  assert.ok(!/<button/.test(read('app.html')));
+  assert.ok(!/createElement\('button'\)|\.disabled = [^!]/.test(read('panel.js')));
+  assert.ok(!/(^|[ ,])button[.:, {]/m.test(read('style.css').replace(/\/\*[\s\S]*?\*\//g,'')));
+  for(const m of read('app.html').matchAll(/role="button"[^>]*>/g)) assert.match(m[0],/class="btn/);
 });

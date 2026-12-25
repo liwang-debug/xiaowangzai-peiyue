@@ -26,6 +26,32 @@ const Hot = require('./lib/hot.js');
 const fs = storage.localFileSystem;
 const binary = storage.formats.binary;
 const byId = (id) => document.getElementById(id);
+
+// ---------- 按钮：PR 自带的 button 不接受底色和字体，画出来全是灰胶囊，所以用 div 自己画 ----------
+function asButton(node) {
+  node.setAttribute('role', 'button');
+  node.setAttribute('tabindex', '0');
+  // 要最先登记：停用时后面登记的点击都收不到
+  node.addEventListener('click', (event) => {
+    if (node.getAttribute('aria-disabled') === 'true') { event.stopImmediatePropagation(); event.preventDefault(); }
+  });
+  return node;
+}
+function turnOff(node, off) {
+  node.disabled = !!off;
+  node.setAttribute('aria-disabled', off ? 'true' : 'false');
+  node.style.opacity = off ? '0.42' : '';
+}
+for (const node of document.querySelectorAll('.btn')) {
+  asButton(node);
+  if (node.getAttribute('aria-disabled') === 'true') turnOff(node, true);
+}
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  if (event.target?.getAttribute?.('role') !== 'button') return;
+  event.preventDefault();
+  event.target.click();
+});
 // Premiere 里空的文字框读出来是 null（浏览器里是空文字），读文字一律走这里
 const textOf = (id) => byId(id).value ?? '';
 const canDragToTimeline = Number.parseInt(host?.version, 10) >= 27;
@@ -51,11 +77,11 @@ function showView(next) {
   if (next !== 'settings') lastView = next;
   for (const name of ['score', 'results', 'batch', 'local', 'settings']) {
     byId('page-' + name).style.display = name === next ? 'block' : 'none';
-    if (name !== 'settings') byId('view-' + name).className = name === next ? 'tab active' : 'tab';
+    if (name !== 'settings') byId('view-' + name).className = name === next ? 'btn tab active' : 'btn tab';
   }
   // 设置页打开时按钮变成「完成」并高亮，再点回到上一个标签页
   byId('view-settings').textContent = next === 'settings' ? '完成' : '设置';
-  byId('view-settings').className = next === 'settings' ? 'quiet active' : 'quiet';
+  byId('view-settings').className = next === 'settings' ? 'btn quiet active' : 'btn quiet';
   byId('season').style.display = ['score', 'local'].includes(next) ? 'block' : 'none';
   byId('workspace').scrollTop = 0;
 }
@@ -374,9 +400,9 @@ function refresh() {
   const ready = (job?.clips ?? []).filter((clip) => clip.completed);
   const picks = partPicks();
   byId('job-status').textContent = job ? `${descriptions[job.status] ?? job.status}${job.message ? ` · ${job.message}` : ''}` : '暂无生成任务';
-  byId('preview').disabled = busy || !ready.length;
+  turnOff(byId('preview'), busy || !ready.length);
   const selected=selectedTakes();
-  byId('import').disabled = busy || !selected.length || !byId('track').value;
+  turnOff(byId('import'), busy || !selected.length || !byId('track').value);
   byId('import').textContent = selected.length ? '按时间顺序导入已选 '+selected.length+' 首' : '请先选好要用的版本';
   byId('part-picks').textContent = picks.length ? picks.map(({part,clip,version})=>{
     const chosen=clip && job.picks?.[part.n]===clip.id;
@@ -707,8 +733,8 @@ function renderSeason() {
   list.style.display = open ? 'flex' : 'none';
   if (!open) return;
   for (const entry of season.episodes) {
-    const button = document.createElement('button');
-    button.className = `episode${entry.stale ? ' stale' : entry.cues ? ' done' : ''}${entry === item ? ' on' : ''}`;
+    const button = part('button', '');
+    button.className = `btn episode${entry.stale ? ' stale' : entry.cues ? ' done' : ''}${entry === item ? ' on' : ''}`;
     button.textContent = `第 ${entry.key} 集${entry.stale ? ' 改过' : entry.cues ? ' ✓' : ''}`;
     button.title = entry.title;
     button.addEventListener('click', () => {
@@ -871,8 +897,10 @@ function treeRows() {
 }
 
 function part(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
+  const press = tag === 'button';
+  const node = document.createElement(press ? 'div' : tag);
+  if (press) asButton(node);
+  if (press || className) node.className = press ? `btn ${className}`.trim() : className;
   if (text !== undefined) node.textContent = text;
   return node;
 }
@@ -887,7 +915,7 @@ function fitText(node, min, max = Infinity) {
   if (fitted.get(node.id) === key) return;
   if (node.id) fitted.set(node.id, key);
   // 40：左右边距加滚动条；多留一行，字体有出入时也不裁字
-  node.style.height = `${Math.min(max, Math.max(min, (textLines(node.value, width - 40, 13) + 1) * 20 + 16))}px`;
+  node.style.height = `${Math.min(max, Math.max(min, (textLines(node.value, width - 40, 13) + 1) * 21 + 22))}px`;
 }
 // Premiere 里的多行输入框不跟着设的高度变，字会被截掉。所以平时用普通文字块显示全文，点一下才换成输入框
 const FULL_TEXT = ['brief', 'cues', 'prompt', 'piece-1', 'piece-2', 'piece-3', 'piece-4', 'piece-5'];
@@ -1063,7 +1091,7 @@ function cuesChanged(message, next = null) {
   renderTree();
   rewriteOf = episode?.id ?? '';
   showRewrite();
-  notice(`${message}改完点剧情点下面那行蓝字，按新的剧情点重写提示词。`);
+  notice(`${message}改完点剧情点下面那行绿字，按新的剧情点重写提示词。`);
 }
 
 on('edit-script', async () => { editingScript = !editingScript; });
@@ -1120,9 +1148,9 @@ function renderPieces() {
   autoPieces();
   byId('whole-field').style.display = three ? 'none' : 'block';
   byId('pieces').style.display = three ? 'block' : 'none';
-  byId('piece-hint').textContent = !pieces.length ? autoError || '还没有分段提示词。先点「分析本集」，或写好剧情点后点它下面那行蓝字。'
+  byId('piece-hint').textContent = !pieces.length ? autoError || '还没有分段提示词。先点「分析本集」，或写好剧情点后点它下面那行绿字。'
     : episode && Math.abs(pieces[pieces.length - 1].end - episode.duration) > 0.5 ? `画面现在到 ${clock(episode.duration)}，这些提示词是按 ${clock(pieces[pieces.length - 1].end)} 写的。请重新点「分析本集」。`
-    : pieces.some((piece) => !piece.use) ? `这一集分成 ${pieces.length} 首。现在是按剧情点直接拼的草稿，点上面剧情点下面的蓝字可写成完整的提示词。`
+    : pieces.some((piece) => !piece.use) ? `这一集分成 ${pieces.length} 首。现在是按剧情点直接拼的草稿，点上面剧情点下面的绿字可写成完整的提示词。`
       : `这一集分成 ${pieces.length} 首，提示词已写好。可以直接改，也可以每首单独生成。`;
   if (three && pieces.length && pieces.length<3) byId('piece-hint').textContent+=' 这是旧方案，重新点「分析本集」可按 3–5 首重分。';
   if (three && pieces.length>=3 && episode?.duration<45) byId('piece-hint').textContent+=' 短段按至少 15 秒生成，自动导入时裁短。';
@@ -1135,7 +1163,7 @@ function renderPieces() {
     byId(`piece-use-${n}`).textContent = piece.use ? `用途：${piece.use}` : '';
     if (textOf(`piece-${n}`) !== piece.prompt) byId(`piece-${n}`).value = piece.prompt;
     const making = partMaking(n) && job.sequence === episode?.id;
-    byId(`generate-${n}`).disabled = busy || making;
+    turnOff(byId(`generate-${n}`), busy || making);
     if (single?.n !== n) byId(`generate-${n}`).textContent = making ? `第 ${n} 首正在生成…` : singleLabel(n);
   }
   byId('generate').style.display = three && !pieces.length ? 'none' : 'block';
@@ -1708,7 +1736,7 @@ function offerPreviewRetry(clip, at, end) {
   byId('preview-retry').style.display = 'block';
   byId('retry-title').textContent = '暂时无法播放';
   byId('retry-info').textContent = '重新连接将检查后台登录并重试当前歌曲。';
-  byId('retry-check').disabled = false;
+  turnOff(byId('retry-check'), false);
   byId('retry-check').textContent = '重新连接';
   byId('retry-play').style.display = 'none';
 }
@@ -1724,13 +1752,13 @@ async function retryPreview(check) {
   if (check) {
     item.busy = true;
     const button = byId('retry-check');
-    button.disabled = true;
+    turnOff(button, true);
     button.textContent = '检查中…';
     let b;
     try { b = await libraryServer._get('/bridge', 2500); } catch { b = null; }
     if (!validRetry(item)) return;
     item.busy = false;
-    button.disabled = false;
+    turnOff(button, false);
     button.textContent = '重新检查';
     const expired = b?.state === 'running' && b.loggedIn && typeof b.loginLeft === 'number' && b.loginLeft <= 0;
     if (expired || !b) {
@@ -1870,8 +1898,8 @@ async function toPlayhead(path, duration, title) {
 }
 async function playheadClick(button, work) {
   if (busy || button.disabled) { notice('正在处理上一个操作，请稍后再试。'); return; }
-  button.disabled = true;
-  try { await work(); } catch (error) { notice(friendly(error), true); } finally { button.disabled = false; }
+  turnOff(button, true);
+  try { await work(); } catch (error) { notice(friendly(error), true); } finally { turnOff(button, false); }
 }
 function playheadButton(clip) {
   const node = part('button', 'take-head-place', '');
@@ -1938,7 +1966,7 @@ function drawTake(box, clip, title, picked) {
   const time = part('span', 'take-time');
   const action=status?.phase==='pending' ? '导入中…' : status?.phase==='error' ? '重试导入' : status?.phase==='done' ? '已导入 · 定位' : '导入时间线';
   const use = part('button','take-use',result ? action : selected ? '已选 · 查看候选' : '用这版');
-  use.disabled=status?.phase==='pending';
+  turnOff(use, status?.phase==='pending');
   play.addEventListener('click', () => toggleTake(clip));
   if(result) use.addEventListener('click', () => useAndPlace(clip));
   else use.addEventListener('click',()=>{
@@ -1951,7 +1979,7 @@ function drawTake(box, clip, title, picked) {
   if (clip.completed) head.append(use);
   if (result && (picked || selected || clip.completed)) {
     const download = part('button', 'take-use', downloads.has(clip.id) ? '下载中…' : '下载');
-    download.disabled = downloads.has(clip.id);
+    turnOff(download, downloads.has(clip.id));
     download.addEventListener('click', async () => {
       try {
         const file = await finalAudio(clip.id);
@@ -2659,8 +2687,8 @@ function renderPresetSongs() {
 function showPreset() {
   const note = songNotes.get(byId('preset-song').value);
   byId('preset-text').textContent = note?.prompt || '在「歌曲库」勾选喜欢的歌，会自动分好类型，把它的风格描述存到这里。';
-  byId('preset-use').disabled = !note?.prompt;
-  byId('preset-drop').disabled = !note?.prompt;
+  turnOff(byId('preset-use'), !note?.prompt);
+  turnOff(byId('preset-drop'), !note?.prompt);
 }
 
 byId('preset-type').addEventListener('change', renderPresetSongs);
@@ -2979,8 +3007,7 @@ function renderSongs() {
     info.appendChild(item.tagLine);
     renderSongTags(item);
     const play = songListenButton(list,item,'quiet');
-    const dl = document.createElement('button');
-    dl.className = 'quiet download';
+    const dl = part('button', 'quiet download');
     const ready = item.local && isFormat(item.local, downloadFormat());
     dl.textContent = ready ? '导入素材箱' : `下载 ${downloadFormat().toUpperCase()}`;
     dl.title = ready ? '导入「04 音乐 / 当前序列名」' : '保存到所选文件夹';
@@ -3003,8 +3030,7 @@ function renderSongs() {
       title.appendChild(hint);
     }
     if (item.local && !canDragToTimeline) {
-      const put = document.createElement('button');
-      put.className = 'quiet download'; put.textContent = '放到播放头';
+      const put = part('button', 'quiet download'); put.textContent = '放到播放头';
       put.addEventListener('click', () => playheadClick(put, () => toPlayhead(item.local, item.duration, item.title)));
       row.appendChild(put);
     }
@@ -3272,7 +3298,7 @@ function showBatch(current) {
   byId('batch-status').textContent = `${head}：${s.done + s.skipped + s.failed + s.needsCredit}/${s.total}（下载 ${s.done}，已存在 ${s.skipped}，失败 ${s.failed}${s.needsCredit ? `，需网页下载 ${s.needsCredit}` : ''}）`;
   byId('batch-list').textContent = current.items.map((item) => `${marks[item.state] ?? item.state} ${item.title}${item.message && item.state !== 'needs_credit' ? ` — ${item.message}` : ''}`).join('\n');
   byId('batch-cancel').style.display = s.status === 'working' ? 'block' : 'none';
-  byId('batch-start').disabled = s.status === 'working';
+  turnOff(byId('batch-start'), s.status === 'working');
 }
 
 on('batch-folder', async () => {
@@ -3614,9 +3640,9 @@ function renderLibrary() {
 // 后台在线时曲目在后台库里，按钮不能只看本机索引
 function syncLocalButtons() {
   const total = backend.online ? backend.tracks : library.tracks.length;
-  byId('local-tag').disabled = !total;
-  byId('local-match').disabled = !total;
-  byId('local-place').disabled = !localMatches.length;
+  turnOff(byId('local-tag'), !total);
+  turnOff(byId('local-match'), !total);
+  turnOff(byId('local-place'), !localMatches.length);
 }
 
 // 递归扫描：只读目录名和文件名，不改动任何文件
@@ -3820,8 +3846,8 @@ function renderFilter() {
   const used = [...new Set(localSegments.flatMap((segment) => segment.tags))];
   for (const id of used) {
     const count = filterCounts.get(id) ?? 0;
-    const chip = document.createElement('button');
-    chip.className = `chip${pickedTags.has(id) ? ' on' : ''}${count ? '' : ' none'}`;
+    const chip = part('button', '');
+    chip.className = `btn chip${pickedTags.has(id) ? ' on' : ''}${count ? '' : ' none'}`;
     chip.textContent = `${moodLabel(id)} · ${count} 首`;
     chip.title = count ? '点一下切换：亮着的标签才参与匹配' : '曲库里没有这类歌，这段建议用 Suno 现生成';
     chip.addEventListener('click', () => {
@@ -4011,8 +4037,7 @@ function renderMatches() {
     ].filter(Boolean).join(' · ');
     info.appendChild(title);
     info.appendChild(meta);
-    const edit = document.createElement('button');
-    edit.className = 'quiet';
+    const edit = part('button', 'quiet');
     edit.textContent = '改标签';
     edit.addEventListener('click', () => {
       if (busy || !localMatches.includes(match)) return;
@@ -4021,8 +4046,7 @@ function renderMatches() {
       byId('local-tags-value').value = (match.tags ?? []).join(', ');
       byId('local-edit-hint').textContent = `可用标签：${MOODS.map((mood) => mood.id).join(' / ')}`;
     });
-    const swap = document.createElement('button');
-    swap.className = 'quiet download';
+    const swap = part('button', 'quiet download');
     swap.textContent = '换一首';
     swap.addEventListener('click', async () => {
       if (busy || !localMatches.includes(match)) return;
