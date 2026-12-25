@@ -9,10 +9,36 @@ use std::{
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows_core::Interface;
-use wry::WebViewExtWindows;
+use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 const LIMIT: usize = 10;
 // 预载的网页同时最多开几个（正在听的另算）
 const PAGES: usize = 3;
+// 每个网页都是完整的 Suno 页面，很吃处理器和内存。配置低的电脑少开几个，把资源留给 PR
+fn page_cap(cores: usize, memory_gb: u64) -> usize {
+    if cores <= 8 || memory_gb <= 16 { 1 } else if cores <= 16 || memory_gb <= 32 { 2 } else { PAGES }
+}
+fn pages_allowed() -> usize {
+    #[cfg(test)]
+    return PAGES;
+    #[cfg(not(test))]
+    {
+        static CAP: OnceLock<usize> = OnceLock::new();
+        *CAP.get_or_init(|| {
+            // 测试时指定档位
+            if let Some(n) = std::env::var("AX_PLAYER_PAGES").ok().and_then(|n| n.parse::<usize>().ok()) { return n.clamp(1, PAGES); }
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            // 系统会留一部分内存，16 GB 的机器读出来是 15.x，四舍五入
+            let gb = if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { (m.ullTotalPhys + (1 << 29)) >> 30 } else { 0 };
+            page_cap(std::thread::available_parallelism().map_or(1, |n| n.get()), gb)
+        })
+    }
+}
+// 前两项是 wry 的默认参数。这些网页从不显示，不占显卡，把显存留给 PR
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-gpu";
+// 空着的网页组件留一个备用（重建有时会卡），多出来的过一会儿就关掉还内存
+const SPARE: Duration = Duration::from_secs(45);
 // 波形的格数，和面板的 BARS 一致
 const BARS: usize = 200;
 // 起播看「多久没有进展」，不看总时间：慢电脑只要网页还在往前走就继续等，总上限兜底。
@@ -468,6 +494,7 @@ struct Page {
     tag: Tag,
     view: wry::WebView,
     muted: bool,
+    free: Option<Instant>,
 }
 impl Page {
     fn seq(&self) -> u64 { self.tag.seq.get() }
@@ -477,14 +504,44 @@ impl Page {
         self.tag.id.borrow_mut().clear();
         if !self.muted && mute(&self.view, true).is_err() { return false; }
         self.muted = true;
+        self.free = Some(Instant::now());
+        memory(&self.view, true);
         self.view.load_url("about:blank").is_ok()
     }
     fn assign(&mut self, seq: u64, id: &str) -> bool {
         *self.tag.id.borrow_mut() = id.into();
         self.tag.seq.set(seq);
+        self.free = None;
+        memory(&self.view, false);
         host(seq, "connect", false);
         self.view.load_url(&format!("https://suno.com/song/{id}")).is_ok()
     }
+}
+// 空着时让系统收回内存，用之前再恢复。老版本组件没有这个接口，忽略
+fn memory(view: &wry::WebView, low: bool) {
+    let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+    unsafe {
+        let _ = view.controller().CoreWebView2().and_then(|v| v.cast::<ICoreWebView2_19>()).and_then(|v| v.SetMemoryUsageTargetLevel(level));
+    }
+}
+// 播放器网页从不显示，封面图和字体不用下载解码。拦不住也不影响播放
+fn skip_pictures(view: &wry::WebView) -> windows_core::Result<()> {
+    use webview2_com::WebResourceRequestedEventHandler;
+    unsafe {
+        let engine = view.controller().CoreWebView2()?;
+        let environment = engine.cast::<ICoreWebView2_2>()?.Environment()?;
+        for kind in [COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT] {
+            engine.AddWebResourceRequestedFilter(windows_core::w!("*"), kind)?;
+        }
+        let mut token = Default::default();
+        engine.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            if let Some(a) = args {
+                a.SetResponse(&environment.CreateWebResourceResponse(None, 204, windows_core::w!("No Content"), windows_core::w!(""))?)?;
+            }
+            Ok(())
+        })), &mut token)?;
+    }
+    Ok(())
 }
 // 事件是不是这首歌自己的网页发的。上一首或空白页迟到的事件不算
 fn ours(view: &Option<ICoreWebView2>, tag: &Tag) -> bool {
@@ -662,8 +719,9 @@ fn park(s: &mut State) {
 fn live(s: &State) -> bool {
     s.warm && s.launched && !s.failed
 }
-fn schedule(pool: &mut [State]) {
-    while pool.iter().filter(|s| live(s)).count() > PAGES {
+fn schedule(pool: &mut [State]) { schedule_with(pool, pages_allowed()) }
+fn schedule_with(pool: &mut [State], cap: usize) {
+    while pool.iter().filter(|s| live(s)).count() > cap {
         let Some(s) = pool.iter_mut().filter(|s| live(s)).min_by_key(|s| (!s.scanned(), s.played, s.seen)) else { break };
         park(s);
     }
@@ -674,7 +732,7 @@ fn schedule(pool: &mut [State]) {
         .iter()
         .filter(|s| s.launched && !s.ready && !s.failed)
         .count()
-        >= 2
+        >= cap.min(2)
     {
         return;
     }
@@ -682,7 +740,7 @@ fn schedule(pool: &mut [State]) {
     if !pool.iter().any(waiting) {
         return;
     }
-    if pool.iter().filter(|s| live(s)).count() >= PAGES {
+    if pool.iter().filter(|s| live(s)).count() >= cap {
         // 只有扫完波形的才让位，没扫完的先做完
         let Some(s) = pool.iter_mut().filter(|s| live(s) && s.ready && s.scanned()).min_by_key(|s| (s.played, s.seen)) else { return };
         park(s);
@@ -745,6 +803,8 @@ fn player_window(
                 if login_view.is_none() {
                     *building() = Some((generation, Instant::now()));
                     let made = wry::WebViewBuilder::new_with_web_context(&mut context)
+                        // 同一份网页资料的启动参数必须一致，否则打不开
+                        .with_additional_browser_args(BROWSER_ARGS)
                         .with_navigation_handler(|u| u.starts_with("https://") || u.starts_with("about:"))
                         .with_url("https://suno.com/")
                         .build(w);
@@ -796,9 +856,13 @@ fn player_window(
                 140
             });
         *flow = ControlFlow::WaitUntil(next);
+        let mut spare = pages.iter().filter(|p| p.seq() == 0).count();
         pages.retain_mut(|p| {
             if p.tag.dead.get() { return false; }
-            if p.seq() == 0 { return true; }
+            if p.seq() == 0 {
+                if p.free.is_some_and(|t| t.elapsed() >= SPARE) && spare > 1 { spare -= 1; return false; }
+                return true;
+            }
             let Some(c) = commands.iter().find(|c| c.0 == p.seq()) else { return p.release() };
             if c.4 && !p.muted {
                 if mute(&p.view, true).is_err() { return false; }
@@ -825,6 +889,7 @@ fn player_window(
                 let result = wry::WebViewBuilder::new_with_web_context(&mut context)
                     // 播放器用自己的缓存目录（和后台界面、浏览器登录分开），重连时不用整页重新下载
                     .with_autoplay(true)
+                    .with_additional_browser_args(BROWSER_ARGS)
                     .with_navigation_handler(move |u| {
                         let ok = allowed(&u, &guard.id.borrow());
                         if !ok { host(guard.seq.get(), "redirect", true); }
@@ -843,7 +908,8 @@ fn player_window(
                 match result {
                     // 先静音、挂好连接监听，再打开网页
                     Ok(view) if mute(&view, true).is_ok() && listen(&view, &tag).is_ok() => {
-                        let mut page = Page { slot, tag, view, muted: true };
+                        let _ = skip_pictures(&view);
+                        let mut page = Page { slot, tag, view, muted: true, free: None };
                         if page.assign(seq, &id) { pages.push(page); } else { host(seq, "webview", true); }
                     }
                     _ => host(seq, "webview", true),
@@ -881,6 +947,20 @@ fn player_window(
 mod tests {
     use super::*;
     pub static HANG_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[test]
+    fn weak_machines_open_fewer_pages() {
+        assert_eq!([(4, 8), (8, 32), (28, 16), (12, 32), (28, 64)].map(|(c, m)| page_cap(c, m)), [1, 1, 1, 2, 3]);
+        let mut pool = vec![];
+        for id in ["A", "B", "C"] { handle(&mut pool, "warm", &json!({"id":id})).unwrap().ok().unwrap(); }
+        for _ in 0..3 { schedule_with(&mut pool, 1); }
+        assert_eq!(pool.iter().filter(|s| s.launched).count(), 1);
+        // 扫完的让位，下一首接着来
+        let s = pool.iter_mut().find(|s| s.launched).unwrap();
+        (s.ready, s.finished) = (true, true);
+        schedule_with(&mut pool, 1);
+        assert_eq!(pool.iter().filter(|s| s.launched).count(), 1);
+        assert_eq!(pool.iter().filter(|s| s.parked).count(), 1);
+    }
     #[test]
     fn restart_keeps_what_is_playing() {
         let mut pool = active();
