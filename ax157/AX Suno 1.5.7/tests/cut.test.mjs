@@ -61,16 +61,17 @@ test('提示词检查', () => {
   for (const bad of ['short', `${good}中文`, `${good} part 2 of 3`, good.replace('Instrumental', 'A'), good.repeat(9)]) assert.notEqual(suno.flaw(bad), '');
 });
 
-test('提示词剔除对白避让、滤波扫频，保留自然弱奏及配器',async()=>{
- for(const phrase of ['Leave room for dialogue.','Thin out under the voices.','Duck the music.','Low-pass filter sweep.','Muffled texture.','Roll off the highs.','Darken the top end.'])assert.match(suno.flaw(good+phrase),/混音/);
+test('提示词剔除压音量和滤波扫频，按 skill 可以给对白留空间',async()=>{
+ for(const phrase of ['Lower the volume.','Sidechain pumping.','Duck the music.','Low-pass filter sweep.','Muffled texture.','Roll off the highs.','Darken the top end.'])assert.match(suno.flaw(good+phrase),/混音/);
+ assert.equal(suno.flaw(good+' Clear dialogue space.'),'');
  assert.equal(suno.flaw(good+' Sweeping low strings, muted trumpet and soft piano.'),'');
  let count=0;
- const result=await suno.writeSunoPrompts({ask:async()=>JSON.stringify({pieces:[{piece:1,prompt:good+(++count===1?' Leave space for dialogue.':'')}]}),duration:40,brief:'test',cues:[{time:0,text:'a'}],marks:{},whole:true});
+ const result=await suno.writeSunoPrompts({ask:async()=>JSON.stringify({pieces:[{piece:1,prompt:good+(++count===1?' Low-pass filter sweep.':'')}]}),duration:40,brief:'test',cues:[{time:0,text:'a'}],marks:{},whole:true});
  assert.equal(count,2);assert.equal(result[0].prompt,good.trim());
 });
 test('整集、分段、备用草稿都保留清晰音色要求',async()=>{
  const score=(await import('../lib/score.js')).default;
  const music='Piano motif. Leave room for dialogue. Low pass filter sweep.';
  const list=[score.makePrompt(40,'Piano.',music),score.compilePlan(40,{style:music,cues:[{time:0,kind:'build',music}]}).prompt,score.piecePrompts(40,'风格：'+music,[{time:0,text:'a — '+music}],{})[0].prompt];
- for(const p of list){assert.match(p,/natural highs/);assert.match(p,/Piano/);assert.doesNotMatch(p,/dialogue|low pass/i);}
+ for(const p of list){assert.match(p,/natural highs/);assert.match(p,/Piano/);assert.match(p,/room for dialogue/);assert.doesNotMatch(p,/low pass/i);}
 });

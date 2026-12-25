@@ -4,12 +4,12 @@ function clock(seconds) {
   return `${String(Math.floor(whole / 60)).padStart(2, '0')}:${String(whole % 60).padStart(2, '0')}`;
 }
 
-// 对白只用于理解剧情。仅检查自动生成的文字，不碰用户直接编辑的最终提示词。
+// 会让音乐变闷、忽大忽小的混音写法（给对白留空间按 skill 可以写）。仅检查自动生成的文字，不碰用户直接编辑的最终提示词。
 const clearTone = 'Keep the full instrumental spectrum clear and consistent, with natural highs and distinct attacks. Shape transitions through harmony, rhythm and orchestration.';
 function mixInstruction(text) {
-  return /\b(?:dialog(?:ue)?s?|voice[- ]?overs?|spoken (?:lines?|dialogue|words)|narration|ducking|side[- ]?chain(?:ed|ing)?|duck (?:the )?(?:music|score|volume)|(?:under|beneath|behind|for|around|during) (?:the |their )?(?:voices?|speech|breathing)|(?:lower|reduce|dip|drop) (?:the )?volume)\b/i.test(text) ||
+  return /\b(?:ducking|side[- ]?chain(?:ed|ing)?|duck (?:the )?(?:music|score|volume)|(?:lower|reduce|dip|drop) (?:the )?volume)\b/i.test(text) ||
     /\b(?:muffl\w*|low[- ]?pass\w*|LPF|band[- ]?pass\w*|underwater|filter(?:ed|ing)? (?:sweeps?|effects?|automation)|sweep\w* (?:the |a )?filter|(?:roll\w* off|dampen|dull|darken|attenuate|cut) (?:the )?(?:highs?|treble|top end|high frequencies)|(?:highs?|treble|top end|high frequencies) (?:roll\w* off|fade|darken|cut|drop))\b/i.test(text) ||
-    /(?:对白|台词|旁白).{0,12}(?:压低|让位|留白|留出|留空|空间|减薄|降低|避让)|(?:避让|让位给|压低.{0,8}给)(?:对白|台词|旁白)|扫频|低通|发闷|高频.{0,4}(?:变暗|衰减|消失)/.test(text);
+    /压低音量|侧链|扫频|低通|发闷|高频.{0,4}(?:变暗|衰减|消失)/.test(text);
 }
 function cleanMusic(text) {
   return String(text || '').split('\n').map(line=>{

@@ -10,7 +10,7 @@ const RULES = [
   '你是短剧配乐导演，现在给 Suno 写提示词。配乐方案已经定好，你按下面的方法把每一首写成可以直接复制的英文提示词。',
   '先在心里弄清每一首：它推动观众从什么感受走到什么感受、观众此刻知道什么还不知道什么、人物表面行为和真实意图差在哪、哪件事让音乐进入、变化、退出。再把这些判断翻译成音乐语言，不要把剧情原文、人物名、台词抄进提示词。',
   ...Skill.WRITE,
-  '- 用正面英文描述清楚的起音、自然的高频和完整频段。对白仅用来理解剧情，不做混音：需要空间时写更疏的节奏、更窄的音区或短空白，不写为对白、台词让位、减薄、降音量、侧链、扫频、低通、发闷或高频变暗，否定句里也不提。',
+  '- 用正面英文描述清楚的起音、自然的高频和完整频段。给对白留空间时写 clear dialogue space、更疏的节奏或更窄的音区；不写降音量、侧链、扫频、低通、发闷或高频变暗，否定句里也不提。',
   ...Skill.TASTE,
   ...Skill.JUDGE.slice(2),
   '硬规则：',
@@ -20,11 +20,12 @@ const RULES = [
   '- 高潮按揭示的时刻发生，不提前泄露；局部胜利不写成全剧胜利；让音乐停下来更有力时就写留白。',
   '- 给了剪辑节奏就参考：镜头密，脉冲更紧、织体更短促；镜头长，留气口、少推动。跟的是整段的快慢，不要逐个镜头卡点。',
   '- 不提任何艺人、作曲家、影视作品或歌曲名，不要求模仿。',
-  '- 默认写明 instrumental，没有人声和歌词。',
+  '- 默认写明 instrumental，没有歌词。',
+  ...Skill.VOICE,
   '- 不是最后一首：结尾悬着或留一条好剪的尾音；最后一首：按本集结尾的状态收，结尾是悬念就不要给完满的解决。',
   '- 每首 500–1100 个英文字符，只用英文。',
   '写法范例。是起点不是模板：按本集剧情改写，不照搬人物、道具、BPM 和配器：',
-  ...Skill.RECIPES.map(([use, prompt]) => `【${use}】${prompt}`),
+  ...[...Skill.RECIPES, Skill.VOICE_RECIPE].map(([use, prompt]) => `【${use}】${prompt}`),
   '写完逐首对照剧情检查：情绪、强度、发展、结尾是否一致，去掉没有依据的乐器和走向。',
   '只输出一个 JSON 对象，不要其他文字：',
   '{"identity":"English, one sentence: the shared palette and motif","pieces":[{"piece":1,"use":"中文 40 字以内：这首用在哪段戏、起什么作用","prompt":"English prompt"}]}',
@@ -55,7 +56,7 @@ function sunoMessages({ duration, name, brief, synopsis, list, marks, cut }) {
     `每首包含的剧情点：\n${parts.join('\n')}`,
     synopsis?.trim() ? `剧本（行号| 内容）：\n${numbered(synopsis)}` : '',
   ].filter(Boolean).join('\n\n');
-  return [{ role: 'system', content: Skill.asksVoice(brief) ? [RULES, ...Skill.VOICE, `【${Skill.VOICE_RECIPE[0]}】${Skill.VOICE_RECIPE[1]}`].join('\n') : RULES }, { role: 'user', content: user }];
+  return [{ role: 'system', content: RULES }, { role: 'user', content: user }];
 }
 
 // 不合格的原因；合格返回空
@@ -66,8 +67,8 @@ function flaw(prompt, brief) {
   if (/[\u3400-\u9fff]/.test(prompt)) return '夹了中文';
   if (/\b\d{1,2}:\d{2}\b/.test(prompt)) return '写了时间码';
   if (/\bpart (?:\d|one|two|three)\b|previous (?:cue|part|track)/i.test(prompt)) return '提到了别的首';
-  if (mixInstruction(prompt)) return '含对白避让或滤波混音要求，请删掉整条要求，只写清晰自然的乐器音色与音乐发展';
-  if (voice && !Skill.asksVoice(brief)) return '写了人声，用户没有要';
+  if (mixInstruction(prompt)) return '含压低音量、侧链或滤波这类混音要求，请删掉整条要求，只写清晰自然的乐器音色与音乐发展';
+  if (voice && Skill.refusesVoice(brief)) return '写了吟唱，用户说了不要';
   if (voice && /\bno vocals?\b|\binstrumental only\b/i.test(prompt)) return '又要吟唱又写 no vocals，自相矛盾';
   if (!voice && !/instrumental/i.test(prompt)) return '没写 instrumental';
   if (Skill.hasFolk(prompt) && !Skill.asksFolk(brief)) return '用了民谣、乡村或原声扫弦，用户不要';
@@ -87,7 +88,7 @@ async function writeSunoPrompts({ ask, duration, name, brief, cues, marks, synop
     const text = (value) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '');
     const pieces = list.map((piece, i) => {
       const own = (Array.isArray(made) ? made : []).find((item) => Number(item?.piece) === i + 1);
-      return { start: piece.start, end: piece.end, prompt: text(own?.prompt), use: text(own?.use).slice(0, 80) };
+      return { start: piece.start, end: piece.end, prompt: text(own?.prompt), use: `${Skill.hasVoice(own?.prompt) ? '【含无词吟唱】' : ''}${text(own?.use).slice(0, 80)}` };
     });
     wrong = pieces.map((piece, i) => { const why = flaw(piece.prompt, brief); return why && `第 ${i + 1} 首${why}`; }).filter(Boolean);
     if (!wrong.length) return pieces;
