@@ -266,3 +266,9 @@ test('按钮都是自绘的：PR 会把自带 button 画成灰胶囊',()=>{
   assert.ok(!/(^|[ ,])button[.:, {]/m.test(read('style.css').replace(/\/\*[\s\S]*?\*\//g,'')));
   for(const m of read('app.html').matchAll(/role="button"[^>]*>/g)) assert.match(m[0],/class="btn/);
 });
+
+test('带圆角的规则里没有渐变：PR 的渐变不跟圆角走',()=>{
+  const css=readFileSync(new URL('../style.css',import.meta.url),'utf8');
+  const bad=[...css.matchAll(/[^{}]+\{[^}]*\}/g)].map(m=>m[0]).filter(r=>/gradient\(/.test(r)&&(/border-radius/.test(r)||/\.btn/.test(r)));
+  assert.deepEqual(bad,[]);
+});

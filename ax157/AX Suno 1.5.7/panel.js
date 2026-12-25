@@ -40,7 +40,8 @@ function asButton(node) {
 function turnOff(node, off) {
   node.disabled = !!off;
   node.setAttribute('aria-disabled', off ? 'true' : 'false');
-  node.style.opacity = off ? '0.42' : '';
+  // 用类名换颜色：PR 里透明度不一定生效，停用的按钮看着还像能点
+  if (off) node.classList.add('off'); else node.classList.remove('off');
 }
 for (const node of document.querySelectorAll('.btn')) {
   asButton(node);
@@ -142,13 +143,12 @@ function on(id, callback) {
     if (busy) return;
     busy = true;
     // 处理中：被点的按钮高亮，其它按钮整体变暗，避免以为没点上
-    const before = button.className;
-    button.className = `${before} working`;
+    button.classList.add('working');
     document.body.className = 'busy';
     // 刷新也放进 try：界面哪里出错都不能让按钮从此点不动
     try { refresh(); await callback(); } catch (error) { notice(friendly(error), true); } finally {
       busy = false;
-      if (button.className === `${before} working`) button.className = before;
+      button.classList.remove('working');
       document.body.className = '';
       keepEpisode();
       refresh();

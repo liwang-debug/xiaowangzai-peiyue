@@ -1,6 +1,6 @@
 /* 小旺仔配乐界面：和「小旺仔导出」同一套颜色、卡片和按钮。规则见项目根目录 DESIGN.md。
    PR 自带的 button 不接受底色和字体，所以按钮都是自绘的 div.btn；输入框写成 #axPanel 开头，压过自带样式。
-   按钮不用 <button>，见「按钮」一节。不用 flex gap、伪元素、CSS 变量、inset 简写和 sticky（PR 25.6 的 UXP 不支持）；间距用 margin。 */
+   按钮不用 <button>，见「按钮」一节。带圆角的块不用渐变、图片不靠 border-radius 裁：PR 都会露出直角。不用 flex gap、伪元素、CSS 变量、inset 简写和 sticky（PR 25.6 的 UXP 不支持）；间距用 margin。 */
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; background: #0a0d12; color: #eef2f8; font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 13px; line-height: 1.55; }
@@ -16,7 +16,7 @@ h1, h2, p { margin: 0; }
 .header { flex: none; min-height: 58px; padding: 10px 14px; border-bottom: 1px solid #1c2430; background: linear-gradient(180deg, #151b24 0%, #10151c 100%); }
 .brand { flex: 1; min-width: 0; margin-right: 10px; }
 .brand-row { min-width: 0; }
-.logo { flex: none; width: 40px; height: 40px; line-height: 40px; margin-right: 11px; border-radius: 10px; background: linear-gradient(135deg, #3fd3ae, #2bb3d4); color: #05241d; font-size: 11px; text-align: center; overflow: hidden; }
+.logo { flex: none; width: 40px; height: 40px; line-height: 40px; margin-right: 11px; border-radius: 10px; color: #a7b2c4; font-size: 11px; text-align: center; overflow: hidden; }
 .logo-img { display: block; width: 40px; height: 40px; border-radius: 10px; }
 h1 { font-size: 16px; font-weight: 700; line-height: 1.25; color: #eef2f8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tagline { color: #8491a8; font-size: 11px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -45,9 +45,9 @@ h1 { font-size: 16px; font-weight: 700; line-height: 1.25; color: #eef2f8; white
 #axPanel .btn:active { background-color: #18202a; }
 #axPanel .btn:focus { outline: none; }
 #axPanel .btn:focus-visible { border-color: #3fd3ae; }
-#axPanel .btn.primary { background-color: #35cba6; background-image: linear-gradient(180deg, #54e0bd 0%, #1fbf9c 100%); border-color: #5fe3c3; color: #05241d; font-weight: 700; }
-#axPanel .btn.primary:hover { background-image: linear-gradient(180deg, #66e8c7 0%, #2ccdaa 100%); }
-#axPanel .btn.primary:active { background-image: linear-gradient(180deg, #2fc4a0 0%, #1aa98a 100%); }
+#axPanel .btn.primary { background-color: #35cba6; border-color: #35cba6; color: #05241d; font-weight: 700; }
+#axPanel .btn.primary:hover { background-color: #4fdcb9; border-color: #4fdcb9; }
+#axPanel .btn.primary:active { background-color: #26b08e; border-color: #26b08e; }
 #axPanel .btn.quiet { background-color: #171e29; border-color: #26303e; color: #a7b2c4; }
 #axPanel .btn.quiet:hover { background-color: #1e2632; border-color: rgba(63, 211, 174, .4); color: #eef2f8; }
 #axPanel .btn.quiet.active { background-color: #13302c; border-color: rgba(63, 211, 174, .4); color: #a9ecd6; }
@@ -60,7 +60,7 @@ h1 { font-size: 16px; font-weight: 700; line-height: 1.25; color: #eef2f8; white
 /* 工作区、引导条与卡片 */
 .workspace { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; border-top: 1px solid #1c2430; }
 .page { padding: 12px 14px 18px; }
-.guide { display: flex; align-items: flex-start; margin-bottom: 12px; padding: 13px 14px; border: 1px solid rgba(63, 211, 174, .4); border-radius: 14px; background: linear-gradient(120deg, #12302b, #0e1a1c); }
+.guide { display: flex; align-items: flex-start; margin-bottom: 12px; padding: 13px 14px; border: 1px solid rgba(63, 211, 174, .4); border-radius: 14px; background: #11272a; }
 .guide-body { flex: 1; min-width: 0; }
 .guide h2 { font-size: 16px; line-height: 1.35; }
 .guide p { margin-top: 3px; color: #a7b2c4; font-size: 12px; }
@@ -130,8 +130,10 @@ h2 { font-size: 15px; font-weight: 700; line-height: 1.4; color: #eef2f8; }
 /* 1.5.4 交互细节 */
 .rewrite { cursor: pointer; color: #a9ecd6; }
 /* 处理中：被点的按钮描亮边，其它按钮变暗 */
-body.busy #axPanel .btn { opacity: 0.55; }
-body.busy #axPanel .btn.working { opacity: 1; border-color: #3fd3ae; cursor: wait; }
+body.busy #axPanel .btn { background-color: #151b24; border-color: #1f2834; color: #5f6c82; }
+body.busy #axPanel .btn.working { background-color: #13302c; border-color: #3fd3ae; color: #a9ecd6; cursor: wait; }
+/* 停用。放在各种按钮规则后面，悬停也不变 */
+#axPanel .btn.off, #axPanel .btn.off:hover, #axPanel .btn.primary.off, #axPanel .btn.primary.off:hover { background-color: #151b24; border-color: #1f2834; color: #5f6c82; cursor: default; }
 #axPanel .button-row { display: flex; margin-top: 8px; }
 #axPanel .btn.half { flex: 1 1 0; min-width: 0; margin-right: 8px; }
 #axPanel .btn.half-last { margin-right: 0; }
@@ -150,7 +152,7 @@ body.busy #axPanel .btn.working { opacity: 1; border-color: #3fd3ae; cursor: wai
 .chips { display: flex; flex-wrap: wrap; margin: 4px 0 2px; }
 #axPanel .btn.chip { margin: 0 6px 6px 0; padding: 2px 11px; border-radius: 12px; font-size: 12px; background-color: #171e29; border-color: #26303e; color: #a7b2c4; }
 #axPanel .btn.chip.on { background-color: #13302c; border-color: #3fd3ae; color: #a9ecd6; }
-#axPanel .btn.chip.none { opacity: 0.45; }
+#axPanel .btn.chip.none { color: #5f6c82; border-color: #1c2430; }
 .seg-tags { color: #a9ecd6; }
 
 /* 选集 */
