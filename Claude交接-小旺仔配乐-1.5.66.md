@@ -1,6 +1,12 @@
-# 小旺仔配乐 1.5.65 / 后台 2.6.20 交接
+# 小旺仔配乐 1.5.66 / 后台 2.6.20 交接
 
 2026-12-25。源码唯一基线：根目录 ax157/AX Suno 1.5.7（面板）和 ax-library-rs（后台）。library/rust-src 是后台源码副本，发版时自动核对一致。build-local 只剩历史，不再当源码用。
+
+## 1.5.66 改动（只改面板）
+- 用户用新 skill 替换旧的 SevenLcc 配乐 skill。来源 `D:\李旺\SKILL\AI短剧大师\las-us-vertical-music`，规则集中在 `lib/musicSkill.js`，skill 更新时改这一个文件；`analyze.js`、`sunoPrompt.js`、`score.js` 草稿都从这里取。
+- 保留的旧约定：每集 3–5 首；提示词不写对白避让（用户在 1.5.38 定的），所以范例去掉了 dialogue 字样。
+- 无词吟唱：只有「剧情与音乐方向」里写了吟唱 / 哼唱才放开，此时 `suno.generate` 的 `instrumental` 为 false。真实 Suno 效果没试过。
+- 真实模型试写没跑成：本机 GPT 额度用完，2026-12-27 05:49 恢复。脚本 `build-local/dev-1550/realskill.mjs`。
 
 ## 1.5.65 / 后台 2.6.20 改动（SHELL 仍是 22）
 - `llm.rs` 加 Claude：`claude_exe` 找本机 Claude Code（单独安装、npm、桌面版自带，含商店版包目录），`claude auth status` 判断登录，`/llm/login` 打开官方登录窗口（只认后台页面），`claude -p` 提问（不给工具、不带用户配置、不留会话，默认 sonnet）。后台不读凭证。

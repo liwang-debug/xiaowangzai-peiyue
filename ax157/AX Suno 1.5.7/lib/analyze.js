@@ -4,12 +4,12 @@
 const { compilePlan, clock, beatLimit, keepBeats } = require('./score.js');
 const { MOODS, MOOD_BY_ID } = require('./localLibrary.js');
 const { scriptRows } = require('./tree.js');
+const { FUNCTIONS, TASTE, JUDGE } = require('./musicSkill.js');
 
 const KINDS = ['underlay', 'build', 'accent', 'silence', 'release'];
 const MAX_SRT_CHARS = 14000;
 const MAX_SCRIPT_CHARS = 16000;
-// 分段方法和剧情功能分类来自 SevenLcc 配乐与音效设计 skill v0.2.0
-const FUNCTIONS = '受辱压制、反击打脸、身份实力揭晓、英雄登场救援、反派施压操控、危险逼近、调查揭密、重逢修复、爱意亲密、亲情孩童、失去破裂、喜剧反差、日常陪伴、成长奋斗、计划准备、行动对抗、牺牲抉择、胜利庆祝、敬畏奇观';
+// 分段方法、剧情功能和声音偏好来自用户的配乐 skill
 
 const stamp = (seconds) => { const tenths = Math.round(seconds * 10); return `${clock(tenths / 10)}.${tenths % 10}`; };
 
@@ -101,6 +101,8 @@ function messages({ duration, name, lines, synopsis, cut }) {
     '1. 通读本集，弄清观众从头到尾经历了什么：每一阶段他们从什么感受走到什么感受、还不知道什么。',
     '2. 按观众体验把本集划成几个连续的音乐段落。一段是一整段连续配乐（或明确的留白），不是一个镜头、一句台词或一个动作。',
     '3. 给每段定剧情功能和表达变体，再推导音乐：音色、节奏、动态，以及在哪件事上进入、变化、退出。',
+    ...JUDGE,
+    ...TASTE,
     '所有时间都用「时间线时间」：从序列开头算起的秒数，范围 0 到序列总长，和下面字幕方括号里的时间一致。',
     ...(timeline ? [
       '下面的「真实时间线」是已经剪好的画面，时间以它为准，剧本只负责告诉你发生了什么。先把剧本对到时间线上：素材名里的段号（S01、S02、粗接 等）按剧本先后对应，再参考字幕、标记，以及台词量（英文约每秒 2.5 词）估每段演到剧本哪里。',
@@ -118,7 +120,7 @@ function messages({ duration, name, lines, synopsis, cut }) {
     '  "music":"English, under 200 characters: palette, pulse, dynamics and development of the whole passage","piece":第几首音乐(1–5),"moods":["最贴近的 1–2 个音乐类型 id"],"confidence":"sure|review"}]}',
     `先通读全剧，结合成片时间线、对白和画面确定关键转折。每集至少 3 首，最多 ${Math.max(3, Math.min(5, Math.floor(duration / 15)))} 首。优先按冲突目标、人物关系、情绪方向或场景氛围的转折换曲。剧情平稳时按铺垫、发展、收束的叙事进程安排三首，沿用同一音乐动机，不虚构转折，不机械均分。piece 从 1 开始，沿时间线保持或加 1，每首至少一个剧情点，换首的第一个剧情点写准确起点。${duration>=45?'每首至少 15 秒。':'短集分三首，允许时间线单段短于 15 秒。'}`,
     `moods 只能从这些 id 里选，用来在现成歌曲里找合适的：${MOODS.map((mood) => `${mood.id}=${mood.label}`).join('、')}。`,
-    `剧情功能从这里选，都不合适再自拟：${FUNCTIONS}。`,
+    `剧情功能从这里选，都不合适再自拟：${FUNCTIONS.join('、')}。`,
     `段落要求：整集至少 3 个剧情点，最多 ${beatLimit(duration)} 个，按时间排序，第一段 time 为 0。`,
     '只有观众的认知、局面或情绪大方向变了才换段（来了威胁、答案揭晓、局势反转、做出决定、结尾悬念）。同一场冲突里你来我往、连续几个动作都在一段里；一次重音、短暂停顿写进 change，不另开一段。',
     '全集最重要的反转或兑现必须单独一段。音乐服务观众感受，不是照着人物表面情绪走；不能提前泄露还没揭晓的答案；局部胜利不写成全剧胜利。',

@@ -1,3 +1,4 @@
+const { draftLimits } = require('./musicSkill.js');
 function clock(seconds) {
   const whole = Math.floor(seconds);
   return `${String(Math.floor(whole / 60)).padStart(2, '0')}:${String(whole % 60).padStart(2, '0')}`;
@@ -23,7 +24,7 @@ function makePrompt(duration, brief, cues) {
   if (!direction || !beats) throw new Error('先填写本集剧情、音乐风格和至少一个配乐拐点。');
   const prompt = [
     `Create one continuous original cinematic instrumental underscore for a ${duration.toFixed(1)}-second narrative episode.`,
-    'Use a consistent motif and palette with expressive dynamics. No vocals or lyrics.', clearTone,
+    `Use a consistent motif and palette with expressive dynamics. ${draftLimits(brief)}`, clearTone,
     `Story and musical direction: ${direction}`,
     `Timecoded music cues (relative to picture start; final cut ${clock(duration)}):\n${beats}`,
     'Shape the transitions within the same musical theme. Resolve or fade the ending at the picture cut, without a separate song intro or a long outro.',
@@ -59,7 +60,7 @@ function compilePlan(duration, plan) {
   const lines = plan.cues.map((cue) => `${timing(cue.time)} ${labels[cue.kind]} — ${cleanMusic(cue.music) || 'Develop the motif'}`);
   const prompt = [
     `Create a continuous ${duration.toFixed(1)}-second instrumental film score. ${cleanMusic(plan.style)}`,
-    'Keep one recurring motif. No vocals or lyrics.', clearTone,
+    `Keep one recurring motif. ${draftLimits(`${plan.brief || ''}\n${plan.style}`)}`, clearTone,
     ...lines,
     ...(cleanMusic(plan.avoid) ? [`Avoid: ${cleanMusic(plan.avoid)}`] : []),
     'Finish at the final picture cut.',
@@ -144,7 +145,7 @@ function piecePrompts(duration, brief, cues, marks) {
     const prompt = [
       `Create one continuous original cinematic instrumental underscore, about ${Math.round(end - start)} seconds long. It is part ${i + 1} of ${list.length} of one episode score.`,
       `Overall style: ${style}`,
-      'Keep the same palette and recurring motif in every part. No vocals or lyrics.', clearTone,
+      `Keep the same palette and recurring motif in every part. ${draftLimits(brief)}`, clearTone,
       'Development, timed from the start of this part:',
       ...own.map((cue) => `${clock(Math.max(0, cue.time - start))} ${words[marks?.[cue.text]?.kind] ?? 'music'} — ${cleanMusic(cue.text.split(' — ').slice(1).join(' — ') || cue.text) || 'Develop the motif'}`),
       ...(avoid ? [`Avoid: ${avoid}`] : []),

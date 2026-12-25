@@ -1,5 +1,6 @@
 // Suno 官方 MCP：JSON-RPC + 常用工具。登录在曲库后台（ax-library-rs/src/suno.rs）做，请求经后台转发，面板不碰令牌。
 'use strict';
+const { hasVoice } = require('./musicSkill.js');
 const { SunoError, hostOf, sleep } = require('./util.js');
 
 const RESOURCE = 'https://api.suno.com/mcp';
@@ -146,11 +147,11 @@ class Suno {
     return { plan: account.plan?.name, credits: account.credits_remaining, monthly: account.monthly_limit };
   }
 
-  // 整集纯音乐，一次 2 个版本，扣积分
+  // 默认纯音乐，提示词明确要无词吟唱时才放开；一次 2 个版本，扣积分
   async generate({ prompt, duration, key }) {
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 3000) throw new SunoError('提示词需要 1–3000 字符。');
     const result = await this.mcp.call('audio-create', {
-      description: prompt.trim(), instrumental: true, duration: Math.min(360, Math.max(15, Math.ceil(duration) + 3)),
+      description: prompt.trim(), instrumental: !hasVoice(prompt), duration: Math.min(360, Math.max(15, Math.ceil(duration) + 3)),
       duration_strict: false, idempotency_key: key,
     });
     if (result.reason || result.error) throw new SunoError('Suno 拒绝生成，请检查账户积分和提示词。');

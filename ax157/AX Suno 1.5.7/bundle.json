@@ -1,6 +1,6 @@
 {
   "name": "AX Suno 配乐",
-  "version": "1.5.65",
+  "version": "1.5.66",
   "shell": 22,
   "html": "app.html",
   "css": [
@@ -8,6 +8,7 @@
   ],
   "modules": [
     "lib/util.js",
+    "lib/musicSkill.js",
     "lib/score.js",
     "lib/season.js",
     "lib/tree.js",
