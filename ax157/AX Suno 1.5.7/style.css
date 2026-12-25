@@ -97,16 +97,35 @@ h2 { font-size: 15px; font-weight: 700; line-height: 1.4; color: #eef2f8; }
 
 /* 歌曲库列表：勾选框 | 标题+风格（占满剩余宽度）| 试听 / 下载 */
 .song-list {
-  margin-top: 8px; max-height: 360px; overflow-y: auto;
+  margin-top: 8px; max-height: 560px; overflow-y: auto;
   background: #0d1219; border: 1px solid #1c2430; border-radius: 10px;
 }
-.song { display: flex; flex-direction: row; align-items: flex-start; padding: 8px 8px; border-bottom: 1px solid #171e29; }
+.song { padding: 9px 10px; border-bottom: 1px solid #171e29; }
+.song.focus { background: #141c26; }
 .song:hover { background: #171e29; }
 #axPanel .song input.pick, #axPanel .check input {
   display: inline-block; flex: 0 0 auto; width: 16px; height: 16px; min-height: 0;
   margin: 2px 8px 0 0; padding: 0; border: 0; background: none;
 }
-.song .info { flex: 1 1 auto; width: 0; min-width: 0; margin-right: 8px; }
+.song-line { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; }
+#axPanel .song .btn.song-play { width: 32px; padding: 4px 0; margin-right: 9px; text-align: center; color: #3fd3ae; }
+.song .info { flex: 1 1 150px; min-width: 120px; margin-right: 10px; overflow: hidden; }
+.song-wave { position: relative; flex: 2 1 220px; height: 40px; margin: 3px 0; overflow: hidden; cursor: pointer; }
+.song-img { position: absolute; top: 0; left: 0; height: 40px; }
+.song-done { position: absolute; top: 0; left: 0; width: 0; height: 40px; overflow: hidden; }
+.song-head { position: absolute; top: 0; left: 0; width: 1.5px; height: 40px; background: #ffffff; display: none; }
+.song-range { position: absolute; top: 0; left: 0; height: 40px; background: rgba(63, 211, 174, .22); border-left: 1px solid #3fd3ae; border-right: 1px solid #3fd3ae; display: none; }
+.song-empty { position: absolute; top: 0; left: 4px; color: #5f6c82; font-size: 11px; line-height: 16px; }
+.song-time { flex: none; width: 78px; margin: 0 8px; color: #a7b2c4; font-size: 11px; text-align: right; }
+.song-acts { display: flex; flex-direction: row; flex: none; }
+#axPanel .song .btn.song-put { color: #a9ecd6; border-color: #24584c; background-color: #12302b; }
+#axPanel .song .btn.song-put:hover { border-color: #3fd3ae; }
+.song-io { display: none; flex-direction: row; flex-wrap: wrap; align-items: center; margin: 5px 0 0 26px; }
+#axPanel .song .btn.song-mark { margin-right: 5px; }
+.song-span { color: #a9ecd6; font-size: 11px; margin: 0 10px 0 4px; }
+.song-drag { margin: 0; }
+.song-words { margin-left: 26px; }
+.chip-tag { margin: 0 5px 2px 0; padding: 1px 7px; border: 1px solid #26303e; border-radius: 5px; color: #a7b2c4; font-size: 11px; line-height: 16px; }
 .song .title { color: #eef2f8; font-size: 12px; line-height: 1.4; }
 .song .meta { color: #8491a8; font-size: 11px; margin-top: 2px; line-height: 1.4; }
 .song .badge {
@@ -116,13 +135,11 @@ h2 { font-size: 15px; font-weight: 700; line-height: 1.4; color: #eef2f8; }
 .song .badge.free { color: #4ade9e; background: #112219; }
 .song .badge.credit { color: #f7b955; background: #241b0e; }
 .song .badge.drag { color: #a9ecd6; background: rgba(63, 211, 174, .13); }
-.song.draggable { cursor: grab; }
-.song.draggable:hover { background: #1e2632; }
 #axPanel .song .btn { flex: none; margin: 0; padding: 2px 9px; font-size: 12px; border-radius: 7px; }
 #axPanel .song .btn.download { margin-left: 5px; }
 
 /* 歌曲类型：勾选后可改 */
-.song-tags { flex-wrap: wrap; align-items: center; margin-top: 4px; }
+.song-tags { flex-direction: row; flex-wrap: wrap; align-items: center; margin: 4px 0 0 26px; }
 .song-tags .types { color: #a9ecd6; font-size: 11px; line-height: 1.4; margin-right: 8px; }
 #axPanel .song-tags select.type-pick { width: 130px; min-height: 24px; margin: 2px 0 0; font-size: 11px; }
 .preset-text { max-height: 96px; overflow-y: auto; white-space: pre-wrap; }

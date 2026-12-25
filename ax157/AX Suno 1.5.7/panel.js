@@ -3,7 +3,8 @@ const ppro = require('premierepro');
 const { entrypoints, host, shell, storage } = require('uxp');
 const { Suno } = require('./lib/suno.js');
 const { hostOf } = require('./lib/util.js');
-const { conformWav, inspectWav } = require('./lib/wav.js');
+const { conformWav, cutWav, inspectWav } = require('./lib/wav.js');
+const { waveImage } = require('./lib/waveImage.js');
 const { Bridge } = require('./lib/bridge.js');
 const bridge = new Bridge({ fetch });
 const { Batch, MAX_BATCH, parseIds, fileName } = require('./lib/batch.js');
@@ -176,7 +177,7 @@ async function showConnection() {
 // ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
 const hotFolderKey = 'ax-hot-folder';
 // 这一版面板配套的后台版本。发版时 release_ax.py 会核对它和后台源码一致
-const NEED_BACKEND = '2.6.18';
+const NEED_BACKEND = '2.6.19';
 let backendReady;   // 检查到的后台更新包：再点一次才换
 let backendSeen = '';
 const plainVersion = (v) => String(v || '').replace(/-rust$/, '');
@@ -185,16 +186,48 @@ const backendOld = () => Boolean(backendSeen) && Hot.compare(backendSeen, NEED_B
 function showBackendVersion() {
   const old = backendOld();
   byId('backend-version').className = old ? 'description note warn' : 'description note';
+  const closed = !backendSeen && !swapping;
   byId('backend-version').textContent = !backendSeen ? `曲库后台没打开。这版面板配套后台 ${NEED_BACKEND}。`
     : old ? `曲库后台 ${backendSeen}，配套版本是 ${NEED_BACKEND}，需要更新。` : `曲库后台 ${backendSeen}，版本配套。`;
-  byId('backend-update').style.display = old ? 'block' : 'none';
+  byId('backend-update').style.display = old || closed ? 'block' : 'none';
   if (!old) backendReady = undefined;
-  if (!backendReady) byId('backend-update').textContent = '更新曲库后台';
+  if (!backendReady) byId('backend-update').textContent = closed ? '打开曲库后台' : '更新曲库后台';
   // 热更新只换面板，后台没跟上时在每一页顶部都提醒
-  byId('backend-banner').style.display = old ? 'flex' : 'none';
-  byId('backend-banner-text').textContent = old ? `正在运行的曲库后台还是 ${backendSeen}，这版要配 ${NEED_BACKEND}。不更新的话，试听可能一直连不上。` : '';
-  byId('backend-banner-go').textContent = backendReady ? '确认更新后台' : '更新后台';
+  byId('backend-banner').style.display = old || closed ? 'flex' : 'none';
+  byId('backend-banner-text').textContent = old ? `正在运行的曲库后台还是 ${backendSeen}，这版要配 ${NEED_BACKEND}。不更新的话，试听可能一直连不上。` : closed ? '曲库后台没打开。试听、分析和下载都要用它。' : '';
+  byId('backend-banner-go').textContent = closed ? '打开后台' : backendReady ? '确认更新后台' : '更新后台';
 }
+
+// 后台退出后从面板重新打开：写一个小脚本交给系统运行（PR 只准插件打开 .cmd）
+const backendExeKey = 'ax-backend-exe';
+let swapping = false;   // 正在换后台，它会自己重开
+function backendLauncher(exe) {
+  const known = /^[a-z]:\\[^"%\r\n]*\.exe$/i.test(exe || '') ? [`if exist "${exe}" (start "" "${exe}" & exit /b 0)`] : [];
+  return ['@echo off', 'chcp 65001 >nul', ...known,
+    'for %%f in ("%LOCALAPPDATA%\\AX-Suno-Premiere\\Backend\\AX*.exe") do (start "" "%%f" & exit /b 0)', 'exit /b 1', ''].join('\r\n');
+}
+async function openBackend() {
+  if (await libraryServer.health()) { await checkBackend(); notice('曲库后台已经打开了。'); return; }
+  let exe = '';
+  try { exe = localStorage.getItem(backendExeKey) || ''; } catch { /* 用默认安装位置 */ }
+  const file = await (await fs.getDataFolder()).createFile('open-backend.cmd', { overwrite: true });
+  await file.write(backendLauncher(exe));
+  notice('正在打开曲库后台…如果弹出确认框，请点允许。');
+  const manual = '请双击桌面上的「AX曲库后台」。';
+  let bad = '';
+  try { bad = await shell.openPath(file.nativePath, '打开 AX 曲库后台') || ''; } catch (error) { bad = error?.message || String(error); }
+  if (bad) throw new Error(`PR 没有让插件打开后台（${bad}）。${manual}`);
+  for (let i = 0; i < 25; i++) {
+    await new Promise((done) => setTimeout(done, 1000));
+    if (!await libraryServer.health()) continue;
+    await checkBackend();
+    await showConnection().catch(() => {});
+    notice('曲库后台已打开。');
+    return;
+  }
+  throw new Error(`后台 25 秒还没有打开。${manual}`);
+}
+const backendAction = () => (backendSeen ? updateBackend() : openBackend());
 
 // 更新文件夹里比正在运行的后台更新的那个包
 async function newerBackend(folder) {
@@ -222,6 +255,10 @@ async function replaceBackend(folder, top) {
   const { nativePath } = await folder.getEntry(top.name);
   notice(`正在校验并更换后台 ${top.version}，请稍等…`);
   stopSound();
+  swapping = true;
+  try { await swapBackend(nativePath, top); } finally { swapping = false; showBackendVersion(); }
+}
+async function swapBackend(nativePath, top) {
   await libraryServer.update(nativePath);
   // 没起来时后台会自己换回旧版，所以要等够它的检查时间
   const from = backendSeen;
@@ -1674,7 +1711,10 @@ async function followSound() {
     sound.on = now.playing;
     if (!now.playing && active.end) { active.ended=true; notice('选区试听结束，点 ▶ 重听，单击波形取消选区。'); }
     sound.at = now.playing ? now.position : (now.position >= now.length - 0.3 ? 0 : now.position);
-    if (!now.buffering) rememberSound(sound,now.peaks);
+    if (!now.buffering) {
+      rememberSound(sound,now.peaks);
+      if (sound.shelfId==='lib-list') noteLibWave(sound.id,now.peaks,!sound.online);
+    }
   } catch (error) {
     if (sound === active && active.on) {
       sound.on = false;
@@ -1770,7 +1810,7 @@ async function toggleTake(clip) {
     return;
   }
   const back = sound?.id === clip.id && sound.length ? sound.at / sound.length : (clip.listenAt || 0) / (clip.duration || 1);
-  const region=clip.browse ? null : regions.get(clip.id);
+  const region=clip.browse && clip.shelfId!=='lib-list' ? null : regions.get(clip.id);
   const resume=sound?.id===clip.id && !sound.ended && region && back>=region.start && back<region.end;
   await playTake(clip, region && !resume ? region.start : back,region?.end);
 }
@@ -1890,9 +1930,10 @@ function showSound() {
 // 选区只用于试听，独立于落轨范围。两个页面按歌曲编号共享。
 const regions = new Map();
 let dragging;
-function bindWave(wave,clip) {
+function bindWave(wave,source) {
   const down = e => {
     if (dragging || e.button>0) return;
+    const clip = typeof source==='function' ? source() : source;
     const {left,width}=wave.getBoundingClientRect();
     if (!width || !Number.isFinite(e.clientX)) return;
     dragging={clip,left,width,x:e.clientX,owner:job,previous:regions.get(clip.id)};
@@ -1912,10 +1953,15 @@ function selectWave(e,finish) {
   const start=Math.min(a,b), end=Math.max(a,b);
   const length=warmStates.get(clip.id)?.duration || clip.duration;
   const range=Math.abs(e.clientX-d.x)>=4 && (end-start)*length>=.2;
+  // 歌曲库里单击只跳转，打好的 I/O 点留着；候选卡片单击取消选区
+  const keep = clip.shelfId==='lib-list' ? d.previous : null;
   if (range) regions.set(clip.id,{start,end});
+  else if (keep) regions.set(clip.id,keep);
   else regions.delete(clip.id);
   showSound();
-  if (finish) playTake(clip,range ? start : b,range ? end : undefined);
+  if (!finish) return;
+  if (clip.shelfId==='lib-list') { libFocus=clip.id; if (range) queueCut(clip.id); }
+  playTake(clip,range ? start : b,range ? end : keep && b<keep.end ? keep.end : undefined);
 }
 for (const type of ['pointermove','mousemove']) document.addEventListener(type,e=>selectWave(e,false));
 for (const type of ['pointerup','mouseup']) document.addEventListener(type,e=>selectWave(e,true));
@@ -2224,7 +2270,7 @@ function warmShelf(items,targets) {
 async function checkWarm() {
   if (checkingWarm) return;
   const targets=shelfTargets();
-  if (!targets.length && (!job || !warmStates.size)) return;
+  if (!targets.length && !(typeof libAsked!=='undefined' && libAsked.size) && (!job || !warmStates.size)) return;
   checkingWarm=true;
   try {
     const owner = job;
@@ -2238,6 +2284,7 @@ async function checkWarm() {
         r.buffer=item.buffer;
         r.duration=item.duration;
         r.scan=item.complete ? 100 : item.duration ? Math.min(99,Math.floor(100*item.scan/item.duration)) : 0;
+        if (typeof libAsked!=='undefined' && libAsked.has(id)) noteLibWave(id,item.peaks,false,item.complete);
         const clip=job?.clips.find(c=>c.id===id);
         if (clip && item.peaks?.length===BARS && item.peaks.some(Boolean)) {
           clip.onlinePeaks=item.peaks.map((v,i)=>Math.max(v,clip.onlinePeaks?.length===BARS ? clip.onlinePeaks[i] : 0));
@@ -2606,18 +2653,20 @@ async function loadSongNotes() {
   return Boolean(list);
 }
 
+function songChips(item) {
+  const note = songNotes.get(item.id);
+  const tags = note?.tags?.length ? note.tags : shelfTrack({ ...item, tags: [], prompt: item.prompt || item.style || '' }).tags ?? [];
+  return tags.map((id) => MOOD_BY_ID.get?.(id)?.label ?? MOOD_BY_ID[id]?.label).filter(Boolean).slice(0, 3);
+}
 function renderSongTags(item) {
   const line = item.tagLine;
   if (!line) return;
   while (line.firstChild) line.removeChild(line.firstChild);
   const note = songNotes.get(item.id);
-  line.style.display = note ? 'flex' : 'none';
-  if (!note) return;
-  const text = document.createElement('span');
-  text.className = 'types';
-  text.textContent = `类型：${typeText(note)}${note.prompt ? ' · 提示词已存' : ''}`;
-  line.appendChild(text);
-  if (!item.checked) return;
+  for (const label of songChips(item)) line.appendChild(part('span', 'chip-tag', label));
+  if (note?.prompt) line.appendChild(part('span', 'types', '提示词已存'));
+  line.style.display = line.firstChild ? 'flex' : 'none';
+  if (!note || !item.checked) return;
   const select = document.createElement('select');
   select.className = 'type-pick';
   setOptions(select, [...(note.tags.length ? [] : [{ value: '', label: '选类型' }]), ...MOODS.map((mood) => ({ value: mood.id, label: mood.label }))], '选类型');
@@ -2681,7 +2730,7 @@ function songOfFile(path, list) {
 async function fileTimeline() {
   const mark = await timelineMark(ppro);
   if (mark === timelineSeen) return;
-  const fresh = (await timelineMusic(ppro)).filter((path) => !filedPaths.has(path));
+  const fresh = (await timelineMusic(ppro)).filter((path) => !filedPaths.has(path) && !CUT_NAME.test(path));   // 选段不是整首，不入库
   if (fresh.length) {
     const known = () => [...songNotes.values(), ...songs, ...recentSongs];
     // 有认不出的就读一次最近 100 首（只读，不扣积分），10 分钟内不重复读
@@ -3034,13 +3083,220 @@ function when(iso) {
   return Number.isNaN(date.getTime()) ? '' : `${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
 }
 
+// ---------- 歌曲库的波形列表 ----------
+const CUT_NAME = / 选段\d+ \([0-9a-z_-]{8}\)\.wav$/i;
+const LIB_TALL = 40;
+let songRows = [], libFocus = '', libVersion = 0;
+const libAsked = new Set(), libBad = new Set();   // 正在请后台扫波形的 / 这次扫不出来的
+const songById = (id) => songs.find((song) => song.id === id);
+
+// 扫过一次就存下来，下次打开直接有。每格存成两位数，最多留 400 首
+const WAVE_STORE = 'ax-lib-waves';
+let libWaves = new Map();   // id → { peaks, local, done }
+try {
+  for (const [id, local, text] of JSON.parse(localStorage.getItem(WAVE_STORE) || '[]'))
+    if (text?.length === BARS * 2) libWaves.set(id, { local: Boolean(local), done: true, peaks: text.match(/../g).map(Number) });
+} catch { libWaves = new Map(); }
+function saveLibWaves() {
+  const rows = [...libWaves].filter(([, wave]) => wave.done).slice(-400)
+    .map(([id, wave]) => [id, wave.local ? 1 : 0, wave.peaks.map((v) => two(Math.max(0, Math.min(99, Math.round(v) || 0)))).join('')]);
+  try { localStorage.setItem(WAVE_STORE, JSON.stringify(rows)); } catch { /* 存不下就下次重扫 */ }
+}
+function noteLibWave(id, peaks, local = false, done = local) {
+  if (!Array.isArray(peaks) || peaks.length !== BARS || !peaks.some(Boolean)) return;
+  const old = libWaves.get(id);
+  if (old?.done) { if (done) libAsked.delete(id); return; }
+  const merged = old && old.local === local ? peaks.map((v, i) => Math.max(Number(v) || 0, old.peaks[i])) : peaks.map((v) => Number(v) || 0);
+  if (old && !done && merged.every((v, i) => v === old.peaks[i])) return;
+  libWaves.set(id, { peaks: merged, local, done: Boolean(done) });
+  libVersion++;
+  if (done) { libAsked.delete(id); saveLibWaves(); }
+}
+// 候选里已经有的波形直接拿来用
+function libWave(id) {
+  const kept = libWaves.get(id);
+  if (kept?.done) return kept;
+  const clip = job?.clips?.find((item) => item.id === id);
+  if (clip?.peaks?.length === BARS) noteLibWave(id, clip.peaks, true);
+  else if (clip?.scanned && clip.onlinePeaks?.length === BARS) noteLibWave(id, clip.onlinePeaks, false, true);
+  return libWaves.get(id);
+}
+function visibleRows() {
+  if (view !== 'batch' || !songRows.length) return [];
+  const list = byId('lib-list').getBoundingClientRect(), page = byId('workspace').getBoundingClientRect();
+  const top = Math.max(list.top, page.top), bottom = Math.min(list.bottom, page.bottom);
+  return songRows.filter((row) => { const box = row.wave.getBoundingClientRect(); return box.width > 0 && box.bottom > top && box.top < bottom; });
+}
+// 只画看得见的几行；按实际宽度画，不靠图片拉伸
+let libSeen = '';
+function drawLibWaves() {
+  if (view !== 'batch' || !songRows.length || scrollingNow()) return;
+  const seen = [byId('lib-list').scrollTop, byId('workspace').scrollTop, byId('lib-list').clientWidth, libVersion].join();
+  if (seen === libSeen) return;
+  libSeen = seen;
+  for (const row of visibleRows()) {
+    const width = Math.floor(row.wave.getBoundingClientRect().width), wave = libWave(row.item.id);
+    const key = width + ':' + (wave ? wave.peaks.join() : '');
+    if (width < 30 || row.drawn === key) continue;
+    row.drawn = key;
+    const shape = waveShape(wave ? { [wave.local ? 'peaks' : 'onlinePeaks']: wave.peaks } : null);
+    for (const [img, color] of [[row.base, [92, 106, 128]], [row.tint, [63, 211, 174]]]) {
+      img.setAttribute('src', waveImage(shape, width, LIB_TALL, color));
+      img.style.width = width + 'px';
+    }
+    row.empty.style.display = wave ? 'none' : 'block';
+  }
+}
+// 看得见又没有波形的：本机有文件就直接算，没有的请后台扫。一次最多两首，不和试听抢
+let libBusy = false;
+async function fillLibWaves() {
+  if (libBusy || view !== 'batch' || sound?.buffering || plainMode) return;
+  for (const id of libAsked) {
+    const state = warmStates.get(id);
+    if (!state || state.state === 'failed' || Date.now() - state.libAt > 120000) { libAsked.delete(id); libBad.add(id); }
+  }
+  const need = visibleRows().map((row) => row.item).filter((item) => !libWave(item.id)?.done && !libBad.has(item.id));
+  const file = need.find((item) => item.local);
+  if (file) {
+    libBusy = true;
+    try { noteLibWave(file.id, (await libraryServer.player('peaks', { path: file.local, count: BARS })).peaks, true); if (!libWaves.get(file.id)?.done) libBad.add(file.id); }
+    catch { if (await libraryServer.health()) libBad.add(file.id); }
+    finally { libBusy = false; }
+    return;
+  }
+  for (const item of need) {
+    if (libAsked.size >= 2) break;
+    if (libAsked.has(item.id)) continue;
+    if (warmStates.get(item.id)?.lib !== true) warmStates.delete(item.id);
+    warmVersions([{ id: item.id, duration: item.duration, completed: true, lib: true, waveOnly: true }]);
+    const state = warmStates.get(item.id);
+    if (!state) { libBad.add(item.id); continue; }
+    state.lib = true; state.libAt = Date.now();
+    libAsked.add(item.id);
+  }
+}
+setInterval(drawLibWaves, 300);
+setInterval(() => { void fillLibWaves(); }, 1500);
+
+// ---------- I/O 选段 ----------
+function markRegion(item, side) {
+  const mine = sound?.id === item.id ? sound : null;
+  if (!mine || !(mine.length > 0)) { notice('先播放这首，听到想要的位置再打 I/O 点。也可以直接在波形上拖一段。', true); return; }
+  const at = Math.max(0, Math.min(1, mine.at / mine.length)), old = regions.get(item.id), least = .2 / mine.length;
+  const region = side === 'i' ? { start: at, end: old && old.end > at + least ? old.end : 1 } : { start: old && old.start < at - least ? old.start : 0, end: at };
+  if (region.end - region.start < least) { notice('这段太短，请往后播放一点再打点。', true); return; }
+  regions.set(item.id, region);
+  mine.end = undefined;   // 打点时接着放，不在旧的出点停
+  showSound();
+  queueCut(item.id);
+}
+document.addEventListener('keydown', (event) => {
+  const key = String(event.key || '').toLowerCase();
+  if (view !== 'batch' || (key !== 'i' && key !== 'o') || event.ctrlKey || event.metaKey || event.altKey) return;
+  const target = event.target;
+  if (/^(input|textarea|select)$/i.test(target?.tagName || '') && target.type !== 'checkbox') return;
+  const item = songById(libFocus);
+  if (!item) return;
+  event.preventDefault();
+  markRegion(item, key);
+});
+
+// 选段切成单独的 WAV 才能拖。没用过的选段会被下一次覆盖，已经拖出去或导入的不动
+const cuts = new Map();   // id → { key, name, path, duration, used }
+const cutting = new Map();
+const regionKey = (region) => region ? region.start.toFixed(5) + '-' + region.end.toFixed(5) : '';
+const cutReady = (id) => { const cut = cuts.get(id); return cut?.path && cut.key === regionKey(regions.get(id)) ? cut : null; };
+async function makeCut(item) {
+  const region = regions.get(item.id), key = regionKey(region);
+  if (!region) return null;
+  if (cutReady(item.id)) return cutReady(item.id);
+  if (!/\.wav$/i.test(item.local || '')) throw new Error('选段要用 WAV 切。请在后台把下载格式改成 WAV，重新下载这首。');
+  while (cutting.has(item.id)) await cutting.get(item.id).catch(() => {});
+  const work = (async () => {
+    const folder = await musicFolder();
+    const source = item.local.split(/[\\/]/).pop(), bytes = await readBytes(folder, source);
+    const { frames, sampleRate } = inspectWav(bytes), length = frames / sampleRate;
+    const { audio, duration } = cutWav(bytes, region.start * length, region.end * length);
+    const last = cuts.get(item.id);
+    let name = last && !last.used ? last.name : '';
+    for (let n = 1; !name; n++) {
+      const next = fileName(item, 'wav').replace(/ (\([^()]*\)\.wav)$/, ` 选段${n} $1`);
+      if (!await exists(folder, next)) name = next;
+    }
+    // 写的时候先作废旧的，免得拖出写了一半的文件
+    cuts.set(item.id, { name, key: '', path: '', used: false });
+    const path = await writeBytes(folder, name, audio);
+    const cut = { key, name, path, duration, used: false };
+    cuts.set(item.id, cut);
+    return cut;
+  })();
+  cutting.set(item.id, work);
+  try { return await work; } finally { cutting.delete(item.id); paintLibrary(); }
+}
+let cutTimer;
+function queueCut(id) {
+  clearTimeout(cutTimer);
+  const item = songById(id);
+  if (!item || !canDragToTimeline || !/\.wav$/i.test(item.local || '')) return;
+  cutTimer = setTimeout(() => { makeCut(item).catch((error) => notice(friendly(error), true)); }, 700);
+}
+// 一键导入：放到播放头，自动挑空着的音乐轨。没下载的先下载；打了 I/O 点只放那一段
+async function libToTimeline(item) {
+  await syncSequence();
+  if (!trackManual) await showTracks();
+  const region = regions.get(item.id);
+  const got = await fetchLocal(item, { anyFormat: !region });
+  if (!got) return;
+  item.local = got.local;
+  if (!region) { await toPlayhead(item.local, item.duration, item.title); return; }
+  notice(`正在切「${item.title}」的选段…`);
+  const cut = await makeCut(item);
+  cut.used = true;
+  await toPlayhead(cut.path, cut.duration, item.title + ' 选段');
+}
+
+// 只改有变化的行
+function paintLibrary() {
+  for (const row of songRows) {
+    const { item } = row, mine = sound?.id === item.id ? sound : null, region = regions.get(item.id);
+    const length = mine?.length || item.duration || 0, at = mine?.at || 0;
+    const cut = region && cutReady(item.id), wav = /\.wav$/i.test(item.local || '');
+    const key = [mine?.on, mine?.buffering, at.toFixed(1), length, regionKey(region), cut?.path, cutting.has(item.id), item.local, libFocus === item.id].join('|');
+    if (row.painted === key) continue;
+    row.painted = key;
+    const share = length ? Math.min(1, at / length) : 0;
+    row.play.textContent = mine?.on ? (mine.buffering ? '…' : '❚❚') : '▶';
+    row.time.textContent = mine?.on && mine.buffering ? '连接中' : at > 0 ? `${clock(at)} / ${clock(length)}` : length ? clock(length) : '';
+    row.done.style.width = (share * 100).toFixed(2) + '%';
+    row.head.style.display = at > 0 ? 'block' : 'none';
+    row.head.style.left = Math.min(99.7, share * 100).toFixed(2) + '%';
+    row.range.style.display = region ? 'block' : 'none';
+    if (region) {
+      row.range.style.left = (region.start * 100).toFixed(2) + '%';
+      row.range.style.width = ((region.end - region.start) * 100).toFixed(2) + '%';
+    }
+    row.node.className = libFocus === item.id ? 'song focus' : 'song';
+    row.io.style.display = region || mine || libFocus === item.id ? 'flex' : 'none';
+    row.clear.style.display = region ? 'block' : 'none';
+    row.span.textContent = region && length ? `${(region.start * length).toFixed(1)}–${(region.end * length).toFixed(1)} 秒 · 共 ${((region.end - region.start) * length).toFixed(1)} 秒` : '未选段，默认用整首';
+    row.put.textContent = region ? '导入选段' : '导入时间线';
+    const ready = canDragToTimeline && item.local && (!region || cut);
+    row.drag.setAttribute('draggable', ready ? 'true' : 'false');
+    row.drag.className = ready ? 'take-drag song-drag ready' : 'take-drag song-drag';
+    row.drag.textContent = !canDragToTimeline ? '' : ready ? (region ? '⠿ 拖选段到时间线' : '⠿ 拖整首到时间线')
+      : !item.local ? '下载后可以拖' : !wav ? '选段要用 WAV' : cutting.has(item.id) ? '正在准备选段…' : '稍等，准备选段';
+    row.drag.style.display = canDragToTimeline ? 'block' : 'none';
+  }
+}
+
 function renderSongs() {
-  const list = byId('lib-list');
-  list.listenButtons=[];
+  const list = byId('lib-list'), scroll = list.scrollTop;
+  list.listenButtons = [];
+  songRows = [];
+  libSeen = '';
   while (list.firstChild) list.removeChild(list.firstChild);
   for (const item of songs) {
-    const row = document.createElement('div');
-    row.className = 'song';
+    const node = part('div', 'song');
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.className = 'pick';
@@ -3051,30 +3307,35 @@ function renderSongs() {
       renderSongTags(item);
       if (item.checked) void rememberSongs([item]);
     });
-    const info = document.createElement('div');
-    info.className = 'info';
-    const title = document.createElement('div');
-    title.className = 'title';
-    title.textContent = `${item.title}${Number.isFinite(item.duration) ? ` · ${clock(item.duration)}` : ''}${item.created ? ` · ${when(item.created)}` : ''}`;
-    if (item.free !== undefined) {
-      const badge = document.createElement('span');
-      badge.className = item.free ? 'badge free' : 'badge credit';
-      badge.textContent = item.free ? '可直接下载' : '需额度·网页下载';
-      title.appendChild(badge);
-    }
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-    meta.textContent = item.style || '';
-    info.appendChild(title);
-    info.appendChild(meta);
-    item.tagLine = document.createElement('div');
-    item.tagLine.className = 'song-tags';
-    info.appendChild(item.tagLine);
-    renderSongTags(item);
-    const play = songListenButton(list,item,'quiet');
-    const dl = part('button', 'quiet download');
+    const clipNow = () => shelfClip(item, 'lib-list');
+    const play = part('button', 'song-play', '▶');
+    play.title = '试听';
+    play.addEventListener('click', () => {
+      libFocus = item.id;
+      if (sound?.id === item.id) sound.shelfId = 'lib-list';
+      void toggleTake(clipNow());
+      paintLibrary();
+    });
+    const info = part('div', 'info'), title = part('div', 'title', item.title);
+    if (item.free !== undefined) title.appendChild(part('span', item.free ? 'badge free' : 'badge credit', item.free ? '可直接下载' : '需额度·网页下载'));
+    if (item.local) title.appendChild(part('span', 'badge drag', '已下载'));
+    const words = item.prompt || item.style || '', bpm = words.match(/(\d{2,3})\s*BPM/i)?.[1];
+    info.append(title, part('div', 'meta', [item.created && when(item.created), bpm && bpm + ' BPM'].filter(Boolean).join(' · ')));
+
+    const wave = part('div', 'song-wave'), base = document.createElement('img'), done = part('div', 'song-done'), tint = document.createElement('img');
+    const empty = part('span', 'song-empty', '波形准备中'), range = part('div', 'song-range'), head = part('div', 'song-head');
+    base.className = tint.className = 'song-img';
+    for (const img of [base, tint]) img.setAttribute('draggable', 'false');
+    done.append(tint);
+    wave.append(base, done, range, head, empty);
+    bindWave(wave, clipNow);
+
+    const time = part('span', 'song-time'), acts = part('div', 'song-acts');
+    const put = part('button', 'song-put', '导入时间线');
+    put.title = '放到播放头，自动选空着的音乐轨';
+    put.addEventListener('click', () => playheadClick(put, () => libToTimeline(item)));
     const ready = item.local && isFormat(item.local, downloadFormat());
-    dl.textContent = ready ? '导入素材箱' : `下载 ${downloadFormat().toUpperCase()}`;
+    const dl = part('button', 'quiet download', ready ? '导入素材箱' : `下载 ${downloadFormat().toUpperCase()}`);
     dl.title = ready ? '导入「04 音乐 / 当前序列名」' : '保存到所选文件夹';
     dl.addEventListener('click', async () => {
       try {
@@ -3082,27 +3343,25 @@ function renderSongs() {
         else await downloadOnly(item);
       } catch (error) { notice(friendly(error), true); }
     });
-    row.appendChild(box);
-    row.appendChild(info);
-    row.appendChild(play);
-    row.appendChild(dl);
-    // 已下到本机的歌可以整行拖到 Premiere 时间线或项目面板（需 Premiere 27.0+；拖拽只能带本机已有的文件）
-    if (item.local && canDragToTimeline) {
-      row.className = 'song draggable';
-      const hint = document.createElement('span');
-      hint.className = 'badge drag';
-      hint.textContent = '可拖到时间线';
-      title.appendChild(hint);
-    }
-    if (item.local && !canDragToTimeline) {
-      const put = part('button', 'quiet download'); put.textContent = '放到播放头';
-      put.addEventListener('click', () => playheadClick(put, () => toPlayhead(item.local, item.duration, item.title)));
-      row.appendChild(put);
-    }
-    row.setAttribute('draggable', item.local && canDragToTimeline ? 'true' : 'false');
-    row.addEventListener('dragstart', (event) => dragSong(event, item));
-    list.appendChild(row);
+    acts.append(put, dl);
+    const line = part('div', 'song-line');
+    line.append(box, play, info, wave, time, acts);
+
+    const io = part('div', 'song-io'), markIn = part('button', 'song-mark', 'I 入点'), markOut = part('button', 'song-mark', 'O 出点');
+    const span = part('span', 'song-span'), clear = part('button', 'song-mark', '清除'), drag = part('div', 'take-drag song-drag');
+    markIn.addEventListener('click', () => { libFocus = item.id; markRegion(item, 'i'); });
+    markOut.addEventListener('click', () => { libFocus = item.id; markRegion(item, 'o'); });
+    clear.addEventListener('click', () => { regions.delete(item.id); if (sound?.id === item.id) sound.end = undefined; showSound(); });
+    drag.addEventListener('dragstart', (event) => dragSong(event, item));
+    io.append(markIn, markOut, clear, span, drag);
+
+    item.tagLine = part('div', 'song-tags');
+    renderSongTags(item);
+    node.append(line, io, part('div', 'meta song-words', item.style || ''), item.tagLine);
+    list.appendChild(node);
+    songRows.push({ item, node, wave, base, tint, done, empty, range, head, play, time, put, io, span, clear, drag });
   }
+  if (scroll) list.scrollTop = scroll;
   showCount();
   showListenButtons();
 }
@@ -3131,12 +3390,20 @@ function dragSong(event, item) {
   }
   // 拖的这首在勾选里，就把勾选的、已下载的一起带上；否则只带这一首
   const group = item.checked ? songs.filter((entry) => entry.checked && entry.local) : [item];
-  const payload = item.local ? dragPayload(group.map((entry) => entry.local)) : '';
+  // 打了 I/O 点的拖切好的那一段
+  const chosen = group.map((entry) => regions.has(entry.id) ? cutReady(entry.id) : { path: entry.local });
+  if (item.local && chosen.includes(null)) {
+    event.preventDefault?.();
+    notice('选段还没准备好，稍等一下再拖。', true);
+    return;
+  }
+  const payload = item.local ? dragPayload(chosen.map((entry) => entry.path)) : '';
   if (!payload) {
     event.preventDefault?.();
     notice('这首还没下到本机。先点「试听」或「下载并导入本集素材箱」，下好后就能直接拖到时间线。', true);
     return;
   }
+  for (const entry of chosen) entry.used = true;
   event.dataTransfer.setData('text/plain', payload);
   event.dataTransfer.effectAllowed = 'copyMove';
   event.dataTransfer.dropEffect = 'copy';
@@ -3177,7 +3444,7 @@ on('lib-refresh', async () => {
   }
   await loadSongNotes();
   renderSongs();
-  notice(`读到 ${songs.length} 首。勾选后可下载导入本集，点「试听」先听。`);
+  notice(`读到 ${songs.length} 首。点波形试听，拖一段或按 I / O 选段，再导入时间线。`);
 });
 
 on('lib-all', async () => {
@@ -3324,6 +3591,7 @@ function songListenButton(box, song, style) {
   return button;
 }
 function showListenButtons() {
+  if (typeof paintLibrary==='function') paintLibrary();
   for (const box of [byId('lib-list'), ...[0,...PIECES].map(n=>byId('shelf-'+n))]) {
     for (const entry of box?.listenButtons || []) {
       const {id,button}=entry;
@@ -3493,7 +3761,7 @@ async function startWatch(folder, episodeName, statusId = 'watch-status', source
     while (!stopped && Date.now() < deadline) {
       await new Promise((done) => setTimeout(done, 3000));
       for (const entry of await folder.getEntries()) {
-        if (seen.has(entry.name) || !/\.(mp3|wav|m4a)$/i.test(entry.name)) continue;
+        if (seen.has(entry.name) || CUT_NAME.test(entry.name) || !/\.(mp3|wav|m4a)$/i.test(entry.name)) continue;
         const size = await sizeOf(entry);
         if (size > 0 && sizes.get(entry.name) === size) {
           seen.add(entry.name);
@@ -3619,6 +3887,7 @@ function renderBackend() {
 async function checkBackend() {
   const health = await libraryServer.health();
   backendSeen = plainVersion(health?.version);
+  if (health?.exe) try { localStorage.setItem(backendExeKey, health.exe); } catch { /* 用默认安装位置 */ }
   showBackendVersion();
   backend = health
     ? { online: true, tracks: health.tracks ?? 0, root: health.root ?? '' }
@@ -3630,10 +3899,19 @@ async function checkBackend() {
 
 on('hot-check', () => checkHotUpdate(false));
 on('hot-folder', () => checkHotUpdate(true));
-on('backend-update', updateBackend);
-on('backend-banner-go', updateBackend);
+on('backend-update', backendAction);
+on('backend-banner-go', backendAction);
 // 用安装包换好后台后，顶部的提醒自己消失
-setInterval(() => { if (backendOld()) checkBackend().catch(() => {}); }, 5000);
+// 后台中途退出也要看得出来：正常时 15 秒看一次，连着两次没回应才算退出
+let backendTick = 0, backendMissed = 0;
+setInterval(async () => {
+  if (swapping || (backendSeen && !backendOld() && ++backendTick % 3 && !backendMissed)) return;
+  try {
+    if (!await libraryServer.health() && backendSeen && ++backendMissed < 2) return;
+    backendMissed = 0;
+    await checkBackend();
+  } catch { /* 下一轮再看 */ }
+}, 5000);
 
 on('local-backend-connect', async () => {
   const url = (textOf('local-backend-url') || DEFAULT_BASE).trim().replace(/\/+$/, '');

@@ -153,7 +153,17 @@ fn save(dir: &Path, r: &Report) -> io::Result<()> {
     drop(f);
     fs::rename(&tmp, dir.join(format!("{}.json", r.id))).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
 }
-fn scan(dir: &Path) -> io::Result<Vec<Report>> {
+/// 文件在共享盘上的写入时间（按服务器的时钟）
+fn written(m: &fs::Metadata) -> i64 {
+    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64)
+}
+/// 本机时钟比服务器快多少秒：用刚写好的本机报告来量
+fn skew(dir: &Path, id: &str) -> Option<i64> {
+    let wrote = written(&fs::metadata(dir.join(format!("{id}.json"))).ok()?);
+    (wrote > 0).then(|| now() - wrote)
+}
+/// skew：本机时钟减服务器时钟。所有电脑的时间都换算成本机时钟，才能和「现在」比
+fn scan(dir: &Path, skew: i64) -> io::Result<Vec<Report>> {
     use std::os::windows::fs::MetadataExt;
     let mut rows = vec![];
     for e in fs::read_dir(dir)?.take(4096) {
@@ -180,8 +190,8 @@ fn scan(dir: &Path) -> io::Result<Vec<Report>> {
             continue;
         };
         r.name = alias(&r.name);
-        // 各台电脑的时钟可能不准，统一换算成共享盘记下的写入时间
-        let wrote = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+        // 各台电脑的时钟可能不准，以共享盘记下的写入时间为准；服务器的钟也可能不准，再加上时差
+        let wrote = match written(&m) { 0 => 0, t => t + skew };
         if wrote > 0 && r.at > 0 && (wrote - r.at).abs() > 60 {
             let shift = wrote - r.at;
             for t in [&mut r.at, &mut r.preview_at, &mut r.import_at] { if *t > 0 { *t += shift; } }
@@ -277,6 +287,7 @@ fn run(app: Arc<crate::api::App>) {
         ..Default::default()
     });
     let mut tidied = false;
+    let mut ahead = 0;
     loop {
         let place = target();
         if let (Ok(dir), false) = (&place, tidied) { tidy(dir, &id); tidied = true; }
@@ -293,6 +304,7 @@ fn run(app: Arc<crate::api::App>) {
             };
             if let Some(r) = snap {
                 let error = match &place { Ok(dir) => if save(dir, &r).is_ok() { 0 } else { 3 }, Err(why) => *why };
+                if let (0, Ok(dir)) = (error, &place) { ahead = skew(dir, &r.id).unwrap_or(ahead); }
                 let mut state = locked();
                 let l = state.as_mut().unwrap();
                 l.error = error;
@@ -302,7 +314,7 @@ fn run(app: Arc<crate::api::App>) {
             }
         }
         if admin {
-            let rows = place.map_err(|_| io::Error::other("dir")).and_then(|dir| scan(&dir));
+            let rows = place.map_err(|_| io::Error::other("dir")).and_then(|dir| scan(&dir, ahead));
             let mut state = locked();
             let l = state.as_mut().unwrap();
             l.read_error = rows.is_err();
@@ -357,7 +369,7 @@ mod tests {
         r.preview = 2;
         save(&d, &r).unwrap();
         fs::write(d.join("a".repeat(32) + ".json"), "oops").unwrap();
-        let rows = scan(&d).unwrap();
+        let rows = scan(&d, 0).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].preview, 2);
         // 新版多出来的字段、旧版缺的字段都能读；时钟快一小时的电脑也看得到
@@ -366,15 +378,25 @@ mod tests {
         raw.as_object_mut().unwrap().remove("name");
         raw["at"] = json!(now() + 3600);
         fs::write(d.join(format!("{}.json", r.id)), raw.to_string()).unwrap();
-        let rows = scan(&d).unwrap();
+        let rows = scan(&d, 0).unwrap();
         assert!(rows.len() == 1 && (rows[0].at - now()).abs() < 60);
+        // 服务器的钟慢 505 秒：刚上报的电脑仍算刚刚上报，一小时前的仍是一小时前
+        let file = d.join(format!("{}.json", r.id));
+        for (ago, at) in [(0, now()), (3600, now() - 3600)] {
+            raw["at"] = json!(at);
+            fs::write(&file, raw.to_string()).unwrap();
+            let slow = std::time::SystemTime::now() - Duration::from_secs(505 + ago);
+            fs::File::options().write(true).open(&file).unwrap().set_modified(slow).unwrap();
+            if ago == 0 { assert!((skew(&d, &r.id).unwrap() - 505).abs() < 3); }
+            assert!((now() - scan(&d, 505).unwrap()[0].at - ago as i64).abs() < 5);
+        }
         fs::write(d.join(format!("{}.1.tmp", r.id)), "x").unwrap();
         tidy(&d, &r.id);
         assert!(!d.join(format!("{}.1.tmp", r.id)).exists());
         assert_eq!(alias(" 剪辑\n一号 "), "剪辑一号");
         r.pr = "<script>".into();
         save(&d, &r).unwrap();
-        assert!(scan(&d).unwrap().is_empty());
+        assert!(scan(&d, 0).unwrap().is_empty());
         r.id = "../".into();
         assert!(save(&d, &r).is_err());
         if std::env::var_os("CHECK_AX_ADMIN").is_some() {

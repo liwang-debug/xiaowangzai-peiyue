@@ -1,6 +1,13 @@
-# 小旺仔配乐 1.5.63 / 后台 2.6.18 交接
+# 小旺仔配乐 1.5.64 / 后台 2.6.19 交接
 
 2026-12-25。源码唯一基线：根目录 ax157/AX Suno 1.5.7（面板）和 ax-library-rs（后台）。library/rust-src 是后台源码副本，发版时自动核对一致。build-local 只剩历史，不再当源码用。
+
+## 1.5.64 / 后台 2.6.19 改动（SHELL 22，必须关 PR 用安装包重装）
+- 歌曲库波形列表：`renderSongs` / `paintLibrary` / `fillLibWaves`，波形图由 `lib/waveImage.js` 生成 1 位 PNG，数据存 localStorage `ax-lib-waves`。只扫可见行，同时最多 2 首。
+- 选段：`regions` 存比例；`markRegion` 管 I/O；`cutWav` 裁 WAV（两头 8 毫秒渐变），文件名「歌名 选段N (编号).wav」，没用过的选段会被覆盖，用过的不动。`CUT_NAME` 让选段不进自动归档。
+- 打开后台：`openBackend` 在数据目录写 `open-backend.cmd` 再 `shell.openPath`。所以 manifest 的 launchProcess 加了 `.cmd`。位置优先用 `/health` 返回的 `exe`，其次是默认安装位置。
+- 误报失联：监控把各机时间换算成共享盘写入时间，却和本机时钟比；2026-12-25 实测服务器比本机慢 505 秒，超过 2 分钟界限。`fleet.rs` 的 `skew` 用刚写好的本机报告量出时差再补上。
+- 待实机验证：PR 里波形显示、I/O 键会不会被 PR 截走、拖选段到时间线、`.cmd` 的确认框、老版本 PR。
 
 ## 1.5.63 改动（只改面板）
 - 旧逻辑只找名字带 MX 的空轨，MX 1–3 有素材时会选中空的 MX REVERB。现在 lib/premiere.js 的 tracks() 按小旺仔导出的规则定角色（轨道名 → 素材名），pickMusicTrack() 按要放的时间段挑冲突最少的音乐轨。

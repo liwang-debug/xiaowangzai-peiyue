@@ -123,7 +123,9 @@ impl App {
         match path {
             "/health" => Ok(json!({"ok": true, "service": "ax-suno-library", "version": VERSION, "port": self.port,
                                    "tracks": self.store.count()?, "root": self.store.root()?,
-                                   "uptime": self.started.elapsed().as_secs()})),
+                                   "uptime": self.started.elapsed().as_secs(),
+                                   // 面板记下来，后台退出后能从面板重新打开
+                                   "exe": std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()})),
             "/stats" => self.store.stats(),
             "/tracks" => {
                 let needle = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();

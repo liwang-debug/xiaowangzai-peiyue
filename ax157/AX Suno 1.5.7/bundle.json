@@ -1,7 +1,7 @@
 {
   "name": "AX Suno 配乐",
-  "version": "1.5.63",
-  "shell": 21,
+  "version": "1.5.64",
+  "shell": 22,
   "html": "app.html",
   "css": [
     "style.css"
@@ -18,6 +18,7 @@
     "lib/bridge.js",
     "lib/estimate.js",
     "lib/wav.js",
+    "lib/waveImage.js",
     "lib/suno.js",
     "lib/premiere.js",
     "lib/localLibrary.js",

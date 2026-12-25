@@ -138,4 +138,27 @@ function wavePeaks(input, count) {
   return bars.map((bar) => Math.round(bar * 100 / loudest));
 }
 
-module.exports = { inspectWav, conformWav, wavePeaks };
+// 按 I/O 点切一段原曲。音量不变，只在两头加 8 毫秒渐变防爆音
+function cutWav(input, from, to) {
+  const { sampleRate, blockSize, channels, width, format, chunks, data, frames } = inspectWav(input);
+  const first = Math.max(0, Math.min(frames, Math.round(from * sampleRate))), last = Math.max(first, Math.min(frames, Math.round(to * sampleRate)));
+  const count = last - first, bytes = count * blockSize;
+  if (count < sampleRate * .1) throw new SunoError('选的这段太短，请重新打 I/O 点。');
+  const fmt = chunks.find((chunk) => chunk.id === 'fmt '), head = input.subarray(fmt.offset, fmt.next);
+  const out = new Uint8Array(12 + head.length + 8 + bytes + (bytes % 2)), view = new DataView(out.buffer);
+  const put = (at, text) => { for (let i = 0; i < 4; i++) out[at + i] = text.charCodeAt(i); };
+  put(0, 'RIFF'); view.setUint32(4, out.length - 8, true); put(8, 'WAVE');
+  out.set(head, 12);
+  const at = 12 + head.length;
+  put(at, 'data'); view.setUint32(at + 4, bytes, true);
+  out.set(input.subarray(data.start + first * blockSize, data.start + last * blockSize), at + 8);
+  const fade = Math.min(Math.round(sampleRate * .008), count >> 1);
+  for (let i = 0; i < fade; i++) for (const frame of [i, count - 1 - i]) for (let c = 0; c < channels; c++) {
+    const offset = at + 8 + frame * blockSize + c * width;
+    if (format === 3) view.setFloat32(offset, view.getFloat32(offset, true) * i / fade, true);
+    else writeInt(view, offset, width, Math.round(readInt(view, offset, width) * i / fade));
+  }
+  return { audio: out, duration: count / sampleRate };
+}
+
+module.exports = { inspectWav, conformWav, cutWav, wavePeaks };
