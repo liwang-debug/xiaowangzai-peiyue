@@ -9,7 +9,7 @@ function fixture(){
   const byId=id=>fields[id]??={style:{},value:''};
   const episode={id:'P/A',duration:65};
   const deps={episode,byId,textOf:id=>byId(id).value,chosen:()=>undefined,season:null,
-    cueMarks:{},pieces:[{start:0,end:65,prompt:'draft'}],srtText:'',autoSrt:false,
+    cueMarks:{},pieces:[{start:0,end:65,prompt:'draft'}],srtText:'',autoSrt:false,trackManual:false,
     job:{sequence:'P/A',clips:[{id:'take2'}],picks:{1:'take2'}},fitJob:()=>{},
     showScript:v=>byId('synopsis').value=v,
     localStorage:{setItem:(k,v)=>local.set(k,v),getItem:k=>local.get(k)},

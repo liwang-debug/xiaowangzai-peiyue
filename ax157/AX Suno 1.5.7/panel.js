@@ -14,7 +14,7 @@ const { fitSpeech } = require('./lib/speech.js');
 const { writeSunoPrompts } = require('./lib/sunoPrompt.js');
 const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
 const { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines } = require('./lib/tree.js');
-const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, checkMusicSlot } = require('./lib/premiere.js');
+const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, pickMusicTrack, checkMusicSlot } = require('./lib/premiere.js');
 const {
   MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
   parseCues, cueFromPlan, matchCues, serialize, deserialize, libraryStats,
@@ -401,6 +401,7 @@ function refresh() {
   const picks = partPicks();
   byId('job-status').textContent = job ? `${descriptions[job.status] ?? job.status}${job.message ? ` · ${job.message}` : ''}` : '暂无生成任务';
   turnOff(byId('preview'), busy || !ready.length);
+  followTrack();
   const selected=selectedTakes();
   turnOff(byId('import'), busy || !selected.length || !byId('track').value);
   byId('import').textContent = selected.length ? '按时间顺序导入已选 '+selected.length+' 首' : '请先选好要用的版本';
@@ -417,19 +418,64 @@ function refresh() {
   renderTree();
 }
 
-let trackSequence;
+let trackSequence, trackChoices = [], trackManual = false, trackKey = '';
+// 要放歌的时间段：选好版本的看那几首，没选的看分段，都没有就按整集
+function trackWants(clips = selectedTakes()) {
+  const whole = { start: 0, end: episode?.duration ?? 0 };
+  if (clips.length) return clips.map((clip) => ({ ...(job?.parts ? job.parts.find((part) => part.n === clip.part) ?? whole : whole), id: clip.id }));
+  const parts = job?.parts?.length ? job.parts : pieces;
+  return parts.length ? parts : [whole];
+}
+// 自动挑音乐轨。用户手动选过就不动；返回现在用的轨
+function aimTrack(clips) {
+  const select = byId('track');
+  if (trackManual) return select.value;
+  const wants = trackWants(clips), found = pickMusicTrack(trackChoices, wants);
+  if (found) select.value = String(found.choice.index);
+  showTrackNote(found, wants);
+  return select.value;
+}
+function showTrackNote(found, wants) {
+  const music = trackChoices.filter((item) => item.music), skipped = trackChoices.filter((item) => item.role === 'aux');
+  const note = [];
+  if (!music.length) note.push('没认出本集的音乐轨，请手动选一条，或在 PR 里把轨道改名为 MX 1。');
+  else {
+    note.push('认出音乐轨：' + music.map((item) => item.name).join('、') + '。');
+    if (trackManual) note.push('现在用你手动选的轨。');
+    else if (found?.blocked.length) note.push(wants.length > 1
+      ? '有 ' + found.blocked.length + ' 段的位置在这条轨上已有素材，导入时会逐首换空着的音乐轨。'
+      : '要放的位置已有素材，请先移开或在 PR 加一条 MX 轨。');
+    else if (found) note.push('已选 ' + found.choice.name + '，要放的位置是空的。');
+  }
+  if (skipped.length) note.push('混响和子混音轨不放音乐：' + skipped.map((item) => item.name).join('、') + '。');
+  byId('track-note').textContent = note.join('');
+}
+// 界面刷新时，选的版本或时间线变了才重新挑；处理中不换轨
+function followTrack() {
+  if (busy || !trackChoices.length || trackSequence !== episode?.id) return;
+  const key = JSON.stringify([trackManual, trackWants().map(({ start, end, id }) => [start, end, id])]);
+  if (key === trackKey) return;
+  trackKey = key;
+  if (trackManual) showTrackNote(null, []); else aimTrack();
+}
 async function showTracks() {
   const current=await readSequence(ppro);
   const choices = await tracks(ppro,current.sequence,job?.sequence===current.id ? job.placedMusic : undefined); // 每次重新取，编辑后旧序列对象会失效
+  trackChoices = choices;
   trackLabels = new Map(choices.map((track) => [String(track.index), track.name]));
-  const options = choices.map((track) => ({ value: String(track.index), label: track.name + (track.others ? ' · 已有素材' : '') }));
-  const firstMusic=choices.find(t=>!t.others && (t.music || /^(mx|bgm|music)([^a-z]|$)|音乐|配乐/i.test(t.name)));
-  const main=options.slice();
-  if (firstMusic) main.unshift(...main.splice(choices.indexOf(firstMusic),1));
-  else if (main.length) main.unshift({value:'',label:'请选择目标音乐轨'});
+  const options = choices.map((track) => ({ value: String(track.index), label: track.name
+    + (track.role === 'aux' ? ' · 混响或子混音轨' : track.others ? ' · 已有素材' : '') }));
+  const main = options.slice();
+  if (main.length && !choices.some((track) => track.music)) main.unshift({value:'',label:'请选择目标音乐轨'});
+  const before = byId('track').value;
   setOptions(byId('track'), main, '没有可用的音乐轨，请在 PR 加一条');
-  if (trackSequence!==current.id) byId('track').value=main[0]?.value ?? '';
+  const switched = trackSequence !== current.id;
+  // 换了集，或手动选的轨已经不在了：回到自动识别
+  if (switched || (trackManual && !trackLabels.has(before))) trackManual = false;
+  if (switched) byId('track').value = main[0]?.value ?? '';
   trackSequence=current.id;
+  trackKey = '';
+  if (switched) aimTrack();
   if (byId('local-track')) setOptions(byId('local-track'), options.filter((_,i)=>!choices[i].occupied), '没有空音轨，请在 PR 加一条');
 }
 
@@ -485,7 +531,7 @@ function draftNote(prefix, time) {
 function snapshot() {
   return { id: episode.id, duration: episode.duration, book: season?.file, chapter: chosen()?.key,
     synopsis: textOf('synopsis'), brief: textOf('brief'), cues: textOf('cues'), prompt: textOf('prompt'),
-    marks: cueMarks, pieces, mode: byId('prompt-mode').value, track: byId('track').value,
+    marks: cueMarks, pieces, mode: byId('prompt-mode').value, track: byId('track').value, trackManual,
     srt: autoSrt ? '' : srtText, job: job?.sequence === episode.id ? job : null };
 }
 function persistDraft(manual = false) {
@@ -558,7 +604,14 @@ on('save-progress', async () => {
   keepEpisode();
   await persistDraft(true);
 });
-byId('track').addEventListener('change', () => persistDraft());
+byId('track').addEventListener('change', () => { trackManual = Boolean(byId('track').value); persistDraft(); });
+on('track-auto', async () => {
+  await currentEpisode();
+  trackManual = false;
+  await showTracks();
+  aimTrack();
+  notice(byId('track-note').textContent);
+});
 
 function syncSequence() {
   if (!syncing) syncing = syncNow().finally(() => { syncing = null; });
@@ -614,7 +667,8 @@ async function syncNow() {
   draftReady = true;
   await loadSpeech();
   await showTracks();
-  if (restored && trackLabels.has(saved.state.track)) byId('track').value = saved.state.track;
+  // 只恢复手动选过的轨；以前自动选的（可能是混响轨）重新识别
+  if (restored && saved.state.trackManual && trackLabels.has(saved.state.track)) { byId('track').value = saved.state.track; trackManual = true; }
   refresh();
   if (job?.status === 'generating') schedulePoll();
   if (changed && restored) draftLast = JSON.stringify(snapshot());
@@ -1330,9 +1384,12 @@ async function importPieces(current, trackValue) {
   if (!list.length) throw new Error('请先在配乐方案选择版本。');
   if (!trackValue) throw new Error('请选择目标音乐轨。');
   stopSound();
+  if (!trackManual) await showTracks();
   let count=0;
   for (const clip of list) {
-    if (job!==owner || byId('track').value!==trackValue) throw new Error('任务或音轨已变化，已停止后续导入。');
+    if (job!==owner || (trackManual && byId('track').value!==trackValue)) throw new Error('任务或音轨已变化，已停止后续导入。');
+    // 自动识别时逐首挑：这一段在哪条音乐轨上空着就放哪条
+    if (!trackManual) trackValue=aimTrack([clip]);
     try {
       await runPlacement(clip,count ? await currentEpisode() : current,trackValue);
       count++;
@@ -1386,7 +1443,7 @@ function selectedTakes(){
 }
 function placementState(clip) {
   const state=placementStates.get(clip.id);
-  return state?.owner===job && state.track===byId('track').value ? state : null;
+  return state?.owner===job && (!trackManual || state.track===byId('track').value) ? state : null;
 }
 // 只上报分类编号，不带路径、歌名和原文。编号和后台设备页的说明对应
 const placeReasons=[/已有|其他素材|MP3/,/转场/,/序列已变化|序列或候选|音乐轨已变化|目标轨已变化/,/素材箱|拒绝导入/,/持续失效|no longer valid/,/锁定|覆盖编辑|裁短/,/确认写入/,/下载|Suno|桥接|登录/];
@@ -1460,13 +1517,15 @@ async function placeChosen(clip,current,value,progress) {
 async function useAndPlace(clip) {
   if (busy) {notice('正在处理上一个操作，请稍后再试。');return;}
   if (!job?.clips.some(c=>c.id===clip.id && c.completed)) {notice('这首还没有生成完成。',true);return;}
-  const value=byId('track').value, owner=job;
+  let value=byId('track').value;
+  const owner=job;
   busy=true;
   try {
     stopSound();
     if (job.picks?.[clip.part ?? 0]!==clip.id) useTake(clip);
     const current=await currentEpisode();
     if (owner!==job) throw new Error('任务已变化，请重新选择。');
+    if (!trackManual) { await showTracks(); value=aimTrack([clip]); }   // 刚在 PR 里挪过素材也按最新的算
     await runPlacement(clip,current,value);
   } catch (error) {
     if (owner===job && placementState(clip)?.phase!=='done') placementStep(clip,value,'error',friendly(error));
@@ -1892,9 +1951,15 @@ async function toPlayhead(path, duration, title) {
   const value = byId('track').value;
   if (!value || !trackLabels.has(value)) throw new Error('请先在「候选落轨」选好音乐轨。');
   notice(`正在把「${title}」放到播放头…`);
-  const placed = await placeAtPlayhead(ppro, Number(value), path, Number(duration), trackLabels.get(value));
+  // 自动识别时，这条轨的播放头后面放不下，就试下一条音乐轨
+  const order = trackManual ? [value] : [...new Set([value, ...trackChoices.filter((item) => item.music).map((item) => String(item.index))])];
+  let placed, used;
+  for (used of order) {
+    try { placed = await placeAtPlayhead(ppro, Number(used), path, Number(duration), trackLabels.get(used)); break; }
+    catch (error) { if (used === order.at(-1) || !/播放头后面这段已有素材/.test(error.message)) throw error; }
+  }
   await showTracks();
-  notice(`已把「${title}」放到 ${stamp(placed.at)}，${trackLabels.get(value) ?? '所选轨'}。可在 PR 里撤销。`);
+  notice(`已把「${title}」放到 ${stamp(placed.at)}，${trackLabels.get(used) ?? '所选轨'}。可在 PR 里撤销。`);
 }
 async function playheadClick(button, work) {
   if (busy || button.disabled) { notice('正在处理上一个操作，请稍后再试。'); return; }
@@ -3452,7 +3517,9 @@ on('lib-place', async () => {
   const current = await currentEpisode();
   const first = songs.find((item) => item.checked);
   if (!first) throw new Error('请先勾选一首。');
-  const trackValue = byId('track').value;
+  // 整首从 0 秒放要一条空轨
+  const empty = trackManual ? null : trackChoices.find((item) => item.music && !item.occupied) ?? trackChoices.find((item) => item.role === 'empty');
+  const trackValue = empty ? String(empty.index) : byId('track').value;
   if (!trackValue) throw new Error('没有空音轨。请在 PR 加一条空轨后点「刷新」。');
   if (!await musicFolder()) throw new Error('请先选择保存位置。');
   const format = downloadFormat();

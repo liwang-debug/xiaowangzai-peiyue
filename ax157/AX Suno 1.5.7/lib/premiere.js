@@ -143,8 +143,36 @@ async function trackName(track) {
   }
 }
 
-// AX 模板：配乐放 MX 1 → MX 2 → MX 3 → MX，其余空轨排在后面备选
+// ---------- 识别音乐轨（规则照小旺仔导出）：先看轨道名，再看轨上素材的名字 ----------
+// 混响、子混音、参考轨名字里常带 MX，要最先排除
+const ROLE_RULES = [
+  ['aux', /混响|子混音|总线|(^|[^a-z])(reverb|verb|delay|sub(mix)?|bus|aux|send|return)([^a-z]|$)/i],
+  ['ignore', /参考|废弃|不用|备用|临时|(^|[^a-z])(ref(erence)?|guide|temp|scratch)([^a-z]|$)/i],
+  ['amb', /环境|氛围|底噪|空气声|(^|[^a-z])(amb|ambien(ce|t)|room ?tone|bg ?noise|atmos?)([^a-z]|$)/i],
+  ['mx', /音乐|配乐|背景乐|歌曲|主题曲|(^|[^a-z])(mx|bgm|music|score|song)([^a-z]|$)/i],
+  ['sfx', /音效|效果声|拟音|(^|[^a-z])(sfx|fx|foley|effects?)([^a-z]|$)/i],
+  ['dx', /对白|台词|对话|人声|旁白|配音|同期|(^|[^a-z])(dx|dia(log(ue)?)?|vo|voice|vox)([^a-z]|$)/i],
+];
+const roleOf = (text) => ROLE_RULES.find(([, rule]) => rule.test(String(text || '')))?.[0];
+function trackRole(name, files) {
+  const named = roleOf(name);
+  if (named) return named;
+  if (!files.length) return 'empty';
+  // 轨道没起名：一半以上的素材像音乐才算
+  const music = files.filter((file) => sunoFile.test(file) || roleOf(file) === 'mx').length;
+  return music * 2 >= files.length ? 'mx' : 'other';
+}
+
+// AX 模板：配乐放 MX 1 → MX 2 → MX 3 → MX，然后是其他音乐轨、空轨，混响这类轨垫底
 const mxRank = (name) => ['MX 1', 'MX 2', 'MX 3', 'MX'].indexOf(name.toUpperCase());
+
+async function clipFile(ppro, clip) {
+  let item, path = '', name = '';
+  try { item = await clip.getProjectItem(); path = await clipPath(ppro, item); } catch (error) { if (invalidObject(error)) throw error; }
+  if (path) return path;
+  try { name = typeof clip.getName === 'function' ? await clip.getName() : item?.name; } catch { /* 没有名字 */ }
+  return String(name || '');
+}
 
 async function tracks(ppro, sequence, retained = {}) {
   const result = [];
@@ -153,17 +181,45 @@ async function tracks(ppro, sequence, retained = {}) {
     const track = await sequence.getAudioTrack(index);
     const items = await trackItems(ppro, track);
     const name = await trackName(track);
+    const files = [];
+    if (!roleOf(name)) for (const clip of items.clips.slice(0, 12)) files.push((await clipFile(ppro, clip)).split('/').pop());
+    const role = trackRole(name, files);
+    const music = role === 'mx';
     // 有素材的音乐轨也列出来：落轨时只看要写入的那一段是不是空的
     const others = items.occupied && !retained[index]?.length;
-    if (others && !musicTrack.test(name)) continue;
-    const rank = mxRank(name);
-    if (others) {
-      result.push({ index, occupied:true, others, name: `${name}（A${index + 1}）`, music: rank >= 0, rank: 1000 + index });
-      continue;
+    if (others && !music) continue;
+    const used = [];
+    if (music) {
+      for (const clip of items.clips) {
+        const [start, end] = await span(clip);
+        const path = await clipFile(ppro, clip);
+        const id = (retained[index] ?? []).find((r) => mediaPath(r.path) === path && Math.abs(r.seconds - start) < .05)?.id;
+        // 读不到时间的按整条占满算
+        used.push(Number.isFinite(start) && Number.isFinite(end) ? { start, end, path, id } : { start: 0, end: Infinity, path, id });
+      }
     }
-    result.push({ index, occupied:items.occupied, name: name ? `${name}（A${index + 1}）` : `A${index + 1}`, music: rank >= 0, rank: rank >= 0 ? rank : 10 + index });
+    const order = mxRank(name);
+    const rank = music ? (order >= 0 ? order : 10 + index) : role === 'aux' || role === 'ignore' ? 3000 + index : 1000 + index;
+    result.push({ index, occupied: items.occupied, ...(others ? { others } : {}), name: name ? `${name}（A${index + 1}）` : `A${index + 1}`, role, music, used, rank });
   }
   return result.sort((a, b) => a.rank - b.rank);
+}
+
+// 从认出的音乐轨里挑一条：wants = [{ start, end, id? }] 是要放歌的时间段。
+// 冲突最少的优先，其次是已经放着这些歌的轨，再按 MX 1、2、3 的顺序。没认出音乐轨返回 null
+function pickMusicTrack(choices, wants) {
+  let best = null;
+  for (const choice of choices.filter((item) => item.music)) {
+    let mine = 0;
+    const blocked = wants.filter((want) => {
+      const own = (clip) => want.id && Math.abs(clip.start - want.start) < .05
+        && (clip.id === want.id || clip.path.split('/').pop().includes('-' + String(want.id).toLowerCase() + '-'));
+      if (choice.used.some(own)) { mine++; return false; }
+      return choice.used.some((clip) => clip.end > want.start + .05 && clip.start < want.end - .05);
+    });
+    if (!best || blocked.length < best.blocked.length || (blocked.length === best.blocked.length && mine > best.mine)) best = { choice, blocked, mine };
+  }
+  return best;
 }
 
 const musicBin = '04 音乐';
@@ -625,4 +681,4 @@ async function timelineMusic(ppro) {
   return [...found.values()];
 }
 
-module.exports = { checkMusicSlot, readCut, timelineMark, timelineMusic, readSequence, tracks, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, binName };
+module.exports = { checkMusicSlot, readCut, timelineMark, timelineMusic, readSequence, tracks, pickMusicTrack, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, binName };
