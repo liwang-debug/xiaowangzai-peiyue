@@ -272,3 +272,5 @@ body.busy #axPanel .btn.working { background-color: #13302c; border-color: #3fd3
 .full-line { line-height: 21px; font-size: 13px; font-weight: 400; }
 
 #axPanel .btn.take-head-place { margin: 6px 0 0; padding: 4px 10px; font-size: 12px; color: #a9ecd6; background-color: #13302c; border-color: transparent; border-radius: 7px; }
+.upm-row { margin-top: 4px; }
+#axPanel .upm-row .btn { margin-left: 6px; }

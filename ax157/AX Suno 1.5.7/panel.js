@@ -13,6 +13,7 @@ const { bridgeEstimate, bridgeEstimateText } = require('./lib/estimate.js');
 const { analyzeEpisode, srtLines } = require('./lib/analyze.js');
 const { fitSpeech } = require('./lib/speech.js');
 const { writeSunoPrompts } = require('./lib/sunoPrompt.js');
+const { TERMS: UPM_TERMS, upmUrl, upmMoods } = require('./lib/upm.js');
 const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
 const { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines } = require('./lib/tree.js');
 const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, pickMusicTrack, checkMusicSlot } = require('./lib/premiere.js');
@@ -2883,18 +2884,20 @@ byId('workspace').addEventListener('scroll',()=>{scrolledAt=Date.now();queueShel
 function renderShelf() {
   findSuggested();
   const spans = spansNow();
+  const upmCues = cueRows(textOf('cues')).map(withMark);
   for (const n of [0, ...PIECES]) {
     const box = byId(`shelf-${n}`);
     const at = threeMode() ? n - 1 : n === 0 ? 0 : -1;
     const list = at >= 0 && spans[at] ? suggested[at] ?? [] : [];
     const rows = list.map(({ song, reasons }) => [song, `${song.title}${Number.isFinite(song.duration) ? ` · ${clock(song.duration)}` : ''} · ${reasons.join('、')}`, Boolean(job?.clips.some((clip) => clip.id === song.id))]);
-    const seen = JSON.stringify(rows.map(([song, text, added]) => [song.id, text, added]));
+    const span = at >= 0 ? spans[at] : undefined;
+    const moods = span ? upmMoods(upmCues.filter((cue) => cue.time >= span.start && cue.time < span.end)) : [];
+    const seen = JSON.stringify([rows.map(([song, text, added]) => [song.id, text, added]), moods]);
     if (box.shelfSeen === seen) continue;
     box.shelfSeen = seen;
     box.listenButtons=[];
     while (box.firstChild) box.removeChild(box.firstChild);
-    if (!rows.length) continue;
-    box.append(part('p', 'take-note', '歌曲库里合适的（不用花积分生成）'));
+    if (rows.length) box.append(part('p', 'take-note', '歌曲库里合适的（不用花积分生成）'));
     for (const [song, text, added] of rows) {
       const row = part('div', 'shelf-row');
       const add = part('button', 'take-use', added ? '✓ 已加入' : '加入候选');
@@ -2905,6 +2908,17 @@ function renderShelf() {
       });
       row.append(part('span', 'take-title', text), songListenButton(box,song,'take-use shelf-listen'), add);
       box.append(row,makeShelfSeek(box.listenButtons[box.listenButtons.length-1]));
+    }
+    if (moods.length) {
+      const row = part('div', 'shelf-row upm-row');
+      row.append(part('span', 'take-title', '去 UPM 找'));
+      for (const id of moods) {
+        const go = part('button', 'take-use', MOOD_BY_ID.get(id).label);
+        go.title = UPM_TERMS[id];
+        go.addEventListener('click', () => { openUpm(UPM_TERMS[id]).catch((error) => notice(friendly(error), true)); });
+        row.append(go);
+      }
+      box.append(row);
     }
   }
   showListenButtons();
@@ -3744,8 +3758,60 @@ on('batch-start', async () => {
 
 byId('batch-cancel').addEventListener('click', () => { if (batch) { batch.cancel(); notice('已取消排队中的歌，正在下的几首会下完。'); } });
 
+// ---------- UPM：打开网站搜索，等浏览器下好后导入 ----------
+const upmFolderKey = 'ax-upm-folder';
+let upmFolder;
+async function pickUpmFolder(fresh) {
+  if (!fresh && upmFolder) return upmFolder;
+  let token = '';
+  try { token = localStorage.getItem(upmFolderKey) || ''; } catch { /* 重新选 */ }
+  if (!fresh && token) {
+    try { upmFolder = await fs.getEntryForPersistentToken(token); await upmFolder.getEntries(); return upmFolder; } catch { upmFolder = undefined; }
+  }
+  notice('请选浏览器平时存下载文件的文件夹，一般是「下载」。只用选一次。');
+  const picked = await fs.getFolder();
+  if (!picked) return null;
+  upmFolder = picked;
+  try { localStorage.setItem(upmFolderKey, await fs.createPersistentToken(picked)); } catch { /* 下次再选 */ }
+  return picked;
+}
+// 下载文件夹常被清空：先复制到后台设的保存位置再导入，免得以后素材离线
+async function keepUpmFile(entry) {
+  await refreshMusic().catch(() => {});
+  if (!batchFolder || batchFolder.nativePath === upmFolder?.nativePath) return entry.nativePath;
+  const bytes = new Uint8Array(await entry.read({ format: binary }));
+  const [, stem, kind] = entry.name.match(/^(.*)\.([^.]+)$/);
+  for (let n = 1; n < 50; n++) {
+    const name = n === 1 ? entry.name : `${stem} (${n}).${kind}`;
+    if (!await exists(batchFolder, name)) return writeBytes(batchFolder, name, bytes);
+    const old = await batchFolder.getEntry(name);
+    if ((await old.getMetadata()).size === bytes.length) return old.nativePath;
+  }
+  return entry.nativePath;
+}
+async function openUpm(text) {
+  const words = String(text ?? '').trim();
+  if (!words) throw new Error('先写搜索词，例如 tense drama。');
+  if (/[\u3400-\u9fff]/.test(words)) throw new Error('UPM 只认英文，请写英文搜索词，例如 tense drama。');
+  const current = await currentEpisode();
+  const folder = await pickUpmFolder(false);
+  if (!folder) return;
+  await startWatch(folder, current.name, 'upm-status', 'UPM ', keepUpmFile);
+  const failure = await shell.openExternal(upmUrl(words), '在 UPM 网站搜索音乐');
+  if (failure) { watcher?.stop(); throw new Error('没能打开浏览器，请再点一次。'); }
+  notice(`已在浏览器打开 UPM 搜索「${words}」。登录后点下载，下载好会自动导入本集素材箱。`);
+}
+on('upm-open', () => openUpm(textOf('upm-query')));
+on('upm-folder', async () => {
+  const folder = await pickUpmFolder(true);
+  if (!folder) return;
+  if (watcher) watcher.stop();
+  byId('upm-status').textContent = `下载文件夹：${folder.nativePath}`;
+  notice('已记住下载文件夹。');
+});
+
 // 监视保存位置：出现新的 mp3/wav（大小两次不变，说明浏览器下完了）就导入本集；30 分钟后自动停
-async function startWatch(folder, episodeName, statusId = 'watch-status', source = '网页') {
+async function startWatch(folder, episodeName, statusId = 'watch-status', source = '网页', keep = (entry) => entry.nativePath) {
   if (watcher) watcher.stop();
   let stopped = false;
   const seen = new Set();
@@ -3761,12 +3827,16 @@ async function startWatch(folder, episodeName, statusId = 'watch-status', source
     while (!stopped && Date.now() < deadline) {
       await new Promise((done) => setTimeout(done, 3000));
       for (const entry of await folder.getEntries()) {
-        if (seen.has(entry.name) || CUT_NAME.test(entry.name) || !/\.(mp3|wav|m4a)$/i.test(entry.name)) continue;
+        if (!seen.has(entry.name) && source !== '网页' && /\.zip$/i.test(entry.name)) {
+          seen.add(entry.name);
+          notice(`「${entry.name}」是压缩包，请解压到同一个文件夹（直接放在里面），会自动导入。`, true);
+        }
+        if (seen.has(entry.name) || CUT_NAME.test(entry.name) || !/\.(mp3|wav|m4a|aiff?)$/i.test(entry.name)) continue;
         const size = await sizeOf(entry);
         if (size > 0 && sizes.get(entry.name) === size) {
           seen.add(entry.name);
           try {
-            const result = await importToEpisode(ppro, [entry.nativePath], episodeName);
+            const result = await importToEpisode(ppro, [await keep(entry)], episodeName);
             notice(`已自动导入${source}下载的「${entry.name}」到「04 音乐 / ${result.bin}」。`);
             status.textContent = `已导入「${entry.name}」，继续等待下一首…`;
           } catch (error) {
