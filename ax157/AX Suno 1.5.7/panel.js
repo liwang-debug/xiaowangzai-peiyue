@@ -12,7 +12,8 @@ const { clock, makePrompt, piecePrompts, srtTimes } = require('./lib/score.js');
 const { bridgeEstimate, bridgeEstimateText } = require('./lib/estimate.js');
 const { analyzeEpisode, srtLines } = require('./lib/analyze.js');
 const { fitSpeech } = require('./lib/speech.js');
-const { writeSunoPrompts } = require('./lib/sunoPrompt.js');
+const { writeSunoPrompts, writeUpmPlans } = require('./lib/sunoPrompt.js');
+const { hasVoice } = require('./lib/musicSkill.js');
 const { TERMS: UPM_TERMS, upmUrl, upmMoods } = require('./lib/upm.js');
 const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
 const { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines } = require('./lib/tree.js');
@@ -1247,6 +1248,7 @@ function renderPieces() {
   if (three && pieces.length && pieces.length<3) byId('piece-hint').textContent+=' 这是旧方案，重新点「分析本集」可按 3–5 首重分。';
   if (three && pieces.length>=3 && episode?.duration<45) byId('piece-hint').textContent+=' 短段按至少 15 秒生成，自动导入时裁短。';
   showRewrite();
+  byId('upm-plan').style.display = three && pieces.some((piece) => !piece.upm) ? 'flex' : 'none';
   for (const n of PIECES) {
     const piece = pieces[n - 1];
     byId(`piece-field-${n}`).style.display = piece ? 'block' : 'none';
@@ -2395,6 +2397,23 @@ on('write-prompt', async () => {
   notice(failed ? `没能按音乐 skill 写：${failed} 先放了按剧情点拼的草稿，可以再点一次。` : `${count}提示词已写好，可修改后再生成。`, Boolean(failed));
 });
 
+// 以前分析的集没有 UPM 方案：单独补，不动提示词
+on('upm-plan', async () => {
+  const current = await currentEpisode();
+  if (!threeMode() || !pieces.length) throw new Error('还没有分段：先点「分析本集」。');
+  const split = () => JSON.stringify(pieces.map((piece) => [piece.start, piece.end]));
+  const before = split();
+  const model = await requireLlm();
+  notice(`正在用 ${model} 写 UPM 找歌方案（约 20–60 秒）…`);
+  const plans = await writeUpmPlans({ ask: askModel, duration: current.duration, name: current.name, brief: textOf('brief'),
+    cues: cuesInCut(current.duration), marks: cueMarks, synopsis: textOf('synopsis'), pieces, cut: await cutNow() });
+  if (episode?.id !== current.id || split() !== before) throw new Error('分段刚才变了，请再点一次。');
+  usePieces(pieces.map((piece, i) => ({ ...piece, upm: plans[i] ?? piece.upm })));
+  keepEpisode();
+  const missing = plans.filter((plan) => !plan).length;
+  notice(missing ? `UPM 方案写好了，还有 ${missing} 首没写出来，可以再点一次。` : 'UPM 方案写好了，在每首下面。', Boolean(missing));
+});
+
 on('srt', async () => {
   const current = await currentEpisode();
   const file = await fs.getFileForOpening({ types: ['srt'] });
@@ -2881,6 +2900,38 @@ function queueShelfWarm() {
   if (view==='score') shelfWarmTimer=setTimeout(()=>{if(shelfTargets().length) void checkWarm();},220);
 }
 byId('workspace').addEventListener('scroll',()=>{scrolledAt=Date.now();queueShelfWarm();});
+// 每首的 UPM 找歌方案：看走向和交接，点整句或关键词去网站搜
+function drawUpmPlan(box, plan, n, voice) {
+  const card = part('div', 'upm-card');
+  const filters = [voice ? '' : '纯音乐', plan.bpm ? '速度' : ''].filter(Boolean);
+  const go = (text, look) => () => { openUpm(text, look).catch((error) => notice(friendly(error), true)); };
+  card.append(part('p', 'upm-name', `UPM 方案 · M${n}${plan.label ? ` ${plan.label}` : ''}`));
+  for (const [label, text] of [['入出', `${stamp(plan.in)} → ${stamp(plan.out)}`], ['走向', plan.flow], ['风格', plan.style], ['交接', plan.handoff],
+    ['筛选', [voice ? '可带无词吟唱' : 'Instrumental', plan.bpm ? `${plan.bpm[0]}–${plan.bpm[1]} BPM` : '', plan.mood].filter(Boolean).join(' · ')]]) {
+    if (!text) continue;
+    const row = part('div', 'upm-line');
+    row.append(part('span', 'upm-label', label), part('span', 'upm-text', text));
+    card.append(row);
+  }
+  if (plan.search) {
+    card.append(part('p', 'upm-search', plan.search));
+    const whole = part('button', 'full', '用整句搜（要先登录 UPM）');
+    whole.addEventListener('click', go(plan.search, { sentence: true }));
+    card.append(whole);
+  }
+  if (plan.keywords.length) {
+    card.append(part('p', 'take-note', `或者用关键词，一次搜一个${filters.length ? `（已带${filters.join('和')}筛选）` : ''}`));
+    const words = part('div', 'upm-words');
+    for (const word of plan.keywords) {
+      const one = part('button', 'take-use', word);
+      one.addEventListener('click', go(word, { instrumental: !voice, bpm: plan.bpm }));
+      words.append(one);
+    }
+    card.append(words);
+  }
+  box.append(card);
+}
+
 function renderShelf() {
   findSuggested();
   const spans = spansNow();
@@ -2891,8 +2942,10 @@ function renderShelf() {
     const list = at >= 0 && spans[at] ? suggested[at] ?? [] : [];
     const rows = list.map(({ song, reasons }) => [song, `${song.title}${Number.isFinite(song.duration) ? ` · ${clock(song.duration)}` : ''} · ${reasons.join('、')}`, Boolean(job?.clips.some((clip) => clip.id === song.id))]);
     const span = at >= 0 ? spans[at] : undefined;
-    const moods = span ? upmMoods(upmCues.filter((cue) => cue.time >= span.start && cue.time < span.end)) : [];
-    const seen = JSON.stringify([rows.map(([song, text, added]) => [song.id, text, added]), moods]);
+    const plan = threeMode() && span ? pieces[at]?.upm : undefined;
+    const voice = Boolean(plan) && hasVoice(pieces[at].prompt);
+    const moods = span && !plan ? upmMoods(upmCues.filter((cue) => cue.time >= span.start && cue.time < span.end)) : [];
+    const seen = JSON.stringify([rows.map(([song, text, added]) => [song.id, text, added]), moods, plan, voice]);
     if (box.shelfSeen === seen) continue;
     box.shelfSeen = seen;
     box.listenButtons=[];
@@ -2909,6 +2962,7 @@ function renderShelf() {
       row.append(part('span', 'take-title', text), songListenButton(box,song,'take-use shelf-listen'), add);
       box.append(row,makeShelfSeek(box.listenButtons[box.listenButtons.length-1]));
     }
+    if (plan) drawUpmPlan(box, plan, n, voice);
     if (moods.length) {
       const row = part('div', 'shelf-row upm-row');
       row.append(part('span', 'take-title', '去 UPM 找'));
@@ -3789,7 +3843,7 @@ async function keepUpmFile(entry) {
   }
   return entry.nativePath;
 }
-async function openUpm(text) {
+async function openUpm(text, look) {
   const words = String(text ?? '').trim();
   if (!words) throw new Error('先写搜索词，例如 tense drama。');
   if (/[\u3400-\u9fff]/.test(words)) throw new Error('UPM 只认英文，请写英文搜索词，例如 tense drama。');
@@ -3797,7 +3851,7 @@ async function openUpm(text) {
   const folder = await pickUpmFolder(false);
   if (!folder) return;
   await startWatch(folder, current.name, 'upm-status', 'UPM ', keepUpmFile);
-  const failure = await shell.openExternal(upmUrl(words), '在 UPM 网站搜索音乐');
+  const failure = await shell.openExternal(upmUrl(words, look), '在 UPM 网站搜索音乐');
   if (failure) { watcher?.stop(); throw new Error('没能打开浏览器，请再点一次。'); }
   notice(`已在浏览器打开 UPM 搜索「${words}」。登录后点下载，下载好会自动导入本集素材箱。`);
 }

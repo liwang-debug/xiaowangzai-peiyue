@@ -4,6 +4,7 @@
 const { splitPieces, mixInstruction } = require('./score.js');
 const { numbered, parsePlan } = require('./analyze.js');
 const Skill = require('./musicSkill.js');
+const { UPM_RULES, UPM_SHAPE, upmPlan } = require('./upm.js');
 const { placeCues, scriptRows, stamp } = require('./tree.js');
 
 const RULES = [
@@ -27,8 +28,9 @@ const RULES = [
   '写法范例。是起点不是模板：按本集剧情改写，不照搬人物、道具、BPM 和配器：',
   ...[...Skill.RECIPES, Skill.VOICE_RECIPE].map(([use, prompt]) => `【${use}】${prompt}`),
   '写完逐首对照剧情检查：情绪、强度、发展、结尾是否一致，去掉没有依据的乐器和走向。',
+  ...UPM_RULES,
   '只输出一个 JSON 对象，不要其他文字：',
-  '{"identity":"English, one sentence: the shared palette and motif","pieces":[{"piece":1,"use":"中文 40 字以内：这首用在哪段戏、起什么作用","prompt":"English prompt"}]}',
+  '{"identity":"English, one sentence: the shared palette and motif","pieces":[{"piece":1,"use":"中文 40 字以内：这首用在哪段戏、起什么作用","prompt":"English prompt",' + UPM_SHAPE + '}]}',
 ].join('\n');
 
 // 这一首里剪得多快
@@ -88,7 +90,7 @@ async function writeSunoPrompts({ ask, duration, name, brief, cues, marks, synop
     const text = (value) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '');
     const pieces = list.map((piece, i) => {
       const own = (Array.isArray(made) ? made : []).find((item) => Number(item?.piece) === i + 1);
-      return { start: piece.start, end: piece.end, prompt: text(own?.prompt), use: `${Skill.hasVoice(own?.prompt) ? '【含无词吟唱】' : ''}${text(own?.use).slice(0, 80)}` };
+      return { start: piece.start, end: piece.end, prompt: text(own?.prompt), use: `${Skill.hasVoice(own?.prompt) ? '【含无词吟唱】' : ''}${text(own?.use).slice(0, 80)}`, upm: upmPlan(own?.upm, piece) };
     });
     wrong = pieces.map((piece, i) => { const why = flaw(piece.prompt, brief); return why && `第 ${i + 1} 首${why}`; }).filter(Boolean);
     if (!wrong.length) return pieces;
@@ -97,4 +99,16 @@ async function writeSunoPrompts({ ask, duration, name, brief, cues, marks, synop
   throw new Error(`写出来的提示词不合规则（${wrong.join('；')}）`);
 }
 
-module.exports = { writeSunoPrompts, sunoMessages, flaw };
+// 只补 UPM 方案，不动已经写好的 Suno 提示词；list 是现在的分段
+async function writeUpmPlans({ ask, duration, name, brief, cues, marks, synopsis, pieces, cut }) {
+  const list = pieces.map((piece) => ({ start: piece.start, end: piece.end, cues: cues.filter((cue) => cue.time >= piece.start && cue.time < piece.end) }));
+  const user = sunoMessages({ duration, name, brief, synopsis, list, marks, cut })[1];
+  const system = { role: 'system', content: ['你是短剧配乐导演。配乐已经分好段，按剧情给每一段写找歌方案。', ...UPM_RULES, '只输出一个 JSON 对象，不要其他文字：', '{"pieces":[{"piece":1,' + UPM_SHAPE + '}]}'].join('\n') };
+  let made = [];
+  try { made = parsePlan(await ask([system, user], 0.4)).pieces; } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  const plans = list.map((piece, i) => upmPlan((Array.isArray(made) ? made : []).find((item) => Number(item?.piece) === i + 1)?.upm, piece));
+  if (!plans.some(Boolean)) throw new Error('模型没写出 UPM 方案，请再点一次。');
+  return plans;
+}
+
+module.exports = { writeUpmPlans, writeSunoPrompts, sunoMessages, flaw };
