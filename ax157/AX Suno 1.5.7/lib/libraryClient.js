@@ -128,6 +128,8 @@ class LibraryClient {
   async adoptMusic(folder, format) { return this._post('/music', { action: 'adopt', folder, format }); }
 
   // 让后台窗口打开到设置页
+  // 面板没有剪贴板权限，由后台写入
+  async copy(text) { return this._post('/copy', { text }, null, 5000); }
   async openSettings() { return this._post('/show', { view: 'settings' }, null, 5000); }
 
   // 后台读写的保存位置，用法和 Premiere 自己的文件夹对象一样（只含面板用到的几样）

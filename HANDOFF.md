@@ -1,6 +1,6 @@
-# 当前状态：1.5.69 / 后台 2.6.20（UPM 每首一份找歌方案；换新配乐 skill；含本机 Claude 登录、波形歌曲库、打开后台、失联修复）已出包在 dist，未发布；S 盘是 1.5.59 / 2.6.17
+# 当前状态：1.5.70 / 后台 2.6.21（UPM 每首一份找歌方案、可复制；换新配乐 skill；含本机 Claude 登录、波形歌曲库、打开后台、失联修复）已出包在 dist，未发布；S 盘是 1.5.59 / 2.6.17
 
-先读 Claude交接-小旺仔配乐-1.5.69.md，改界面先读 DESIGN.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。下一步：在那台卡顿的电脑上实测 1.5.59 是否变流畅；S 盘「源码」文件夹里还是 1.5.58。
+先读 Claude交接-小旺仔配乐-1.5.70.md，改界面先读 DESIGN.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。下一步：在那台卡顿的电脑上实测 1.5.59 是否变流畅；S 盘「源码」文件夹里还是 1.5.58。
 
 # AX Suno 配乐 · 1.5.47 / 后台 2.6.10 · 2026-12-22
 

@@ -371,7 +371,7 @@ impl App {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能在曲库后台里操作。"}));
             }
             // 能读曲库外的文件，只认面板
-            if (path == "/timeline" || path == "/script" || path == "/speech" || path == "/player" || path == "/update") && !(local && head("X-AX-Panel").is_some()) {
+            if (path == "/timeline" || path == "/script" || path == "/speech" || path == "/player" || path == "/update" || path == "/copy") && !(local && head("X-AX-Panel").is_some()) {
                 return respond_json(request, 403, &json!({"ok": false, "error": "只能从 Premiere 面板操作。"}));
             }
             if mcp {
@@ -386,6 +386,7 @@ impl App {
             let body: Value = serde_json::from_str(if raw.trim().is_empty() { "{}" } else { &raw }).unwrap_or(json!({}));
             if let Some(action) = path.strip_prefix("/bridge/") { self.bridge.post(action, &body) }
             else if let Some(action) = path.strip_prefix("/suno/") { self.suno.post(action) }
+            else if path == "/copy" { crate::clip::copy(body["text"].as_str().unwrap_or("")).map(|_| json!({"ok": true})).map_err(ApiError::Bad) }
             else if path == "/music" { crate::music::post(self, &body, from_page) }
             else { self.post(&path, &body) }
         } else {

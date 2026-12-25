@@ -275,10 +275,14 @@ body.busy #axPanel .btn.working { background-color: #13302c; border-color: #3fd3
 .upm-row { margin-top: 4px; }
 #axPanel .upm-row .btn { margin-left: 6px; }
 .upm-card { margin-top: 8px; padding: 10px 12px; border: 1px solid #263041; border-radius: 10px; background-color: #0d131c; }
-.upm-name { margin: 0 0 4px; color: #a9ecd6; font-size: 12px; font-weight: 700; }
+.upm-head { display: flex; flex-direction: row; align-items: center; margin-bottom: 4px; }
+.upm-pair { display: flex; flex-direction: row; }
+.upm-word { display: flex; flex-direction: row; margin: 4px 10px 0 0; }
+#axPanel .upm-pair .upm-go { flex: 1; min-width: 0; margin-right: 8px; }
+.upm-name { flex: 1; min-width: 0; color: #a9ecd6; font-size: 12px; font-weight: 700; }
 .upm-line { display: flex; flex-direction: row; align-items: flex-start; margin-top: 3px; }
 .upm-label { flex-shrink: 0; width: 38px; color: #7f8ba0; font-size: 12px; line-height: 18px; }
 .upm-text { flex: 1; min-width: 0; color: #cfd7e4; font-size: 12px; line-height: 18px; }
 .upm-search { margin: 8px 0 6px; padding: 8px 10px; border-radius: 7px; background-color: #161e2a; color: #dfe6f1; font-size: 12px; line-height: 18px; }
 .upm-words { display: flex; flex-direction: row; flex-wrap: wrap; }
-#axPanel .upm-words .btn { margin: 4px 6px 0 0; }
+#axPanel .upm-word .upm-copy { margin-left: 3px; color: #8d99ad; font-weight: 400; }

@@ -179,7 +179,7 @@ async function showConnection() {
 // ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
 const hotFolderKey = 'ax-hot-folder';
 // 这一版面板配套的后台版本。发版时 release_ax.py 会核对它和后台源码一致
-const NEED_BACKEND = '2.6.20';
+const NEED_BACKEND = '2.6.21';
 let backendReady;   // 检查到的后台更新包：再点一次才换
 let backendSeen = '';
 const plainVersion = (v) => String(v || '').replace(/-rust$/, '');
@@ -2900,24 +2900,43 @@ function queueShelfWarm() {
   if (view==='score') shelfWarmTimer=setTimeout(()=>{if(shelfTargets().length) void checkWarm();},220);
 }
 byId('workspace').addEventListener('scroll',()=>{scrolledAt=Date.now();queueShelfWarm();});
+async function copyText(text, what) {
+  try { await libraryServer.copy(text); } catch (error) {
+    if (!backendSeen) throw new Error('复制要用曲库后台，请先点「打开后台」。');
+    throw backendOld() ? new Error(`复制需要曲库后台 ${NEED_BACKEND}，请到「设置 → 插件更新」更新。`) : error;
+  }
+  notice(`已复制${what}。`);
+}
+function copyButton(label, className, text, what) {
+  const node = part('button', className, label);
+  node.addEventListener('click', () => { copyText(text, what).catch((error) => notice(friendly(error), true)); });
+  return node;
+}
+
 // 每首的 UPM 找歌方案：看走向和交接，点整句或关键词去网站搜
 function drawUpmPlan(box, plan, n, voice) {
   const card = part('div', 'upm-card');
   const filters = [voice ? '' : '纯音乐', plan.bpm ? '速度' : ''].filter(Boolean);
   const go = (text, look) => () => { openUpm(text, look).catch((error) => notice(friendly(error), true)); };
-  card.append(part('p', 'upm-name', `UPM 方案 · M${n}${plan.label ? ` ${plan.label}` : ''}`));
-  for (const [label, text] of [['入出', `${stamp(plan.in)} → ${stamp(plan.out)}`], ['走向', plan.flow], ['风格', plan.style], ['交接', plan.handoff],
-    ['筛选', [voice ? '可带无词吟唱' : 'Instrumental', plan.bpm ? `${plan.bpm[0]}–${plan.bpm[1]} BPM` : '', plan.mood].filter(Boolean).join(' · ')]]) {
-    if (!text) continue;
+  const name = `UPM 方案 · M${n}${plan.label ? ` ${plan.label}` : ''}`;
+  const lines = [['入出', `${stamp(plan.in)} → ${stamp(plan.out)}`], ['走向', plan.flow], ['风格', plan.style], ['交接', plan.handoff],
+    ['筛选', [voice ? '可带无词吟唱' : 'Instrumental', plan.bpm ? `${plan.bpm[0]}–${plan.bpm[1]} BPM` : '', plan.mood].filter(Boolean).join(' · ')]].filter(([, text]) => text);
+  const head = part('div', 'upm-head');
+  head.append(part('span', 'upm-name', name), copyButton('复制整张', 'take-use', [name, ...lines.map(([label, text]) => `${label}：${text}`),
+    plan.search && `整句：${plan.search}`, plan.keywords.length && `关键词：\n${plan.keywords.join('\n')}`].filter(Boolean).join('\n'), '整张方案'));
+  card.append(head);
+  for (const [label, text] of lines) {
     const row = part('div', 'upm-line');
     row.append(part('span', 'upm-label', label), part('span', 'upm-text', text));
     card.append(row);
   }
   if (plan.search) {
     card.append(part('p', 'upm-search', plan.search));
-    const whole = part('button', 'full', '用整句搜（要先登录 UPM）');
+    const whole = part('button', 'upm-go', '用整句搜（要先登录 UPM）');
     whole.addEventListener('click', go(plan.search, { sentence: true }));
-    card.append(whole);
+    const pair = part('div', 'upm-pair');
+    pair.append(whole, copyButton('复制整句', '', plan.search, '整句'));
+    card.append(pair);
   }
   if (plan.keywords.length) {
     card.append(part('p', 'take-note', `或者用关键词，一次搜一个${filters.length ? `（已带${filters.join('和')}筛选）` : ''}`));
@@ -2925,7 +2944,9 @@ function drawUpmPlan(box, plan, n, voice) {
     for (const word of plan.keywords) {
       const one = part('button', 'take-use', word);
       one.addEventListener('click', go(word, { instrumental: !voice, bpm: plan.bpm }));
-      words.append(one);
+      const pair = part('div', 'upm-word');
+      pair.append(one, copyButton('复制', 'take-use upm-copy', word, `「${word}」`));
+      words.append(pair);
     }
     card.append(words);
   }

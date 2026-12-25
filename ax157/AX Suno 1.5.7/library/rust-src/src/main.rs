@@ -4,6 +4,7 @@
 //       ax-library.exe --headless 只跑后台不开窗口（可配合开机启动）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod api;
+mod clip;
 mod fleet;
 mod bridge;
 mod llm;
