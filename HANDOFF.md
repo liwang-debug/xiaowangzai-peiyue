@@ -1,6 +1,6 @@
-# 当前状态：1.5.59 / 后台 2.6.17 已在本机打包，未发布；S 盘上是 1.5.58 / 2.6.16 · 2026-12-25
+# 当前状态：1.5.59 / 后台 2.6.17 已发布到 S 盘（用户 2026-12-25 要求），待实机验证
 
-先读 Claude交接-小旺仔配乐-1.5.59.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。下一步：在那台卡顿的电脑上实测 1.5.59，确认变流畅后再发布到 S 盘。
+先读 Claude交接-小旺仔配乐-1.5.59.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。下一步：在那台卡顿的电脑上实测 1.5.59 是否变流畅；S 盘「源码」文件夹里还是 1.5.58。
 
 # AX Suno 配乐 · 1.5.47 / 后台 2.6.10 · 2026-12-22
 
