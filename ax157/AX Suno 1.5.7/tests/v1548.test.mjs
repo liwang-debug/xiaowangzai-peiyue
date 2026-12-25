@@ -62,7 +62,7 @@ test('后台旧了才出现更新按钮，确认后交给后台，失败说明�
   env.seen=()=>api.set(live);api.set(live);
   assert.equal(nodes['backend-update'].style.display,'block');
   await api.updateBackend();assert.equal(calls.length,0);
-  await api.updateBackend();assert.equal(calls.length,1);assert.match(notes.at(-1),/已更新到 2\.6\.20/);
+  await api.updateBackend();assert.equal(calls.length,1);assert.match(notes.at(-1),/已更新到 2\.6\.21/);
   assert.equal(nodes['backend-update'].style.display,'none');
   live=next='2.6.10-rust';api.set(live);await api.updateBackend();await assert.rejects(api.updateBackend(),/已换回 2\.6\.10/);
 });
@@ -81,7 +81,7 @@ const slice=(a,b)=>panel.slice(panel.indexOf(a),panel.indexOf(b));
 test('后台落后时每页顶部有提醒，换好后消失',()=>{
   const nodes={},env={Hot,byId:id=>nodes[id]??={style:{}}};
   const set=vm.runInNewContext(slice('const NEED_BACKEND','let hotReady;')+';v=>{backendSeen=v;showBackendVersion();}',env);
-  set('2.6.12');assert.equal(nodes['backend-banner'].style.display,'flex');assert.match(nodes['backend-banner-text'].textContent,/2\.6\.12.*2\.6\.20/);
+  set('2.6.12');assert.equal(nodes['backend-banner'].style.display,'flex');assert.match(nodes['backend-banner-text'].textContent,/2\.6\.12.*2\.6\.21/);
   set('2.6.21');assert.equal(nodes['backend-banner'].style.display,'none');
   set('');assert.equal(nodes['backend-banner'].style.display,'flex');
 });
@@ -94,7 +94,7 @@ test('热更新一次把面板和后台都换掉，后台失败也不挡面板',
       order,checkBackend:async()=>{}};
     const run=vm.runInNewContext(slice('const NEED_BACKEND','async function hotSourceFolder')+slice('async function hotList','async function removeTree')+slice('async function checkHotUpdate','// ---------- 文件 ----------')
       +`;hotSourceFolder=async()=>folder;installHot=async()=>order.push('面板');replaceBackend=async(f,t)=>{order.push('后台'+t.version);if(${fail})throw new Error('坏了');};backendSeen='2.6.12';checkHotUpdate`,env);
-    await run(false);assert.equal(order.length,0);assert.match(notes.at(-1),/后台也会一起更新到 2\.6\.20/);
+    await run(false);assert.equal(order.length,0);assert.match(notes.at(-1),/后台也会一起更新到 2\.6\.21/);
     await run(false);assert.deepEqual(order,['后台2.6.21','面板']);
   }
 });
