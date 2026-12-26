@@ -45,7 +45,7 @@ for(const partial of [false,true])test('按起点只写已选版本，逐首归�
  const job={key:'x',sequence:'ep',duration:60,picks:{1:'A',3:'B'},clips:['B','C','A'].map((id,i)=>({id,part:3-i,completed:true})),parts:[0,20,40].map((start,i)=>({start,end:start+20,n:i+1}))};
  const dep={trackManual:false,aimTrack:()=>'1',job,trackSequence:'ep',renderTakes(){},stopSound(){},saveJob(){},byId:()=>({value:'1'}),currentEpisode:async()=>current,checkMusicSlot:async()=>false,friendly:e=>e.message,
   finalAudio:async id=>({folder:{getEntry:async()=>({nativePath:id+'.wav'})},name:id,kind:'wav'}),
-  notice(){},inspectWav:()=>({frames:100,sampleRate:5}),dialogue:[],conformWav:()=>({audio:[]}),writeBytes:async(_,name)=>name,
+  notice(){},rangeState:()=>'',rangeKey:'k',localStorage:{setItem(){}},inspectWav:()=>({frames:100,sampleRate:5}),dialogue:[],conformWav:()=>({audio:[]}),writeBytes:async(_,name)=>name,
   ppro:{},placeSegments:async(_,n,p)=>partial && p[0].seconds===40?{done:[],failed:[{message:'skip'}]}:{done:p,failed:[]},
   focusPlaced:async(_,t)=>moves.push(t),archivePlaced:items=>saved.push(...items),showTracks(){},clock:String,trackLabels:new Map([['1','MX 1']])};
  const code=src.slice(src.indexOf('function archiveItem('),src.indexOf("try { byId('prompt-mode')"))+src.slice(src.indexOf('const placementStates='),src.indexOf('function useTake('));

@@ -1537,18 +1537,37 @@ async function placeChosen(clip,current,value,progress) {
   progress('正在处理音频');
   if (job!==owner || byId('track').value!==value) throw new Error('任务或目标轨已变化，未写入。');
   const source=(await folder.getEntry(name)).nativePath;
-  let path=source;
+  let path=source, whole=false;
   slot.raw=kind!=='wav';
-  if (!slot.raw) {
-    const {frames,sampleRate}=inspectWav(bytes);
-    const talk=dialogue.map(([a,b])=>[Math.max(0,a-part.start),Math.min(part.end,b)-part.start]).filter(([a,b])=>b>a);
-    const {audio}=conformWav(bytes,Math.min(part.end-part.start,frames/sampleRate),talk);
+  // 处理过的文件：whole 是整首（结尾能在 PR 里拉长），否则裁到本段长度并带结尾淡出
+  const process=async()=>{
+    const {frames,sampleRate}=inspectWav(bytes), seconds=frames/sampleRate, room=part.end-part.start;
+    const talk=dialogue.map(([a,b])=>[Math.max(0,a-part.start),(whole?b:Math.min(part.end,b))-part.start]).filter(([a,b])=>b>a);
+    const {audio}=conformWav(bytes,whole?seconds:Math.min(room,seconds),talk);
     path=await writeBytes(folder,`MX-Suno-${owner.key}-${part.n}-${clip.id}-${Date.now()}.wav`,audio);
+  };
+  if (!slot.raw) {
+    const {frames,sampleRate}=inspectWav(bytes), seconds=frames/sampleRate;
+    if (seconds>part.end-part.start+.05 && bytes.length<=100*1024*1024) {
+      whole=true;
+      slot.reach=part.start+seconds+.5; slot.trusted=rangeState()==='yes';
+      try { await checkMusicSlot(ppro,current.sequence,index,slot,current); }
+      catch (error) { if (!error.useCut) throw error; whole=false; slot.reach=0; }
+    }
+    await process();
   }
   if (job!==owner || byId('track').value!==value) throw new Error('任务或目标轨已变化，未写入。');
   progress('正在写入 '+slot.label+' · '+clock(part.start));
-  const {done,failed}=await placeSegments(ppro,index,[{path,seconds:part.start,end:part.end}],current,slot);
+  const put=()=>placeSegments(ppro,index,[{path,seconds:part.start,end:part.end}],current,slot);
+  let {done,failed}=await put();
+  if (whole && !done.length && failed[0]?.useCut) {   // 还没写进时间线，换成裁好的再放
+    whole=false; slot.reach=0;
+    await process();
+    if (job!==owner || byId('track').value!==value) throw new Error('任务或目标轨已变化，未写入。');
+    ({done,failed}=await put());
+  }
   if (!done.length) throw new Error(failed[0]?.message || 'PR 未确认写入。');
+  if (typeof done[0].honoured==='boolean') try { localStorage.setItem(rangeKey,done[0].honoured?'yes':'no'); } catch { /* 下次再核对 */ }
   owner.placedMusic ??= {};
   owner.placedMusic[value]=[...slot.records.filter(r=>r.at!==part.start),{...done[0],at:part.start,until:part.end,id:clip.id}];
   if (job!==owner) {notice('已放到原序列，请检查时间线。');return;}
@@ -1557,7 +1576,7 @@ async function placeChosen(clip,current,value,progress) {
   const moved=await focusPlaced(current,part.start);
   const archive=await archivePlaced([archiveItem(clip,source,path,current)]);
   await showTracks();
-  notice('已放到 '+slot.label+' · '+clock(part.start)+(moved?'，已定位。':'，播放头未移动。')+(done[0].short?'音频较短，尾部留空。':'')+(done[0].touched?'注意：同轨另有 '+done[0].touched+' 段的边缘有变化，请检查，可在 PR 撤销。':'')+(slot.raw?'MP3 未压低对白。':'')+archive);
+  notice('已放到 '+slot.label+' · '+clock(part.start)+(moved?'，已定位。':'，播放头未移动。')+(done[0].short?'音频较短，尾部留空。':whole?'结尾可以在 PR 里拉长，没有自动淡出。':slot.reach===0?'后面离别的素材太近，这次放的是裁好的，结尾拉不长。':'')+(done[0].touched?'注意：同轨另有 '+done[0].touched+' 段的边缘有变化，请检查，可在 PR 撤销。':'')+(slot.raw?'MP3 未压低对白。':'')+archive);
 }
 async function useAndPlace(clip) {
   if (busy) {notice('正在处理上一个操作，请稍后再试。');return;}
