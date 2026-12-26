@@ -17,7 +17,7 @@ const { hasVoice } = require('./lib/musicSkill.js');
 const { TERMS: UPM_TERMS, upmUrl, upmMoods } = require('./lib/upm.js');
 const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
 const { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines } = require('./lib/tree.js');
-const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, pickMusicTrack, checkMusicSlot } = require('./lib/premiere.js');
+const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, placeRange, findOnTimeline, pickMusicTrack, checkMusicSlot } = require('./lib/premiere.js');
 const {
   MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
   parseCues, cueFromPlan, matchCues, serialize, deserialize, libraryStats,
@@ -2015,6 +2015,68 @@ async function toPlayhead(path, duration, title) {
   await showTracks();
   notice(`已把「${title}」放到 ${stamp(placed.at)}，${trackLabels.get(used) ?? '所选轨'}。可在 PR 里撤销。`);
 }
+// 选段用整首素材放，前后才能拉长。PR 是否按入出点放，第一次放完核对后记住（每个 PR 版本各记一次）
+const rangeKey = 'ax-range-' + (host?.version || '');
+const rangeState = () => { try { return localStorage.getItem(rangeKey) || ''; } catch { return ''; } };
+async function putRange(options) {
+  if (rangeState() === 'no') throw Object.assign(new Error('这个版本的 PR 不支持。'), { useCut: true });
+  try {
+    const placed = await placeRange(ppro, { ...options, trusted: rangeState() === 'yes' });
+    try { localStorage.setItem(rangeKey, 'yes'); } catch { /* 下次再核对 */ }
+    return placed;
+  } catch (error) {
+    if (error.ignored) try { localStorage.setItem(rangeKey, 'no'); } catch { /* 下次再核对 */ }
+    throw error;
+  }
+}
+// 整首的真实长度：WAV 直接读文件，别的用 Suno 给的
+async function songLength(item) {
+  if (!/\.wav$/i.test(item.local || '')) return Number(item.duration);
+  const { frames, sampleRate } = inspectWav(await readBytes(await musicFolder(), item.local.split(/[\\/]/).pop()));
+  return frames / sampleRate;
+}
+// 返回 false 表示要改用切好的选段
+async function rangeToPlayhead(item, region) {
+  const value = byId('track').value;
+  if (!value || !trackLabels.has(value)) throw new Error('请先在「候选落轨」选好音乐轨。');
+  const total = await songLength(item);
+  if (!(total > 0)) return false;
+  const order = trackManual ? [value] : [...new Set([value, ...trackChoices.filter((one) => one.music).map((one) => String(one.index))])];
+  for (const used of order) {
+    try {
+      const placed = await putRange({ index: Number(used), label: trackLabels.get(used), path: item.local, from: region.start * total, to: region.end * total, total });
+      await showTracks();
+      notice(`已把「${item.title}」的选段放到 ${stamp(placed.at)}，${trackLabels.get(used) ?? '所选轨'}。前后可以在 PR 里拉长。`);
+      return true;
+    } catch (error) {
+      if (error.useCut) return false;
+      if (used === order[order.length - 1] || !/播放头后面这段已有素材/.test(error.message)) throw error;
+    }
+  }
+  return false;
+}
+// 拖上去的只能是切好的文件。等它落到时间线后，原位换成整首素材的同一段
+let dropTurn = 0;
+async function swapDropped(item, cut) {
+  const turn = ++dropTurn, until = Date.now() + 45_000;
+  while (turn === dropTurn && Date.now() < until) {
+    await new Promise((done) => setTimeout(done, 1500));
+    if (busy || turn !== dropTurn) continue;
+    let found;
+    try { found = await findOnTimeline(ppro, cut.path); } catch { continue; }
+    if (!found) continue;
+    if (Math.abs(found.end - found.at - cut.duration) > .1) return;   // 落下后已经剪过，不去动它
+    busy = true;
+    try {
+      const total = await songLength(item), from = cut.from;
+      await putRange({ index: found.index, label: found.label, path: item.local, from, to: Math.min(total, from + found.end - found.at), total, swap: found });
+      notice(`「${item.title}」的选段已放好，前后可以在 PR 里拉长。`);
+    } catch (error) {
+      notice(error.useCut ? `「${item.title}」的选段已放好，但这次前后不能拉长：后面离别的素材太近，或这个 PR 版本不支持。` : friendly(error), !error.useCut);
+    } finally { busy = false; refresh(); }
+    return;
+  }
+}
 async function playheadClick(button, work) {
   if (busy || button.disabled) { notice('正在处理上一个操作，请稍后再试。'); return; }
   turnOff(button, true);
@@ -3320,7 +3382,7 @@ async function makeCut(item) {
     // 写的时候先作废旧的，免得拖出写了一半的文件
     cuts.set(item.id, { name, key: '', path: '', used: false });
     const path = await writeBytes(folder, name, audio);
-    const cut = { key, name, path, duration, used: false };
+    const cut = { key, name, path, duration, from: region.start * length, used: false };
     cuts.set(item.id, cut);
     return cut;
   })();
@@ -3339,14 +3401,16 @@ async function libToTimeline(item) {
   await syncSequence();
   if (!trackManual) await showTracks();
   const region = regions.get(item.id);
-  const got = await fetchLocal(item, { anyFormat: !region });
+  const got = await fetchLocal(item, { anyFormat: true });
   if (!got) return;
   item.local = got.local;
   if (!region) { await toPlayhead(item.local, item.duration, item.title); return; }
-  notice(`正在切「${item.title}」的选段…`);
+  notice(`正在放「${item.title}」的选段…`);
+  if (await rangeToPlayhead(item, region)) return;
   const cut = await makeCut(item);
   cut.used = true;
   await toPlayhead(cut.path, cut.duration, item.title + ' 选段');
+  notice(`「${item.title}」的选段已放好，但这次前后不能拉长：后面离别的素材太近，或这个 PR 版本不支持。`);
 }
 
 // 只改有变化的行
@@ -3501,6 +3565,7 @@ function dragSong(event, item) {
   event.dataTransfer.setData('text/plain', payload);
   event.dataTransfer.effectAllowed = 'copyMove';
   event.dataTransfer.dropEffect = 'copy';
+  if (chosen.length === 1 && chosen[0].from !== undefined) void swapDropped(item, chosen[0]);
 }
 
 function showCount() {
