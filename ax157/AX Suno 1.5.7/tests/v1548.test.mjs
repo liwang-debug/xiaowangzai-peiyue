@@ -164,3 +164,11 @@ test('写提示词的按钮去掉了，只在剧情点改过或没写成时出�
   env.v.cues='';api.edit('s');api.show();assert.equal(row.style.display,'none');
   assert.ok(!/<button[^>]*write-prompt/.test(readFileSync(new URL('../app.html',import.meta.url),'utf8')));
 });
+test('1.5.72：有转场的轨不会被自动挑中；放好后加了淡入淡出，再点导入认得出已放好',async()=>{
+  const f=pr({name:'MX 1',transitions:[{start:29,end:31}]});
+  const [one]=await premiere.tracks(f.ppro,f.sequence),free={...one,index:1,used:[]};
+  const best=premiere.pickMusicTrack([one,free],[{start:30,end:60}]);assert.equal(best.choice.index,1);assert.equal(best.blocked.length,0);
+  assert.equal(premiere.pickMusicTrack([one],[{start:40,end:60}]).blocked.length,0);
+  const g=pr({clips:[{path:'D:/a/MX-Suno-k-1-song-1-99.wav',start:30,end:60}],transitions:[{start:30,end:31}]});
+  assert.equal(await premiere.checkMusicSlot(g.ppro,g.sequence,0,slot()),true);
+});

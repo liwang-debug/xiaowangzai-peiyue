@@ -197,6 +197,11 @@ async function tracks(ppro, sequence, retained = {}) {
         // 读不到时间的按整条占满算
         used.push(Number.isFinite(start) && Number.isFinite(end) ? { start, end, path, id } : { start: 0, end: Infinity, path, id });
       }
+      // 转场也算占用，和写入前的检查一致；否则会挑中一条写不进去的轨
+      for (const item of items.transitions) {
+        const [start, end] = await span(item);
+        used.push(Number.isFinite(start) && Number.isFinite(end) ? { start, end, path: '' } : { start: 0, end: Infinity, path: '' });
+      }
     }
     const order = mxRank(name);
     const rank = music ? (order >= 0 ? order : 10 + index) : role === 'aux' || role === 'ignore' ? 3000 + index : 1000 + index;
@@ -421,10 +426,6 @@ async function checkMusicSlot(ppro, sequence, index, slot, expected) {
   if ((name ? name+'（A'+(index+1)+'）' : 'A'+(index+1))!==slot.label) throw new Error('音乐轨已变化，请刷新后重新选择。');
   const {clips,transitions}=await trackItems(ppro,track);
   // 只检查要写入的这一段。别处的片段、手动挪过的片段、别的电脑放的片段都不动它们。
-  for (const item of transitions) {
-    const [start,end]=await span(item);
-    if (!(end<=slot.start+.005 || start>=slot.end-.005)) throw new Error('这段时间里有转场，请先移开或换空轨。');
-  }
   let found=false;
   for (const clip of clips) {
     const path=await clipPath(ppro,await clip.getProjectItem());
@@ -442,6 +443,12 @@ async function checkMusicSlot(ppro, sequence, index, slot, expected) {
     if (end>slot.start+.005 && start<slot.end-.005 && Math.abs(known.at-slot.end)>.005 && Math.abs(known.until-slot.start)>.005)
       throw new Error('这段已有配乐。请先在 PR 撤销原版，或选择其他空轨。');
     if (slot.raw && start>=slot.end-.005) throw new Error('后面已有配乐，无法安全裁短 MP3。请换用 WAV 或空轨。');
+  }
+  // 这一版已经放好、又加了淡入淡出的，不用再写，也就不算冲突
+  if (!found) for (const item of transitions) {
+    const [start,end]=await span(item);
+    if (!(end<=slot.start+.005 || start>=slot.end-.005))
+      throw new Error('这段时间（'+stamp(slot.start)+'–'+stamp(slot.end)+'）里有转场，请先移开，或选其他音乐轨。');
   }
   return found;
 }

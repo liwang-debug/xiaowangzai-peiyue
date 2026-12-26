@@ -540,7 +540,8 @@ function fitJob(duration) {
 function fitPieces(duration) {
   const last = pieces[pieces.length - 1];
   if (!last || Math.abs(last.end - duration) > 10 || duration - last.start < 15) return;
-  pieces = pieces.map((piece) => (piece === last ? { ...piece, end: duration } : piece));
+  pieces = pieces.map((piece) => (piece === last ? { ...piece, end: duration,
+    ...(piece.upm ? { upm: { ...piece.upm, in: Math.min(piece.upm.in, duration - 1), out: Math.min(piece.upm.out, duration) } } : {}) } : piece));
 }
 // 用 ScriptSync 听出来的台词时间。手动载入过 SRT 就以 SRT 为准，只取镜头内的画面切换点
 async function loadSpeech() {
@@ -770,6 +771,9 @@ const chosen = () => season?.episodes.find((item) => item.key === season.current
 const hasEpisode = (key) => Boolean(key) && Boolean(season?.episodes.some((item) => item.key === key));
 const seasonFile = (project) => `season-${project.replace(/[^\w-]/g, '')}.json`;
 const projectOf = (id) => id.split('/')[0];
+async function inProject(guid) {
+  try { return (await ppro.Project.getActiveProject()).guid.toString() === guid; } catch { return false; }
+}
 
 function saveSeason() {
   const kept = season;
@@ -2620,7 +2624,6 @@ const folderPreference = 'ax-suno-batch-folder';
 let batchFolder;
 let batch;
 let songs = [];          // [{id,title,duration,created,style,page,checked,free}]
-let watcher;             // { stop }
 
 function showBatchSource() {
   const source = byId('batch-source').value;
@@ -3824,7 +3827,7 @@ on('batch-start', async () => {
   // 桥接没下成的（或没启用桥接）：打开 Suno 页面 + 监视保存位置自动导入
   const fallback = web.filter((item) => !item._bridgeDone);
   for (const item of fallback.slice(0, 10)) await openPage(songs.find((entry) => entry.id === item.id) ?? item);
-  if (fallback.length) await startWatch(folder, current.name);
+  if (fallback.length) await startWatch(folder, current);
   const parts = [];
   if (imported) parts.push(`已导入 ${paths.length + bridgePaths.length} 首到「04 音乐 / ${imported.bin}」`);
   if (bridged) parts.push(`其中 ${bridged} 首用本地桥接下载（未花额度）`);
@@ -3837,8 +3840,13 @@ byId('batch-cancel').addEventListener('click', () => { if (batch) { batch.cancel
 
 // ---------- UPM：打开网站搜索，等浏览器下好后导入 ----------
 const upmFolderKey = 'ax-upm-folder';
-let upmFolder;
-async function pickUpmFolder(fresh) {
+let upmFolder, upmPicking;
+// 连点两下只弹一次选择框
+function pickUpmFolder(fresh) {
+  upmPicking ??= findUpmFolder(fresh).finally(() => { upmPicking = undefined; });
+  return upmPicking;
+}
+async function findUpmFolder(fresh) {
   if (!fresh && upmFolder) return upmFolder;
   let token = '';
   try { token = localStorage.getItem(upmFolderKey) || ''; } catch { /* 重新选 */ }
@@ -3873,59 +3881,78 @@ async function openUpm(text, look) {
   const current = await currentEpisode();
   const folder = await pickUpmFolder(false);
   if (!folder) return;
-  await startWatch(folder, current.name, 'upm-status', 'UPM ', keepUpmFile);
+  await startWatch(folder, current, 'upm-status', 'UPM ', keepUpmFile);
   const failure = await shell.openExternal(upmUrl(words, look), '在 UPM 网站搜索音乐');
-  if (failure) { watcher?.stop(); throw new Error('没能打开浏览器，请再点一次。'); }
+  if (failure) { watchers.get('upm-status')?.stop(); throw new Error('没能打开浏览器，请再点一次。'); }
   notice(`已在浏览器打开 UPM 搜索「${words}」。登录后点下载，下载好会自动导入本集素材箱。`);
 }
 on('upm-open', () => openUpm(textOf('upm-query')));
 on('upm-folder', async () => {
   const folder = await pickUpmFolder(true);
   if (!folder) return;
-  if (watcher) watcher.stop();
+  watchers.get('upm-status')?.stop();
   byId('upm-status').textContent = `下载文件夹：${folder.nativePath}`;
   notice('已记住下载文件夹。');
 });
 
 // 监视保存位置：出现新的 mp3/wav（大小两次不变，说明浏览器下完了）就导入本集；30 分钟后自动停
-async function startWatch(folder, episodeName, statusId = 'watch-status', source = '网页', keep = (entry) => entry.nativePath) {
-  if (watcher) watcher.stop();
-  let stopped = false;
-  const seen = new Set();
-  const sizes = new Map();
-  const deadline = Date.now() + 30 * 60_000;
-  const status = byId(statusId);
-  watcher = { stop: () => { stopped = true; status.textContent = ''; } };
-  const sizeOf = async (entry) => { try { return (await entry.getMetadata()).size; } catch { return -1; } };
+const watchers = new Map();   // 状态栏编号 → 正在等的那一次
+async function startWatch(folder, current, statusId = 'watch-status', source = '网页', keep = (entry) => entry.nativePath) {
+  const old = watchers.get(statusId), key = folder.nativePath + '|' + current.id;
+  const minutes = 30, status = byId(statusId);
+  // 连着点几个关键词：接着等同一次，否则刚下好还没导入的会被当成旧文件漏掉
+  if (old?.key === key && source !== '网页') { old.deadline = Date.now() + minutes * 60_000; return; }
+  const seen = new Set(), sizes = new Map(), tries = new Map();
+  for (const entry of await folder.getEntries()) if (old?.key !== key || !old.sizes.has(entry.name) || old.seen.has(entry.name)) seen.add(entry.name);
   // 基线必须在返回前建立好：否则调用方刚写下的文件会被当成「早就存在」而永远不导入。
-  for (const entry of await folder.getEntries()) seen.add(entry.name);
-  status.textContent = `正在等待${source}下载的文件出现在 ${folder.nativePath}（30 分钟内）…`;
-  void (async () => {
-    while (!stopped && Date.now() < deadline) {
-      await new Promise((done) => setTimeout(done, 3000));
-      for (const entry of await folder.getEntries()) {
-        if (!seen.has(entry.name) && source !== '网页' && /\.zip$/i.test(entry.name)) {
-          seen.add(entry.name);
-          notice(`「${entry.name}」是压缩包，请解压到同一个文件夹（直接放在里面），会自动导入。`, true);
-        }
-        if (seen.has(entry.name) || CUT_NAME.test(entry.name) || !/\.(mp3|wav|m4a|aiff?)$/i.test(entry.name)) continue;
-        const size = await sizeOf(entry);
-        if (size > 0 && sizes.get(entry.name) === size) {
-          seen.add(entry.name);
-          try {
-            const result = await importToEpisode(ppro, [await keep(entry)], episodeName);
-            notice(`已自动导入${source}下载的「${entry.name}」到「04 音乐 / ${result.bin}」。`);
-            status.textContent = `已导入「${entry.name}」，继续等待下一首…`;
-          } catch (error) {
-            notice(`自动导入失败：${error.message}`, true);
-          }
-        } else {
-          sizes.set(entry.name, size);
-        }
+  for (const [id, other] of watchers) if (id === statusId || other.key === key) other.stop();
+  const me = { key, seen, sizes, deadline: Date.now() + minutes * 60_000, stopped: false,
+    stop() { me.stopped = true; status.textContent = ''; if (watchers.get(statusId) === me) watchers.delete(statusId); } };
+  watchers.set(statusId, me);
+  const sizeOf = async (entry) => { try { return (await entry.getMetadata()).size; } catch { return -1; } };
+  const waiting = `正在等待${source}下载的文件出现在 ${folder.nativePath}（${minutes} 分钟内）…`;
+  status.textContent = waiting;
+  const home = projectOf(current.id);
+  async function look() {
+    for (const entry of await folder.getEntries()) {
+      if (me.stopped) return;
+      if (!seen.has(entry.name) && source !== '网页' && /\.zip$/i.test(entry.name)) {
+        seen.add(entry.name);
+        notice(`「${entry.name}」是压缩包，请解压到同一个文件夹（直接放在里面），会自动导入。`, true);
+      }
+      if (seen.has(entry.name) || CUT_NAME.test(entry.name) || !/\.(mp3|wav|m4a|aiff?)$/i.test(entry.name)) continue;
+      const size = await sizeOf(entry);
+      if (!(size > 0) || sizes.get(entry.name) !== size) { sizes.set(entry.name, size); continue; }
+      // 换到别的工程了：先不导，免得进错工程，切回来再导
+      if (!await inProject(home)) { status.textContent = `「${entry.name}」已下载好，切回原来的工程后会自动导入。`; continue; }
+      try {
+        const result = await importToEpisode(ppro, [await keep(entry)], current.name);
+        seen.add(entry.name);
+        notice(`已自动导入${source}下载的「${entry.name}」到「04 音乐 / ${result.bin}」。`);
+        status.textContent = `已导入「${entry.name}」，继续等待下一首…`;
+      } catch (error) {
+        // PR 正忙时会失败，隔几秒再试；三次都不行才放弃
+        const n = (tries.get(entry.name) ?? 0) + 1;
+        tries.set(entry.name, n);
+        if (n >= 3) { seen.add(entry.name); notice(`「${entry.name}」自动导入失败：${friendly(error)} 文件在 ${folder.nativePath}，可以手动拖进素材箱。`, true); }
       }
     }
-    if (!stopped) status.textContent = `已停止等待${source}下载（超过 30 分钟）。`;
-  })().catch((error) => notice(`监视下载文件夹出错：${error.message}`, true));
+  }
+  void (async () => {
+    let bad = 0;
+    while (!me.stopped && Date.now() < me.deadline) {
+      await new Promise((done) => setTimeout(done, 3000));
+      if (me.stopped) return;
+      // 下载中的临时文件会突然消失，偶尔读不到不算完；连续一分钟读不到才停
+      try { await look(); bad = 0; } catch (error) {
+        if (++bad < 20) continue;
+        me.stop();
+        notice(`读不到下载文件夹，已停止等待：${friendly(error)}`, true);
+        return;
+      }
+    }
+    if (!me.stopped) { me.stop(); status.textContent = `已停止等待${source}下载（超过 ${minutes} 分钟）。`; }
+  })();
 }
 
 on('lib-place', async () => {
