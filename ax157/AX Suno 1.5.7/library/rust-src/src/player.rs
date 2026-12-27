@@ -194,7 +194,7 @@ pub fn handle(body: &Value) -> ApiResult<Value> {
         let (reply, _) = channel();
         let _=deck().lock().unwrap().send(Order{action:"stop".into(),path:String::new(),at:0.,end:None,reply});
     }
-    if matches!(action.as_str(),"login"|"warm-status"|"warm"|"stream"|"pause"|"stop"|"status") {
+    if matches!(action.as_str(),"login"|"hold"|"warm-status"|"warm"|"stream"|"pause"|"stop"|"status") {
         if let Some(result)=crate::online::control(&action,body) {return result;}
     }
     let (reply, answer) = channel();
@@ -222,4 +222,9 @@ fn preview_audio_formats() {
             assert!(wave.iter().any(|v| *v > 0));
         }
     }
+}
+
+#[test]
+fn hold_reaches_the_web_player() {
+    for on in [true, false] { assert!(handle(&json!({"action": "hold", "on": on})).is_ok()); }
 }

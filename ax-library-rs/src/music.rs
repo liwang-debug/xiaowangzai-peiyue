@@ -64,7 +64,8 @@ fn target(app: &App, dir: &str, name: &str) -> ApiResult<PathBuf> {
 }
 fn info(path: &Path, name: &str) -> ApiResult<Value> {
     match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => Ok(json!({"ok": true, "name": name, "path": path.display().to_string(), "size": m.len()})),
+        Ok(m) if m.is_file() => Ok(json!({"ok": true, "name": name, "path": path.display().to_string(), "size": m.len(),
+            "modified": m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)})),
         _ => bad("没有这个文件。"),
     }
 }
@@ -75,6 +76,54 @@ pub fn post(app: &App, body: &Value, from_page: bool) -> ApiResult<Value> {
         "set" if from_page => save(app, body, false),
         "adopt" => save(app, body, true),
         "path" => { let p = target(app, dir, name)?; Ok(json!({"ok": true, "path": p.display().to_string()})) }
+        // 处理好的配乐（MX-Suno-…）和歌曲库选段，都写成新文件，原曲不动
+        "conform" | "cut" if !from_page => {
+            let (to, mix) = (body["to"].as_str().unwrap_or(""), body["action"] == "conform");
+            let known = if mix { to.starts_with("MX-Suno-") } else { to.contains(" 选段") };
+            if !known || !to.to_lowercase().ends_with(".wav") || to == name { return bad("输出文件名不对。"); }
+            let input = file(app, dir, name)?;
+            let out = target(app, dir, to)?;
+            if body["size"].as_u64() != std::fs::metadata(&input).ok().map(|m| m.len()) { return bad("原曲已变化，请刷新后再试。"); }
+            let (from, frames) = (body["from"].as_u64().unwrap_or(0), body["frames"].as_u64().unwrap_or(0));
+            let _one = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let part = beside(&out);
+            let done = std::fs::File::create_new(&part).and_then(|mut f| {
+                let made = crate::wav::render(&input, &mut f, from, frames, mix.then(|| &body["talk"]))?;
+                f.sync_all()?;
+                Ok(made)
+            });
+            let made = match done {
+                Ok(Some(_)) => std::fs::rename(&part, &out).map(|_| true),
+                Ok(None) => Ok(false),
+                Err(e) => Err(e),
+            };
+            if !matches!(made, Ok(true)) { let _ = std::fs::remove_file(&part); }
+            match made {
+                Ok(true) => info(&out, to),
+                Ok(false) => Ok(json!({"ok": true, "fallback": true})),
+                Err(e) => bad(format!("处理配乐失败，请检查磁盘空间：{e}")),
+            }
+        }
+        // MP3 等先用自带的 FFmpeg 转成 WAV，长度才准。原文件保留
+        "decode" if !from_page => {
+            let to = body["to"].as_str().unwrap_or("");
+            if !to.starts_with("AX-Decode-") || !to.ends_with(".wav") { return bad("输出文件名不对。"); }
+            let input = file(app, dir, name)?;
+            let out = target(app, dir, to)?;
+            let _one = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let part = beside(&out);
+            let done = decode(&input, &part).and_then(|_| std::fs::rename(&part, &out).map_err(|e| format!("存不进去：{e}")));
+            if let Err(message) = done { let _ = std::fs::remove_file(&part); return bad(message); }
+            info(&out, to)
+        }
+        "wav-info" => {
+            let mut f = std::fs::File::open(file(app, dir, name)?).map_err(|e| ApiError::Bad(format!("读不了：{e}")))?;
+            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            match crate::wav::inspect(&mut f) {
+                Ok(Some(i)) => Ok(json!({"ok": true, "frames": i.frames, "sampleRate": i.rate, "channels": i.channels, "width": i.width, "size": size})),
+                _ => bad("不是能处理的 WAV，或者文件不完整。"),
+            }
+        }
         "stat" => info(&target(app, dir, name)?, name),
         "list" => {
             let base = folder(app, dir)?;
@@ -121,4 +170,29 @@ pub fn write(app: &App, dir: &str, name: &str, length: Option<usize>, body: &mut
     };
     if let Err(message) = result { let _ = std::fs::remove_file(&part); return bad(message); }
     info(&path, name)
+}
+
+// 一次只处理一首，后来的排队
+static RENDER: Mutex<()> = Mutex::new(());
+fn beside(path: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    path.with_file_name(format!(".ax-{stamp}.part"))
+}
+fn decode(input: &Path, out: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let own = std::env::current_exe().ok().map(|p| p.with_file_name("ffmpeg.exe")).filter(|p| p.is_file());
+    let mut child = std::process::Command::new(own.unwrap_or_else(|| "ffmpeg".into()))
+        .args(["-v", "error", "-nostdin", "-y", "-i"]).arg(input)
+        .args(["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "wav"]).arg(out)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000).spawn().map_err(|_| "没找到 FFmpeg，不能把 MP3 转成 WAV。".to_string())?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(_)) => return Err("FFmpeg 没能转换这个文件，可能没下完整。".into()),
+            Ok(None) if start.elapsed().as_secs() < 120 => std::thread::sleep(std::time::Duration::from_millis(60)),
+            _ => { let _ = child.kill(); let _ = child.wait(); return Err("转换太久没完成，已停止。".into()); }
+        }
+    }
 }

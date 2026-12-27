@@ -50,7 +50,7 @@ test('选段文件：没用过就覆盖，用过的不动，MP3 说明原因',as
   const files=new Map([['歌 (12345678).wav',tone(10)]]);
   const env={regions:new Map(),files};
   const api=new Function('env','musicFolder','readBytes','writeBytes','exists','inspectWav','cutWav','fileName','paintLibrary',
-    `const {regions}=env;${slice('const cuts = new Map();','let cutTimer;')};return {makeCut,cutReady}`)(env,async()=>({}),async(_,n)=>files.get(n),async(_,n,b)=>{files.set(n,b);return 'D:\\x\\'+n;},
+    `const {regions}=env,ownFiles=new Set();${slice('const tooOld =','// ---------- 序列与任务 ----------')};${slice('const cuts = new Map();','let cutTimer;')};return {makeCut,cutReady}`)(env,async()=>({}),async(_,n)=>files.get(n),async(_,n,b)=>{files.set(n,b);return 'D:\\x\\'+n;},
     async(_,n)=>files.has(n),wav.inspectWav,wav.cutWav,(s,k)=>`歌 (12345678).${k}`,()=>{});
   const item={id:'a',local:'D:\\x\\歌 (12345678).wav'};
   env.regions.set('a',{start:.1,end:.5});

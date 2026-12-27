@@ -423,6 +423,10 @@ fn handle(pool: &mut Vec<State>, action: &str, body: &Value) -> Option<ApiResult
     Some(Ok(result))
 }
 pub fn control(action: &str, body: &Value) -> Option<ApiResult<Value>> {
+    if action == "hold" {
+        hold(body["on"] == true);
+        return Some(Ok(json!({"ok":true})));
+    }
     if action == "login" {
         LOGIN.store(true, Ordering::SeqCst);
         THREAD.get_or_init(|| { std::thread::spawn(open); });
@@ -716,16 +720,25 @@ fn park(s: &mut State) {
     s.parked = done;
     s.revision = s.revision.wrapping_add(1);
 }
+// 面板写时间线期间让出处理器。到点自动恢复，面板没来得及说「好了」也不会一直停着
+static HOLD: Mutex<Option<Instant>> = Mutex::new(None);
+fn held() -> bool { HOLD.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() < t) }
+fn hold(on: bool) { *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = on.then(|| Instant::now() + Duration::from_secs(60)); }
 fn live(s: &State) -> bool {
     s.warm && s.launched && !s.failed
 }
 fn schedule(pool: &mut [State]) { schedule_with(pool, pages_allowed()) }
 fn schedule_with(pool: &mut [State], cap: usize) {
+    // PR 正在写时间线：不开新网页，也不扫波形
+    if held() { return; }
+    // 正在播放的网页也占名额，低配电脑播放时就不再开预载
+    let playing = pool.iter().filter(|s| !s.warm && !s.paused && s.launched && !s.failed).count();
+    let cap = cap.saturating_sub(playing);
     while pool.iter().filter(|s| live(s)).count() > cap {
         let Some(s) = pool.iter_mut().filter(|s| live(s)).min_by_key(|s| (!s.scanned(), s.played, s.seen)) else { break };
         park(s);
     }
-    if pool.iter().any(|s| !s.warm && !s.ready && !s.failed) {
+    if cap == 0 || pool.iter().any(|s| !s.warm && !s.ready && !s.failed) {
         return;
     }
     if pool
@@ -824,7 +837,7 @@ fn player_window(
             expire(&mut pool);
             check_preloads(&mut pool);
             schedule(&mut pool);
-            let busy = pool.iter().any(|s| !s.failed && s.launched && !s.paused);
+            let busy = held() || pool.iter().any(|s| !s.failed && s.launched && !s.paused);
             pool.iter_mut()
                 .filter(|s| !s.failed && s.launched)
                 .map(|s| {
@@ -848,7 +861,7 @@ fn player_window(
         };
         commands.sort_by_key(|x| x.4);
         // 有歌在放或在连接时先不扫波形，带宽和 CPU 留给正在听的
-        let busy = commands.iter().any(|x| !x.4);
+        let busy = held() || commands.iter().any(|x| !x.4);
         next = Instant::now()
             + Duration::from_millis(if commands.iter().any(|x| !x.4 || !x.6 || (x.5 && !x.8)) {
                 80
@@ -857,10 +870,11 @@ fn player_window(
             });
         *flow = ControlFlow::WaitUntil(next);
         let mut spare = pages.iter().filter(|p| p.seq() == 0).count();
+        let keep = pages_allowed().saturating_sub(commands.len()).min(1);
         pages.retain_mut(|p| {
             if p.tag.dead.get() { return false; }
             if p.seq() == 0 {
-                if p.free.is_some_and(|t| t.elapsed() >= SPARE) && spare > 1 { spare -= 1; return false; }
+                if p.free.is_some_and(|t| t.elapsed() >= SPARE) && spare > keep { spare -= 1; return false; }
                 return true;
             }
             let Some(c) = commands.iter().find(|c| c.0 == p.seq()) else { return p.release() };
@@ -960,6 +974,24 @@ mod tests {
         schedule_with(&mut pool, 1);
         assert_eq!(pool.iter().filter(|s| s.launched).count(), 1);
         assert_eq!(pool.iter().filter(|s| s.parked).count(), 1);
+    }
+    #[test]
+    fn playing_page_counts_toward_the_cap() {
+        let mut pool = vec![];
+        for id in ["A", "B"] { handle(&mut pool, "warm", &json!({"id":id})).unwrap().ok().unwrap(); }
+        handle(&mut pool, "stream", &json!({"id":"A"})).unwrap().ok().unwrap();
+        pool[0].ready = true;
+        schedule_with(&mut pool, 1);
+        assert!(pool[0].launched && !pool[1].launched, "低配电脑播放时不再开第二个网页");
+        schedule_with(&mut pool, 2);
+        assert!(pool[1].launched);
+        // 放着的歌变成占满名额：预载的让位，正在听的不动
+        schedule_with(&mut pool, 1);
+        assert!(!pool[1].launched && !pool[0].paused && pool[0].launched);
+        // 暂停后把名额还给预载，低配电脑的波形不会一直等
+        pool[0].paused = true;
+        schedule_with(&mut pool, 1);
+        assert!(pool[1].launched);
     }
     #[test]
     fn restart_keeps_what_is_playing() {
@@ -1385,7 +1417,12 @@ mod tests {
         assert!(!pool[2].launched);
         pool[8].ready = true;
         schedule(&mut pool);
-        assert!(pool[2].launched);
+        // 正在听的占一个名额：三个网页已满，扫完的让位后才轮到下一首
+        assert!(!pool[2].launched);
+        pool[0].finished = true;
+        schedule(&mut pool);
+        assert!(pool[2].launched && !pool[0].launched);
+        assert_eq!(pool.iter().filter(|s| s.launched).count(), PAGES);
     }
     #[test]
     fn plain_isolated() {

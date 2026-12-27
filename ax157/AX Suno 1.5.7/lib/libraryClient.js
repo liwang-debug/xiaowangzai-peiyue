@@ -5,6 +5,8 @@
 const DEFAULT_BASE = 'http://127.0.0.1:17881';
 // 探测后台的超时：端口没被拒绝却一直不回（防火墙、代理）时，不让面板卡住
 const HEALTH_TIMEOUT_MS = 1500;
+// 每个请求都有上限，而且算到正文读完为止：只等到响应头的话，正文卡住面板会一直转
+const READ_MS = 30_000, POST_MS = 60_000, FILE_MS = 5 * 60_000, SCAN_MS = 30 * 60_000;
 
 function withTimeout(promise, ms) {
   let timer;
@@ -18,35 +20,50 @@ class LibraryClient {
     this.base = (base || DEFAULT_BASE).replace(/\/+$/, '');
   }
 
-  async _get(path, timeoutMs = 0) {
-    const request = this.fetch(this.base + path, { headers: { 'X-AX-Panel': '1' } });
-    const response = await (timeoutMs ? withTimeout(request, timeoutMs) : request);
-    if (!response || !response.ok) return null;
-    try { return JSON.parse(await response.text()); } catch { return null; }
+  // 发请求并读完正文。超时就取消（UXP 没有 AbortController 时只是不再等），迟到的结果不再理会
+  async _send(path, options, timeoutMs, read) {
+    const stop = typeof AbortController === 'function' ? new AbortController() : null;
+    const work = (async () => {
+      const response = await this.fetch(this.base + path, stop ? { ...options, signal: stop.signal } : options);
+      return read(response);
+    })();
+    try { return await withTimeout(work, timeoutMs); } catch (error) {
+      work.catch(() => {});
+      if (error.message === '后台响应超时') { try { stop?.abort(); } catch { /* 已经结束 */ } }
+      throw error;
+    }
   }
 
-  // timeoutMs：后台卡住时面板不能跟着一直转。扫描、打标签这类本来就久的不设
-  async _post(path, body, extra, timeoutMs = 0) {
-    const request = this.fetch(this.base + path, {
+  async _get(path, timeoutMs = READ_MS) {
+    return this._send(path, { headers: { 'X-AX-Panel': '1' } }, timeoutMs, async (response) => {
+      if (!response || !response.ok) return null;
+      const text = await response.text();
+      try { return JSON.parse(text); } catch { return null; }
+    });
+  }
+
+  async _post(path, body, extra, timeoutMs = POST_MS) {
+    const options = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-AX-Panel': '1', ...extra },
       body: JSON.stringify(body ?? {}),
+    };
+    return this._send(path, options, timeoutMs, async (response) => {
+      let data = null;
+      try { data = JSON.parse(await response.text()); } catch { data = null; }
+      if (!response || !response.ok || (data && data.ok === false)) {
+        throw new Error(data?.error ? String(data.error) : `后台返回 HTTP ${response?.status ?? '无响应'}`);
+      }
+      return data ?? {};
     });
-    const response = await (timeoutMs ? withTimeout(request, timeoutMs) : request);
-    let data = null;
-    try { data = JSON.parse(await response.text()); } catch { data = null; }
-    if (!response || !response.ok || (data && data.ok === false)) {
-      throw new Error(data?.error ? String(data.error) : `后台返回 HTTP ${response?.status ?? '无响应'}`);
-    }
-    return data ?? {};
   }
 
   // 在线返回 { tracks, root, port }，离线返回 null（不抛错）
-  async health() {
-    try {
-      const data = await this._get('/health', HEALTH_TIMEOUT_MS);
-      return data && data.ok ? data : null;
-    } catch { return null; }
+  // 几处同时来问时合成一次请求
+  health() {
+    this.checking ??= this._get('/health', HEALTH_TIMEOUT_MS).then((data) => (data && data.ok ? data : null), () => null)
+      .finally(() => { this.checking = undefined; });
+    return this.checking;
   }
 
   // Suno 登录状态 { connected, waiting }；后台没开或版本太旧返回 null
@@ -72,7 +89,7 @@ class LibraryClient {
   }
 
   // 下载登录到期时让后台换新；登录窗口没开会自动打开
-  async renewLogin() { return this._post('/bridge/renew', { open: true }, { 'X-AX-Panel': '1' }); }
+  async renewLogin() { return this._post('/bridge/renew', { open: true }, { 'X-AX-Panel': '1' }, 3 * 60_000); }
 
   // Suno 歌曲的类型和提示词；后台没开返回 null
   async songs() {
@@ -88,7 +105,7 @@ class LibraryClient {
   async addSongFile(path) { return Boolean((await this._post('/songs/file', { path })).added); }
 
   // 时间线上的音乐入库并分类。items: [{ path, id? }] → { added:[{name,tags}], updated }
-  async addTimeline(items) { return this._post('/timeline', { items }, { 'X-AX-Panel': '1' }); }
+  async addTimeline(items) { return this._post('/timeline', { items }, { 'X-AX-Panel': '1' }, FILE_MS); }
 
   // 让后台读剧本文件的正文 { name, text }（Word / PDF / Final Draft / 文本）
   // ScriptSync 对好的台词时间；没有记录、后台太旧或没开都返回 null
@@ -97,7 +114,7 @@ class LibraryClient {
   }
 
   async readScript(path) {
-    try { return await this._post('/script', { path }, { 'X-AX-Panel': '1' }); } catch (error) {
+    try { return await this._post('/script', { path }, { 'X-AX-Panel': '1' }, 2 * 60_000); } catch (error) {
       if (/没有这个接口/.test(error.message)) throw new Error('后台版本太旧，请换成新包里的 AX曲库后台.exe。');
       throw error;
     }
@@ -105,7 +122,7 @@ class LibraryClient {
 
   // 后台放声音：action 是 play / pause / stop / status / peaks
   async player(action, more) {
-    try { return await this._post('/player', { action, ...more }, { 'X-AX-Panel': '1' }, 12000); } catch (error) {
+    try { return await this._post('/player', { action, ...more }, { 'X-AX-Panel': '1' }, action === 'peaks' ? 60_000 : 12_000); } catch (error) {
       if (/没有这个接口/.test(error.message)) throw new Error('后台版本太旧，放不了声音，请换成新包里的 AX曲库后台.exe。');
       throw error;
     }
@@ -137,21 +154,22 @@ class LibraryClient {
     const client = this;
     const url = (name) => `/music/file?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`;
     const ask = (body) => client._post('/music', { dir, ...body }, null, 15000);
-    const entry = ({ name, path, size }) => ({
+    const entry = ({ name, path, size, modified }) => ({
       name, nativePath: path, isFile: true, isFolder: false,
-      async getMetadata() { return { size: (await ask({ action: 'stat', name })).size ?? size }; },
+      async getMetadata() { const now = await ask({ action: 'stat', name }); return { size: now.size ?? size, dateModified: now.modified ?? modified }; },
       async read() {
-        const response = await client.fetch(client.base + url(name), { headers: { 'X-AX-Panel': '1' } });
-        if (!response.ok) throw new Error(`读不到「${name}」，请检查后台里的保存位置。`);
-        return response.arrayBuffer();
+        return client._send(url(name), { headers: { 'X-AX-Panel': '1' } }, FILE_MS, async (response) => {
+          if (!response.ok) throw new Error(`读不到「${name}」，请检查后台里的保存位置。`);
+          return response.arrayBuffer();
+        });
       },
       async write(bytes) {
-        const response = await client.fetch(client.base + url(name), {
-          method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-AX-Panel': '1' }, body: bytes,
+        const options = { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-AX-Panel': '1' }, body: bytes };
+        return client._send(url(name), options, FILE_MS, async (response) => {
+          let data = null;
+          try { data = JSON.parse(await response.text()); } catch { /* 按失败处理 */ }
+          if (!response.ok || !data?.ok || data.size !== bytes.byteLength) throw new Error(data?.error || `「${name}」没有存完整，请再试一次。`);
         });
-        let data = null;
-        try { data = JSON.parse(await response.text()); } catch { /* 按失败处理 */ }
-        if (!response.ok || !data?.ok || data.size !== bytes.byteLength) throw new Error(data?.error || `「${name}」没有存完整，请再试一次。`);
       },
       async moveTo(_folder, { newName }) { await ask({ action: 'rename', name, to: newName }); },
     });
@@ -159,6 +177,9 @@ class LibraryClient {
       remote: true, nativePath: dir, isFolder: true,
       async getEntry(name) { return entry(await ask({ action: 'stat', name })); },
       async getEntries() { return (await ask({ action: 'list' })).files.map(entry); },
+      // 大 WAV 由后台处理，面板不用把整首读进来。kind：conform 配乐 / cut 选段 / decode MP3 转 WAV
+      async wavInfo(name) { return ask({ action: 'wav-info', name }); },
+      async render(kind, name, more) { return client._post('/music', { dir, action: kind, name, ...more }, null, 3 * 60_000); },
       async createFile(name) { return entry({ name, path: (await ask({ action: 'path', name })).path }); },
     };
   }
@@ -168,7 +189,7 @@ class LibraryClient {
   }
 
   async scan(root, { llm = false } = {}) {
-    return this._post('/scan', { root, llm });
+    return this._post('/scan', { root, llm }, null, SCAN_MS);
   }
 
   async tracks({ q = '', tag = '', limit = 2000 } = {}) {
@@ -182,14 +203,14 @@ class LibraryClient {
   }
 
   async tagAll() {
-    return this._post('/tag', {});
+    return this._post('/tag', {}, null, SCAN_MS);
   }
 
   // cues: [{ time, text, kind }] → [{ time, path, name, stem, labels, score, reasons, weak }]
   // exclude: 已被「换一首」排除的曲目路径
   // tags: 只在带这些标签的曲目里挑，空数组 = 不限
   async match({ cues, duration, reuse = false, exclude = [], tags = [] }) {
-    return this._post('/match', { cues, duration, reuse, exclude, tags });
+    return this._post('/match', { cues, duration, reuse, exclude, tags }, null, 2 * 60_000);
   }
 
   async exportAll() {

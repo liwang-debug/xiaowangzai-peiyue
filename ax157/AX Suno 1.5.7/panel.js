@@ -17,7 +17,7 @@ const { hasVoice } = require('./lib/musicSkill.js');
 const { TERMS: UPM_TERMS, upmUrl, upmMoods } = require('./lib/upm.js');
 const { splitSeason, episodeOfName, carryOver, sameShow } = require('./lib/season.js');
 const { scriptRows, cueRows, placeCues, putCue, readTime, stamp, textLines } = require('./lib/tree.js');
-const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, placeRange, findOnTimeline, pickMusicTrack, checkMusicSlot } = require('./lib/premiere.js');
+const { timelineMark, timelineMusic, readSequence, readCut, tracks, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, placeRange, clipsOnTimeline, pickMusicTrack, checkMusicSlot } = require('./lib/premiere.js');
 const {
   MAX_TRACKS, MOODS, MOOD_BY_ID, isAudio, baseName, makeTrack, mergeTags,
   parseCues, cueFromPlan, matchCues, serialize, deserialize, libraryStats,
@@ -179,7 +179,7 @@ async function showConnection() {
 // ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
 const hotFolderKey = 'ax-hot-folder';
 // 这一版面板配套的后台版本。发版时 release_ax.py 会核对它和后台源码一致
-const NEED_BACKEND = '2.6.21';
+const NEED_BACKEND = '2.6.22';
 let backendReady;   // 检查到的后台更新包：再点一次才换
 let backendSeen = '';
 const plainVersion = (v) => String(v || '').replace(/-rust$/, '');
@@ -413,14 +413,35 @@ async function restoreCachedMusic(folder, name, cache, cacheName = name) {
 async function exists(folder, name) {
   try { await folder.getEntry(name); return true; } catch { return false; }
 }
+const ownFiles = new Set();   // 面板自己写的文件，等下载时不能当成刚下好的
 async function writeBytes(folder, name, bytes) {
   const file = await folder.createFile(name, { overwrite: true });
-  await file.write(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), { format: binary });
+  ownFiles.add(file.nativePath);
+  await file.write(bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), { format: binary });
   return file.nativePath;
 }
 async function readBytes(folder, name) {
   const file = await folder.getEntry(name);
   return new Uint8Array(await file.read({ format: binary }));
+}
+
+// ---------- 大 WAV 交给后台处理，面板不卡；后台太旧、没用后台的保存位置或格式特殊时，仍在面板里算 ----------
+const tooOld = (error) => /没有这个操作|没有这个接口|不是能处理的 WAV/.test(error.message);
+// { frames, sampleRate, size, bytes? }
+async function wavShape(folder, name, bytes) {
+  if (!bytes && folder.remote) try { return await folder.wavInfo(name); } catch (error) { if (!tooOld(error)) throw error; }
+  const data = bytes ?? await readBytes(folder, name), { frames, sampleRate } = inspectWav(data);
+  return { frames, sampleRate, size: data.length, bytes: data };
+}
+// talk 有值：压音量、对白处再压、首尾渐变；没有：只切 [from, from+frames]。from / frames 是采样数
+async function renderWav(folder, name, shape, to, { from = 0, frames, talk }) {
+  if (folder.remote) try {
+    const made = await folder.render(talk ? 'conform' : 'cut', name, { to, size: shape.size, from, frames, ...(talk ? { talk } : {}) });
+    if (!made.fallback) { ownFiles.add(made.path); return made.path; }
+  } catch (error) { if (!tooOld(error)) throw error; }
+  const bytes = shape.bytes ?? await readBytes(folder, name), rate = shape.sampleRate;
+  const { audio } = talk ? conformWav(bytes, frames / rate, talk) : cutWav(bytes, from / rate, (from + frames) / rate);
+  return writeBytes(folder, to, audio);
 }
 
 // ---------- 序列与任务 ----------
@@ -461,7 +482,10 @@ let trackSequence, trackChoices = [], trackManual = false, trackKey = '';
 // 要放歌的时间段：选好版本的看那几首，没选的看分段，都没有就按整集
 function trackWants(clips = selectedTakes()) {
   const whole = { start: 0, end: episode?.duration ?? 0 };
-  if (clips.length) return clips.map((clip) => ({ ...(job?.parts ? job.parts.find((part) => part.n === clip.part) ?? whole : whole), id: clip.id }));
+  if (clips.length) return clips.map((clip) => {
+    const span = job?.parts ? job.parts.find((part) => part.n === clip.part) ?? whole : whole;
+    return { ...span, id: clip.id, ...(clip.duration > span.end - span.start ? { reach: span.start + clip.duration + .5 } : {}) };
+  });
   const parts = job?.parts?.length ? job.parts : pieces;
   return parts.length ? parts : [whole];
 }
@@ -623,7 +647,6 @@ function applyDraft(record, current) {
   }
   showScript(s.synopsis ?? '');
   for (const id of ['brief','cues','prompt']) byId(id).value = s[id] ?? '';
-  byId('prompt-mode').value = s.mode === 'whole' ? 'whole' : 'three';
   cueMarks = s.marks ?? {};
   pieces = s.pieces;
   if (s.srt) {
@@ -633,6 +656,7 @@ function applyDraft(record, current) {
     byId('subtitles').textContent = `已恢复手动字幕 · ${dialogue.length} 段对白`;
   }
   job = s.job ?? undefined;
+  setMode(s.mode, Boolean(s.prompt?.trim()));
   if (job) fitJob(current.duration);
   if (Math.abs(s.duration - current.duration) > 0.005) fitPieces(current.duration);
   draftNote('已恢复进度',record.time);
@@ -687,6 +711,7 @@ async function syncNow() {
     try { job = JSON.parse(localStorage.getItem(jobKey(current.id)) || 'null') ?? undefined; } catch { job = undefined; }
     // 已去掉的平台留下的旧任务不接着用；剪辑长度变了，生成过的歌留着
     if (job?.provider) job = undefined;
+    if (current.id !== episode?.id) setMode(wholeJob() ? 'whole' : 'three');
     if (job) fitJob(current.duration);
     if (current.id === episode?.id) fitPieces(current.duration);
   }
@@ -1206,10 +1231,22 @@ for (const id of ['brief', 'cues', 'prompt']) {
 
 // ---------- 按剧情分段：剧情点并成多段音乐，各写一份提示词，一次提交 ----------
 const PIECES = [1, 2, 3, 4, 5];
-const modeKey = 'ax-suno-prompt-mode';
 let pieces = [];       // [{ start, end, prompt }]，时间是时间线时间
 const sendKeys = new Map();   // 没确认成功的提交留着原来的标识，重试不会重复扣积分
 const threeMode = () => byId('prompt-mode').value === 'three';
+// 每集固定 3–5 首。「整集一首」只给以前这样做过的集看和补救，新方案不再提供
+const wholeJob = () => Boolean(job && !job.parts && job.clips.some((clip) => !clip.lib));
+function setMode(mode, hasPrompt) {
+  const old = mode === 'whole' && (wholeJob() || hasPrompt);
+  setOptions(byId('prompt-mode'), [{ value: 'three', label: '按剧情转折分段（3–5 首）' }, ...(old || wholeJob() ? [{ value: 'whole', label: '整集一首（旧方案）' }] : [])]);
+  byId('prompt-mode').value = old ? 'whole' : 'three';
+}
+// 整套方案合不合格：3–5 首，从头到尾连着，不空不重叠。合格返回空
+function planProblem(list, duration) {
+  if (list.length < 3 || list.length > 5) return `每集固定 3–5 首，现在的方案是 ${list.length} 首。请重新点「分析本集」。`;
+  const joined = list.every((piece, i) => piece.end > piece.start && Math.abs(piece.start - (i ? list[i - 1].end : 0)) <= .05);
+  return joined && Math.abs(list[list.length - 1].end - duration) <= .5 ? '' : '分段时间不连续或没覆盖整集，请重新点「分析本集」。';
+}
 const pieceSpan = (piece) => `${clock(piece.start)}–${clock(piece.end)}`;
 
 // 「分析本集」会自动写好提示词，平时不用管。手改过剧情点或没写成时才出现这一行，点它只重写提示词、不动剧情点
@@ -1317,6 +1354,10 @@ function partsToSend(current, only) {
   if (!pieces.length) throw new Error('还没有分段提示词：先点「分析本集」。');
   if (Math.abs(pieces[pieces.length - 1].end - current.duration) > 0.5) throw new Error('序列长度和写提示词时不一样了，请重新点「分析本集」。');
   const missing = unsentParts(current);
+  // 以前就按这个分法生成过的，照样能补没成功的、单独重做某一首；新方案必须 3–5 首
+  const started = sameSplit(current) && job.parts?.some((part) => part.ids);
+  const problem = started ? '' : planProblem(pieces, current.duration);
+  if (problem) throw new Error(problem);
   const wanted = only ? [only] : missing.length ? missing : pieces.map((piece, i) => i + 1);
   return wanted.map((n) => {
     const piece = pieces[n - 1];
@@ -1430,24 +1471,22 @@ async function importPieces(current, trackValue) {
   if (!trackValue) throw new Error('请选择目标音乐轨。');
   stopSound();
   if (!trackManual) await showTracks();
-  let count=0;
+  let count=0, kept=0;
   for (const clip of list) {
     if (job!==owner || (trackManual && byId('track').value!==trackValue)) throw new Error('任务或音轨已变化，已停止后续导入。');
     // 自动识别时逐首挑：这一段在哪条音乐轨上空着就放哪条
-    if (!trackManual) trackValue=aimTrack([clip]);
+    if (!trackManual) { if (count+kept) await showTracks(); trackValue=aimTrack([clip]); }
     try {
-      await runPlacement(clip,count ? await currentEpisode() : current,trackValue);
-      count++;
+      if (await runPlacement(clip,count+kept ? await currentEpisode() : current,trackValue)==='edited') kept++; else count++;
     } catch(error) {
-      throw new Error('已完成 '+count+' / '+list.length+' 首，第 '+(clip.part||1)+' 首停止：'+friendly(error));
+      throw new Error('已完成 '+count+' / '+list.length+' 首'+(kept?'（另有 '+kept+' 首在 PR 里改过，已保留）':'')+'，第 '+(clip.part||1)+' 首停止：'+friendly(error));
     }
   }
-  if(count>1) notice('已按剧情起点核对并放好 '+count+' 首。未选的段落保留空位。');
+  if(count>1 || kept) notice('已按剧情起点核对并放好 '+count+' 首。'+(kept?'另有 '+kept+' 首和方案不同，可能在 PR 里改过，已原样保留。':'')+'未选的段落保留空位。');
 }
 
-try { byId('prompt-mode').value = localStorage.getItem(modeKey) === 'whole' ? 'whole' : 'three'; } catch { /* 用默认的按剧情分段 */ }
+setMode('three');
 byId('prompt-mode').addEventListener('change', () => {
-  try { localStorage.setItem(modeKey, byId('prompt-mode').value); } catch { /* 下次用默认 */ }
   if (threeMode() && !pieces.length && episode && cueRows(textOf('cues')).length) writePieces(episode.duration);
   keepEpisode();
   refresh();
@@ -1505,16 +1544,24 @@ async function runPlacement(clip,current,value) {
     stage=message;
     if(owner===job) placementStep(clip,value,'pending',message);
   };
+  placing=true;
+  libraryServer.player('hold',{on:true}).catch(()=>{});   // 写时间线时后台先不开网页、不扫波形
   try{
     progress(stage);
     if (trackSequence!==current.id) throw new Error('当前序列已变化，请先刷新。');
-    await placeChosen(clip,current,value,progress);
+    return await placeChosen(clip,current,value,progress);
   } catch(error) {
     const why=stage+' · '+friendly(error);
     if(owner===job && placementState(clip)?.phase!=='done') placementStep(clip,value,'error',why);
     throw new Error(why);
+  } finally {
+    placing=false;
+    libraryServer.player('hold',{on:false}).catch(()=>{});
   }
 }
+let placing=false;
+// 正在写时间线，或面板看不见：定时的预载、扫波形、查状态都先歇着
+const resting=()=>placing || document.hidden===true || byId('workspace').getBoundingClientRect().width===0;
 async function placeChosen(clip,current,value,progress) {
   const owner=job;
   if (!owner || owner.sequence!==current.id || Math.abs(owner.duration-current.duration)>.005 ||
@@ -1522,61 +1569,100 @@ async function placeChosen(clip,current,value,progress) {
   if (!value || !trackLabels.has(value)) throw new Error('请在「候选落轨」选择目标音乐轨，再点「导入时间线」。');
   const part=owner.parts ? owner.parts.find(p=>p.n===clip.part) : {n:0,start:0,end:current.duration};
   if (!part || !(part.start>=0 && part.end>part.start && part.end<=current.duration+.005)) throw new Error('分段时间已变化，请刷新。');
-  const slot={label:trackLabels.get(value),id:clip.id,start:part.start,end:part.end,records:owner.placedMusic?.[value] || []};
-  const index=Number(value);
-  slot.progress=progress;
-  if (await checkMusicSlot(ppro,current.sequence,index,slot,current)) {
-    placementStep(clip,value,'done','已在 '+slot.label+' · '+clock(part.start));
-    await focusPlaced(current,part.start);
-    notice('这版已在 '+slot.label+'，未重复写入。');
-    return;
-  }
-  notice('正在为 '+slot.label+' 准备所选配乐…');
-  progress('正在准备本地音频');
-  const {folder,name,bytes,kind}=await finalAudio(clip.id);
-  progress('正在处理音频');
-  if (job!==owner || byId('track').value!==value) throw new Error('任务或目标轨已变化，未写入。');
-  const source=(await folder.getEntry(name)).nativePath;
-  let path=source, whole=false;
-  slot.raw=kind!=='wav';
-  // 处理过的文件：whole 是整首（结尾能在 PR 里拉长），否则裁到本段长度并带结尾淡出
-  const process=async()=>{
-    const {frames,sampleRate}=inspectWav(bytes), seconds=frames/sampleRate, room=part.end-part.start;
-    const talk=dialogue.map(([a,b])=>[Math.max(0,a-part.start),(whole?b:Math.min(part.end,b))-part.start]).filter(([a,b])=>b>a);
-    const {audio}=conformWav(bytes,whole?seconds:Math.min(room,seconds),talk);
-    path=await writeBytes(folder,`MX-Suno-${owner.key}-${part.n}-${clip.id}-${Date.now()}.wav`,audio);
-  };
-  if (!slot.raw) {
-    const {frames,sampleRate}=inspectWav(bytes), seconds=frames/sampleRate;
-    if (seconds>part.end-part.start+.05 && bytes.length<=100*1024*1024) {
-      whole=true;
-      slot.reach=part.start+seconds+.5; slot.trusted=rangeState()==='yes';
-      try { await checkMusicSlot(ppro,current.sequence,index,slot,current); }
-      catch (error) { if (!error.useCut) throw error; whole=false; slot.reach=0; }
+  const auto=!trackManual, name=v=>trackLabels.get(v);
+  const makeSlot=(v,more)=>({label:name(v),id:clip.id,start:part.start,end:part.end,records:owner.placedMusic?.[v] || [],progress,...more});
+  // 自动识别时，这条轨放不下就看别的音乐轨；手动选的轨不换
+  const order=()=>auto ? [...new Set([value,...trackChoices.filter(t=>t.music).map(t=>String(t.index))])].filter(v=>trackLabels.has(v)) : [value];
+  // 找一条能放的轨：{ v, slot } 或 { v, state }（已经放过）。都放不了就抛第一条轨的原因
+  async function findTrack(more) {
+    let why, free;
+    for (const v of order()) {
+      const slot=makeSlot(v,more);
+      try {
+        const state=await checkMusicSlot(ppro,current.sequence,Number(v),slot,current);
+        if (state) return {v,state};
+        free??={v,slot};
+      } catch (error) { why??=error; }
     }
-    await process();
+    if (!free) throw why;
+    return free;
   }
-  if (job!==owner || byId('track').value!==value) throw new Error('任务或目标轨已变化，未写入。');
-  progress('正在写入 '+slot.label+' · '+clock(part.start));
-  const put=()=>placeSegments(ppro,index,[{path,seconds:part.start,end:part.end}],current,slot);
-  let {done,failed}=await put();
-  if (whole && !done.length && failed[0]?.useCut) {   // 还没写进时间线，换成裁好的再放
-    whole=false; slot.reach=0;
-    await process();
-    if (job!==owner || byId('track').value!==value) throw new Error('任务或目标轨已变化，未写入。');
-    ({done,failed}=await put());
+  const same=()=>{ if (job!==owner || byId('track').value!==value) throw new Error('任务或目标轨已变化，未写入。'); };
+  const moveTo=v=>{ if (v===value) return; same(); value=v; byId('track').value=v; };
+  const found=await findTrack();
+  if (found.state) {
+    moveTo(found.v);
+    await focusPlaced(current,part.start);
+    if (found.state==='edited') {
+      placementStep(clip,value,'edited','已在 '+name(value)+'，长度或位置和这一段不同，可能在 PR 里改过。已原样保留');
+      notice('第 '+(clip.part||1)+' 首已在 '+name(value)+'，但和方案的长度或位置不同，可能是你在 PR 里改过。已原样保留，没有重写。');
+      return 'edited';
+    }
+    placementStep(clip,value,'done','已在 '+name(value)+' · '+clock(part.start));
+    notice('这版已在 '+name(value)+'，未重复写入。');
+    return 'done';
   }
-  if (!done.length) throw new Error(failed[0]?.message || 'PR 未确认写入。');
-  if (typeof done[0].honoured==='boolean') try { localStorage.setItem(rangeKey,done[0].honoured?'yes':'no'); } catch { /* 下次再核对 */ }
+  notice('正在为 '+name(value)+' 准备所选配乐…');
+  progress('正在准备本地音频');
+  let {folder,name:file,bytes,kind}=await finalAudio(clip.id);
+  same();
+  const source=(await folder.getEntry(file)).nativePath;
+  // MP3 先转成 WAV，长度才准；转不了再按 MP3 小心放（后面必须全空）
+  if (kind!=='wav' && folder.remote) try {
+    progress('正在把 MP3 转成 WAV');
+    const made=await folder.render('decode',file,{to:'AX-Decode-'+String(clip.id).replace(/[^\w-]/g,'')+'.wav'});
+    ownFiles.add(made.path);
+    file=made.name; kind='wav'; bytes=undefined;
+  } catch (error) { console.warn('MP3 转 WAV 没成功', error.message); }
+  progress('正在处理音频');
+  const raw=kind!=='wav', room=part.end-part.start;
+  let path=source, whole=false, shape, spot, more={raw};
+  if (!raw) {
+    shape=await wavShape(folder,file,bytes);
+    const seconds=shape.frames/shape.sampleRate;
+    // 整首歌放得下才放整首，结尾能在 PR 里拉长；每次都要后面真的空着，不靠以前的结果放行
+    if (seconds>room+.05 && shape.size<=100*1024*1024) try {
+      spot=await findTrack({reach:part.start+seconds+.5});
+      whole=true;
+    } catch (error) { if (!error.useCut) spot=undefined; }
+  }
+  // 处理过的文件：整首，或裁到本段长度并带结尾淡出
+  const process=async()=>{
+    if (raw) return;
+    const frames=whole ? shape.frames : Math.min(shape.frames,Math.floor(room*shape.sampleRate));
+    const talk=dialogue.map(([a,b])=>[Math.max(0,a-part.start),(whole?b:Math.min(part.end,b))-part.start]).filter(([a,b])=>b>a);
+    path=await renderWav(folder,file,shape,`MX-Suno-${owner.key}-${part.n}-${clip.id}-${Date.now()}.wav`,{frames,talk});
+  };
+  const put=async()=>{
+    await process();
+    same();
+    // 处理音频要几秒，写之前按最新的时间线再挑一次轨
+    if (!spot || spot.state) spot=await findTrack(more);
+    if (spot.state) throw new Error('时间线刚才变了，这首已经在 '+name(spot.v)+'。');
+    moveTo(spot.v);
+    progress('正在写入 '+name(value)+' · '+clock(part.start));
+    const result=await placeSegments(ppro,Number(value),[{path,seconds:part.start,end:part.end}],current,spot.slot);
+    if (!result.done.length) throw Object.assign(new Error(result.failed[0]?.message || 'PR 未确认写入。'),{useCut:result.failed[0]?.useCut});
+    return result.done[0];
+  };
+  let done;
+  try { done=await put(); } catch (error) {
+    if (!whole || !error.useCut) throw error;
+    whole=false; spot=undefined;   // 还没写进时间线，换成裁好的再放
+    done=await put();
+  }
+  const slot=spot.slot;
   owner.placedMusic ??= {};
-  owner.placedMusic[value]=[...slot.records.filter(r=>r.at!==part.start),{...done[0],at:part.start,until:part.end,id:clip.id}];
-  if (job!==owner) {notice('已放到原序列，请检查时间线。');return;}
+  owner.placedMusic[value]=[...slot.records.filter(r=>r.at!==part.start),{...done,at:part.start,until:part.end,id:clip.id}];
+  if (job!==owner) {notice('已放到原序列，请检查时间线。');return 'done';}
   placementStep(clip,value,'done','已导入 '+slot.label+' · '+clock(part.start));
   saveJob();
   const moved=await focusPlaced(current,part.start);
   const archive=await archivePlaced([archiveItem(clip,source,path,current)]);
   await showTracks();
-  notice('已放到 '+slot.label+' · '+clock(part.start)+(moved?'，已定位。':'，播放头未移动。')+(done[0].short?'音频较短，尾部留空。':whole?'结尾可以在 PR 里拉长，没有自动淡出。':slot.reach===0?'后面离别的素材太近，这次放的是裁好的，结尾拉不长。':'')+(done[0].touched?'注意：同轨另有 '+done[0].touched+' 段的边缘有变化，请检查，可在 PR 撤销。':'')+(slot.raw?'MP3 未压低对白。':'')+archive);
+  const cutShort=!raw && !whole && shape.frames/shape.sampleRate>room+.05;
+  notice('已放到 '+slot.label+' · '+clock(part.start)+(moved?'，已定位。':'，播放头未移动。')+(done.short?'音频较短，尾部留空。':whole?'结尾可以在 PR 里拉长，没有自动淡出。':cutShort?'后面离别的素材太近，这次放的是裁好的，结尾拉不长。':'')+(raw?'MP3 未压低对白。':'')+archive);
+  return 'done';
 }
 async function useAndPlace(clip) {
   if (busy) {notice('正在处理上一个操作，请稍后再试。');return;}
@@ -1752,7 +1838,7 @@ async function followSound() {
     }
   }
   showSound();
-  if (sound?.on) soundTimer = setTimeout(followSound, 180);
+  if (sound?.on) soundTimer = setTimeout(followSound, sound.buffering ? 180 : 250);
 }
 
 // 仅用于本机试听对照。切换时重建该曲的网页播放器，正常模式仍为原速播放。
@@ -2029,29 +2115,40 @@ async function toPlayhead(path, duration, title) {
   let placed, used;
   for (used of order) {
     try { placed = await placeAtPlayhead(ppro, Number(used), path, Number(duration), trackLabels.get(used)); break; }
-    catch (error) { if (used === order.at(-1) || !/播放头后面这段已有素材/.test(error.message)) throw error; }
+    catch (error) { if (used === order.at(-1) || !error.full) throw error; }
   }
   await showTracks();
   notice(`已把「${title}」放到 ${stamp(placed.at)}，${trackLabels.get(used) ?? '所选轨'}。可在 PR 里撤销。`);
 }
-// 选段用整首素材放，前后才能拉长。PR 是否按入出点放，第一次放完核对后记住（每个 PR 版本各记一次）
-const rangeKey = 'ax-range-' + (host?.version || '');
-const rangeState = () => { try { return localStorage.getItem(rangeKey) || ''; } catch { return ''; } };
-async function putRange(options) {
-  if (rangeState() === 'no') throw Object.assign(new Error('这个版本的 PR 不支持。'), { useCut: true });
+// 选段用整首素材放，前后才能拉长。PR 是否按出点、按入点放分开记，每个 PR 版本各一份：没试过 / 支持 / 不支持。
+// 只用来省掉注定失败的尝试；「支持」也不代表可以盖到别的素材上，每次写入前都另外检查位置。
+const rangeKind = (from) => (from < .05 ? 'out' : 'in');
+const rangeKey = (kind) => `ax-range-${kind}-${host?.version || ''}`;
+function rangeState(kind) {
   try {
-    const placed = await placeRange(ppro, { ...options, trusted: rangeState() === 'yes' });
-    try { localStorage.setItem(rangeKey, 'yes'); } catch { /* 下次再核对 */ }
+    const now = localStorage.getItem(rangeKey(kind));
+    if (now) return now === 'yes' ? 'supported' : now === 'no' ? 'unsupported' : 'unknown';
+    // 1.5.74 以前不分入点出点：记过「不支持」的先不用入点，记过「支持」的重新核对
+    return kind === 'in' && localStorage.getItem('ax-range-' + (host?.version || '')) === 'no' ? 'unsupported' : 'unknown';
+  } catch { return 'unknown'; }
+}
+async function putRange(options) {
+  const kind = rangeKind(options.from);
+  const keep = (value) => { try { localStorage.setItem(rangeKey(kind), value); } catch { /* 下次再核对 */ } };
+  if (rangeState(kind) === 'unsupported') throw Object.assign(new Error('这个版本的 PR 不支持。'), { useCut: true });
+  try {
+    const placed = await placeRange(ppro, options);
+    if (placed.verified) keep('yes');
     return placed;
   } catch (error) {
-    if (error.ignored) try { localStorage.setItem(rangeKey, 'no'); } catch { /* 下次再核对 */ }
+    if (error.ignored) keep('no');
     throw error;
   }
 }
-// 整首的真实长度：WAV 直接读文件，别的用 Suno 给的
+// 整首的真实长度：WAV 看文件，别的用 Suno 给的
 async function songLength(item) {
   if (!/\.wav$/i.test(item.local || '')) return Number(item.duration);
-  const { frames, sampleRate } = inspectWav(await readBytes(await musicFolder(), item.local.split(/[\\/]/).pop()));
+  const { frames, sampleRate } = await wavShape(await musicFolder(), item.local.split(/[\\/]/).pop());
   return frames / sampleRate;
 }
 // 返回 false 表示要改用切好的选段
@@ -2061,37 +2158,76 @@ async function rangeToPlayhead(item, region) {
   const total = await songLength(item);
   if (!(total > 0)) return false;
   const order = trackManual ? [value] : [...new Set([value, ...trackChoices.filter((one) => one.music).map((one) => String(one.index))])];
+  let cut = false, full;
   for (const used of order) {
     try {
       const placed = await putRange({ index: Number(used), label: trackLabels.get(used), path: item.local, from: region.start * total, to: region.end * total, total });
       await showTracks();
-      notice(`已把「${item.title}」的选段放到 ${stamp(placed.at)}，${trackLabels.get(used) ?? '所选轨'}。前后可以在 PR 里拉长。`);
+      notice(`已把「${item.title}」的选段放到 ${stamp(placed.at)}，${trackLabels.get(used) ?? '所选轨'}。${placed.verified ? '前后可以在 PR 里拉长。' : 'PR 没给出素材入点，请听一下是不是你选的那段。'}`);
       return true;
     } catch (error) {
-      if (error.useCut) return false;
-      if (used === order[order.length - 1] || !/播放头后面这段已有素材/.test(error.message)) throw error;
+      // 这条轨后面放不下整首，看看别的音乐轨；都不行再用切好的
+      if (error.useCut) cut = true; else if (error.full) full ??= error; else throw error;
     }
   }
+  if (!cut && full) throw full;
   return false;
 }
-// 拖上去的只能是切好的文件。等它落到时间线后，原位换成整首素材的同一段
-let dropTurn = 0;
-async function swapDropped(item, cut) {
-  const turn = ++dropTurn, until = Date.now() + 45_000;
-  while (turn === dropTurn && Date.now() < until) {
+
+// ---------- 拖上去的选段换成整首 ----------
+// 拖的只能是切好的文件。每拖一次单独盯一次：先记下时间线上已有的同一文件，只认之后新出现的那一个。
+// 分不清是哪个、换了序列、动过，都不替换，切好的那段原样留着；项目面板里的素材不删。
+const drops = new Set();
+const dropMark = (clip) => `${clip.index}|${clip.at.toFixed(3)}|${clip.end.toFixed(3)}`;
+function settleDrop(op, clips) {
+  if (op.found || op.over) return;
+  const left = clips.map(dropMark);
+  let gone = 0;
+  for (const mark of op.base) { const at = left.indexOf(mark); if (at < 0) gone++; else left.splice(at, 1); }
+  if (!left.length) return;
+  if (left.length > 1 || gone) op.over = true; else op.found = left[0];
+}
+function watchDrop(event, item, cut) {
+  const op = { item, path: cut.path, length: cut.duration, from: cut.from, until: Date.now() + 45_000 };
+  drops.add(op);
+  // 松手后不会再等太久；拖到一半取消的，之后也不会误换
+  const target = event.target, ended = () => { op.until = Math.min(op.until, Date.now() + 10_000); target.removeEventListener?.('dragend', ended); };
+  target?.addEventListener?.('dragend', ended);
+  return followDrop(op).finally(() => drops.delete(op));
+}
+async function followDrop(op) {
+  const same = (other) => other !== op && other.path === op.path;
+  try {
+    const now = await clipsOnTimeline(ppro, op.path);
+    // 上一次拖同一段的：现在还没出现，就是取消了，不能把这次的算给它
+    for (const old of drops) if (same(old)) { if (old.base && old.seq === now.id) settleDrop(old, now.clips); if (!old.found) old.over = true; }
+    op.seq = now.id;
+    op.base = now.clips.map(dropMark);
+  } catch { return; }
+  while (!op.over && Date.now() < op.until) {
     await new Promise((done) => setTimeout(done, 1500));
-    if (busy || turn !== dropTurn) continue;
-    let found;
-    try { found = await findOnTimeline(ppro, cut.path); } catch { continue; }
-    if (!found) continue;
-    if (Math.abs(found.end - found.at - cut.duration) > .1) return;   // 落下后已经剪过，不去动它
+    if (busy) { op.until = Math.max(op.until, Date.now() + 5000); continue; }
+    if (op.over) return;
+    let now;
+    try { now = await clipsOnTimeline(ppro, op.path); } catch { continue; }
+    if (now.id !== op.seq || busy) continue;   // 切到别的序列了，等切回来
+    settleDrop(op, now.clips);
+    if (op.over) return;
+    if (!op.found) continue;
+    const hits = now.clips.filter((clip) => dropMark(clip) === op.found), hit = hits[0];
+    // 落下后挪过、剪过、改过速度的不动
+    if (hits.length !== 1 || hit.altered || Math.abs(hit.end - hit.at - op.length) > .1 || hit.from > .05) return;
     busy = true;
     try {
-      const total = await songLength(item), from = cut.from;
-      await putRange({ index: found.index, label: found.label, path: item.local, from, to: Math.min(total, from + found.end - found.at), total, swap: found });
-      notice(`「${item.title}」的选段已放好，前后可以在 PR 里拉长。`);
+      const total = await songLength(op.item), to = Math.min(total, op.from + hit.end - hit.at);
+      const placed = await putRange({ index: hit.index, label: hit.label, path: op.item.local, from: op.from, to, total, swap: hit });
+      for (const other of drops) if (same(other) && other.base) other.base = other.base.filter((mark) => mark !== op.found);
+      notice(`「${op.item.title}」的选段已放好，${placed.verified ? '前后可以在 PR 里拉长。' : 'PR 没给出素材入点，请听一下是不是你选的那段。'}`);
     } catch (error) {
-      notice(error.useCut ? `「${item.title}」的选段已放好，但这次前后不能拉长：后面离别的素材太近，或这个 PR 版本不支持。` : friendly(error), !error.useCut);
+      if (error.moved) return;
+      const safe = !error.written && !error.halt;
+      notice(safe ? `「${op.item.title}」的选段已放好，但这次前后不能拉长：后面离别的素材太近，或这个 PR 版本不支持。` : friendly(error), !safe);
+      if (error.halt) for (const other of drops) other.over = true;
     } finally { busy = false; refresh(); }
     return;
   }
@@ -2164,7 +2300,7 @@ function drawTake(box, clip, title, picked) {
   const head = part('div', 'take-head');
   const play = part('button', 'take-play', '▶');
   const time = part('span', 'take-time');
-  const action=status?.phase==='pending' ? '导入中…' : status?.phase==='error' ? '重试导入' : status?.phase==='done' ? '已导入 · 定位' : '导入时间线';
+  const action=status?.phase==='pending' ? '导入中…' : status?.phase==='error' ? '重试导入' : status?.phase==='done' ? '已导入 · 定位' : status?.phase==='edited' ? '改过 · 定位' : '导入时间线';
   const use = part('button','take-use',result ? action : selected ? '已选 · 查看候选' : '用这版');
   turnOff(use, status?.phase==='pending');
   play.addEventListener('click', () => toggleTake(clip));
@@ -2424,8 +2560,8 @@ function showWarmNotes() {
     if (node.note.textContent !== message) node.note.textContent=message;
   }
 }
-setInterval(checkWarm,1200);
-setInterval(()=>{void loadWaves();if(job?.clips)warmLibrary();},4000);
+setInterval(()=>{if(!resting())void checkWarm();},1200);
+setInterval(()=>{if(resting())return;void loadWaves();if(job?.clips)warmLibrary();},4000);
 function renderTakes() {
   warmPairs();
   if (sound && !sound.browse && !job?.clips.some((clip) => clip.id === sound.id)) stopSound();
@@ -2519,6 +2655,7 @@ on('generate', async () => {
   if (current.duration < 15 || (!three && current.duration > 360)) throw new Error('Suno 整集配乐支持 15–360 秒的序列。');
   if (!await showConnection()) { showView('settings'); throw new Error(connectHint()); }
   const prompt = textOf('prompt').trim();
+  if (!three && !wholeJob()) throw new Error('每集固定 3–5 首，不再新生成整集一首。请把「怎么生成」改成按剧情转折分段。');
   if (!three && (!prompt || prompt.length > 3000)) throw new Error('请先写 1–3000 字符的提示词。');
   const sending = three ? partsToSend(current) : [];
   // 扣积分：第一次点只提示，5 秒内再点才真的提交
@@ -2653,7 +2790,7 @@ async function sourceWav(clipId, quiet) {
   for (const kind of ['wav', 'mp3']) {
     const name = `${key}-${clipId}-source.${kind}`;
     if (await exists(folder, name) || await restoreCachedMusic(folder, name, 'audio')) {
-      return { folder, name, kind, bytes: await readBytes(folder, name) };
+      return { folder, name, kind, ...(folder.remote ? {} : { bytes: await readBytes(folder, name) }) };
     }
   }
   const name = `${key}-${clipId}-source.wav`;
@@ -3197,7 +3334,7 @@ async function shelfFile(clip) {
   if (!got) throw new Error('这首要到 Suno 网页下载，已打开页面。下到保存位置后再点 ▶。');
   const folder = await musicFolder();
   const name = got.local.split(/[\\/]/).pop();
-  return { folder, name, kind: /\.wav$/i.test(name) ? 'wav' : 'mp3', bytes: await readBytes(folder, name) };
+  return { folder, name, kind: /\.wav$/i.test(name) ? 'wav' : 'mp3', ...(folder.remote ? {} : { bytes: await readBytes(folder, name) }) };
 }
 
 // 每一首各放一首最合适的，同一首歌不重复用
@@ -3350,8 +3487,8 @@ async function fillLibWaves() {
     libAsked.add(item.id);
   }
 }
-setInterval(drawLibWaves, 300);
-setInterval(() => { void fillLibWaves(); }, 1500);
+setInterval(() => { if (!resting()) drawLibWaves(); }, 300);
+setInterval(() => { if (!resting()) void fillLibWaves(); }, 1500);
 
 // ---------- I/O 选段 ----------
 function markRegion(item, side) {
@@ -3389,9 +3526,10 @@ async function makeCut(item) {
   while (cutting.has(item.id)) await cutting.get(item.id).catch(() => {});
   const work = (async () => {
     const folder = await musicFolder();
-    const source = item.local.split(/[\\/]/).pop(), bytes = await readBytes(folder, source);
-    const { frames, sampleRate } = inspectWav(bytes), length = frames / sampleRate;
-    const { audio, duration } = cutWav(bytes, region.start * length, region.end * length);
+    const source = item.local.split(/[\\/]/).pop(), shape = await wavShape(folder, source);
+    const length = shape.frames / shape.sampleRate;
+    const from = Math.round(region.start * shape.frames), frames = Math.min(shape.frames, Math.round(region.end * shape.frames)) - from;
+    if (frames < shape.sampleRate * .1) throw new Error('选的这段太短，请重新打 I/O 点。');
     const last = cuts.get(item.id);
     let name = last && !last.used ? last.name : '';
     for (let n = 1; !name; n++) {
@@ -3400,8 +3538,8 @@ async function makeCut(item) {
     }
     // 写的时候先作废旧的，免得拖出写了一半的文件
     cuts.set(item.id, { name, key: '', path: '', used: false });
-    const path = await writeBytes(folder, name, audio);
-    const cut = { key, name, path, duration, from: region.start * length, used: false };
+    const path = await renderWav(folder, source, shape, name, { from, frames });
+    const cut = { key, name, path, duration: frames / shape.sampleRate, from: region.start * length, used: false };
     cuts.set(item.id, cut);
     return cut;
   })();
@@ -3584,7 +3722,7 @@ function dragSong(event, item) {
   event.dataTransfer.setData('text/plain', payload);
   event.dataTransfer.effectAllowed = 'copyMove';
   event.dataTransfer.dropEffect = 'copy';
-  if (chosen.length === 1 && chosen[0].from !== undefined) void swapDropped(item, chosen[0]);
+  chosen.forEach((entry, i) => { if (entry.from !== undefined) void watchDrop(event, group[i], entry); });
 }
 
 function showCount() {
@@ -3822,10 +3960,10 @@ on('batch-folder', async () => {
   notice('已打开曲库后台。在「设置与日志」的「歌曲下载」里改，改完这里会自动更新。');
 });
 
-async function importPaths(paths) {
+async function importPaths(paths, current) {
   if (!paths.length) return null;
-  const current = await currentEpisode();
-  const result = await importToEpisode(ppro, paths, current.name);
+  current ??= await currentEpisode();
+  const result = await importToEpisode(ppro, paths, current.name, undefined, undefined, projectOf(current.id));
   return result;
 }
 
@@ -3877,7 +4015,7 @@ on('batch-start', async () => {
     } catch { /* 文件被移走 */ }
   }
   renderSongs(); // 下好的行变成可拖
-  let imported = await importPaths(paths);
+  let imported = await importPaths(paths, current);
   // 需要额度的：先试本地桥接服务（Chrome+cookie 录播放器，不花额度），失败再回退开网页+startWatch
   const web = batch.items.filter((item) => item.state === 'needs_credit');
   let bridged = 0;
@@ -3902,7 +4040,7 @@ on('batch-start', async () => {
       }
     }
     if (bridgePaths.length) {
-      const r = await importToEpisode(ppro, bridgePaths, current.name);
+      const r = await importToEpisode(ppro, bridgePaths, current.name, undefined, undefined, projectOf(current.id));
       if (r) imported = imported || r;
     }
   }
@@ -3937,26 +4075,45 @@ async function findUpmFolder(fresh) {
   if (!fresh && token) {
     try { upmFolder = await fs.getEntryForPersistentToken(token); await upmFolder.getEntries(); return upmFolder; } catch { upmFolder = undefined; }
   }
-  notice('请选浏览器平时存下载文件的文件夹，一般是「下载」。只用选一次。');
+  notice('最好选一个只放 UPM 下载的文件夹（下载时在浏览器里存到这里），下好会自动导入。选「下载」这种公用文件夹也行，但每首会先问你。');
   const picked = await fs.getFolder();
   if (!picked) return null;
   upmFolder = picked;
   try { localStorage.setItem(upmFolderKey, await fs.createPersistentToken(picked)); } catch { /* 下次再选 */ }
   return picked;
 }
-// 下载文件夹常被清空：先复制到后台设的保存位置再导入，免得以后素材离线
-async function keepUpmFile(entry) {
+// 公用文件夹里什么都有，不能见到音频就导
+const sharedFolder = (path) => /(^|[\\/])(下载|downloads?|桌面|desktop|文档|documents|我的文档|temp|tmp)$/i.test(String(path).replace(/[\\/]+$/, ''));
+const sameBytes = (a, b) => a.length === b.length && a.every((value, i) => value === b[i]);
+// 下载文件夹常被清空：先复制到后台设的保存位置再导入，免得以后素材离线。同名同大小也要内容一样才算同一首
+async function keepUpmFile(entry, bytes) {
   await refreshMusic().catch(() => {});
-  if (!batchFolder || batchFolder.nativePath === upmFolder?.nativePath) return entry.nativePath;
-  const bytes = new Uint8Array(await entry.read({ format: binary }));
+  if (!batchFolder || batchFolder.nativePath === entry.folderPath) return entry.nativePath;
   const [, stem, kind] = entry.name.match(/^(.*)\.([^.]+)$/);
   for (let n = 1; n < 50; n++) {
     const name = n === 1 ? entry.name : `${stem} (${n}).${kind}`;
     if (!await exists(batchFolder, name)) return writeBytes(batchFolder, name, bytes);
     const old = await batchFolder.getEntry(name);
-    if ((await old.getMetadata()).size === bytes.length) return old.nativePath;
+    if ((await old.getMetadata()).size === bytes.length && sameBytes(await readBytes(batchFolder, name), bytes)) return old.nativePath;
   }
   return entry.nativePath;
+}
+// 文件头和长度对不对：'ok' / 'partial'（没下完） / 'bad'（不是这种音频）
+function audioState(bytes, name) {
+  const kind = name.split('.').pop().toLowerCase(), text = (at) => String.fromCharCode(...bytes.slice(at, at + 4));
+  if (bytes.length < 16) return 'partial';
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (kind === 'wav' || kind.startsWith('aif')) {
+    const wav = kind === 'wav', size = view.getUint32(4, wav) + 8;
+    if (wav ? !['RIFF', 'RF64'].includes(text(0)) || text(8) !== 'WAVE' : text(0) !== 'FORM') return 'bad';
+    return size > bytes.length + 1 && size < 0xffffff00 ? 'partial' : 'ok';   // 边录边写的文件长度填满，不算没下完
+  }
+  if (kind === 'm4a') {
+    if (text(4) !== 'ftyp') return 'bad';
+    for (let at = 0; at + 8 <= bytes.length;) { const size = view.getUint32(at); if (size < 8) break; at += size; if (at > bytes.length) return 'partial'; }
+    return 'ok';
+  }
+  return text(0).startsWith('ID3') || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) ? 'ok' : 'bad';
 }
 async function openUpm(text, look) {
   const words = String(text ?? '').trim();
@@ -3965,60 +4122,117 @@ async function openUpm(text, look) {
   const current = await currentEpisode();
   const folder = await pickUpmFolder(false);
   if (!folder) return;
-  await startWatch(folder, current, 'upm-status', 'UPM ', keepUpmFile);
+  const watch = await startWatch(folder, current, 'upm-status', 'UPM ', keepUpmFile, sharedFolder(folder.nativePath));
   const failure = await shell.openExternal(upmUrl(words, look), '在 UPM 网站搜索音乐');
-  if (failure) { watchers.get('upm-status')?.stop(); throw new Error('没能打开浏览器，请再点一次。'); }
-  notice(`已在浏览器打开 UPM 搜索「${words}」。登录后点下载，下载好会自动导入本集素材箱。`);
+  if (failure) { if (watch.fresh) watch.stop(); throw new Error('没能打开浏览器，请再点一次。'); }
+  notice(`已在浏览器打开 UPM 搜索「${words}」。${sharedFolder(folder.nativePath) ? '登录后点下载，下好后在这页确认是不是这首，再导入本集素材箱。' : `登录后存到 ${folder.nativePath}，下好会自动导入本集素材箱。`}`);
 }
 on('upm-open', () => openUpm(textOf('upm-query')));
 on('upm-folder', async () => {
   const folder = await pickUpmFolder(true);
   if (!folder) return;
-  watchers.get('upm-status')?.stop();
-  byId('upm-status').textContent = `下载文件夹：${folder.nativePath}`;
+  byId('upm-status').textContent = `下载文件夹：${folder.nativePath}${sharedFolder(folder.nativePath) ? '。这是公用文件夹，每首会先问你；换成只放 UPM 的文件夹就能自动导入。' : ''}`;
   notice('已记住下载文件夹。');
 });
 
-// 监视保存位置：出现新的 mp3/wav（大小两次不变，说明浏览器下完了）就导入本集；30 分钟后自动停
-const watchers = new Map();   // 状态栏编号 → 正在等的那一次
-async function startWatch(folder, current, statusId = 'watch-status', source = '网页', keep = (entry) => entry.nativePath) {
-  const old = watchers.get(statusId), key = folder.nativePath + '|' + current.id;
-  const minutes = 30, status = byId(statusId);
-  // 连着点几个关键词：接着等同一次，否则刚下好还没导入的会被当成旧文件漏掉
-  if (old?.key === key && source !== '网页') { old.deadline = Date.now() + minutes * 60_000; return; }
-  const seen = new Set(), sizes = new Map(), tries = new Map();
-  for (const entry of await folder.getEntries()) if (old?.key !== key || !old.sizes.has(entry.name) || old.seen.has(entry.name)) seen.add(entry.name);
-  // 基线必须在返回前建立好：否则调用方刚写下的文件会被当成「早就存在」而永远不导入。
-  for (const [id, other] of watchers) if (id === statusId || other.key === key) other.stop();
-  const me = { key, seen, sizes, deadline: Date.now() + minutes * 60_000, stopped: false,
-    stop() { me.stopped = true; status.textContent = ''; if (watchers.get(statusId) === me) watchers.delete(statusId); } };
-  watchers.set(statusId, me);
-  const sizeOf = async (entry) => { try { return (await entry.getMetadata()).size; } catch { return -1; } };
-  const waiting = `正在等待${source}下载的文件出现在 ${folder.nativePath}（${minutes} 分钟内）…`;
-  status.textContent = waiting;
+// 监视文件夹：出现新的音频（大小和时间两次不变、没有下载中的临时文件、文件头完整）就导入本集；30 分钟后自动停。
+// 每次等待记着自己的工程、集和文件夹，互不取消；同一个文件夹有几次等待时，新文件归最近开始的那次。
+const watchers = new Map();   // 「状态栏|文件夹|集」→ 正在等的那一次
+const UNFINISHED = /\.(crdownload|part|partial|download|opdownload|aria2|tmp)$/i;
+const audioFile = (name) => /\.(mp3|wav|m4a|aiff?)$/i.test(name);
+const ownFile = (entry) => ownFiles.has(entry.nativePath) || CUT_NAME.test(entry.name) || /^(MX-Suno|AX-Decode)-|-source\.(wav|mp3)$/i.test(entry.name);
+async function fileMark(entry) {
+  try { const { size, dateModified } = await entry.getMetadata(); return { size, mark: `${size}|${dateModified === undefined ? '' : Number(new Date(dateModified))}` }; } catch { return { size: -1, mark: '' }; }
+}
+function paintFound() {
+  const box = byId('upm-found');
+  while (box.firstChild) box.removeChild(box.firstChild);
+  for (const me of watchers.values()) for (const [name, file] of me.files) {
+    if (!file.ask || file.done) continue;
+    const row = part('div', 'upm-line'), yes = part('button', 'upm-go', '导入这首'), no = part('button', 'upm-copy', '不是');
+    yes.addEventListener('click', () => { file.ask = false; file.yes = true; paintFound(); });
+    no.addEventListener('click', () => { file.ask = false; file.done = true; paintFound(); });
+    row.append(part('span', 'upm-text', `${name} → ${me.current.name}`), yes, no);
+    box.append(row);
+  }
+}
+async function startWatch(folder, current, statusId = 'watch-status', source = '网页', keep = (entry) => entry.nativePath, ask = false) {
+  const minutes = 30, status = byId(statusId), key = [statusId, folder.nativePath, current.id].join('|'), old = watchers.get(key);
+  // 连着点几个关键词：接着等同一次，否则刚下好还没导入的会被当成旧文件漏掉。挪到最后，表示最近在用
+  if (old && source !== '网页') { old.deadline = Date.now() + minutes * 60_000; old.fresh = false; watchers.delete(key); watchers.set(key, old); return old; }
+  const beside = () => [...watchers.values()].filter((other) => !other.stopped && other.folder === folder.nativePath);
+  const files = new Map(), start = await folder.getEntries();
+  // 别的等待还没来得及看到的文件先归它，再记自己的起点
+  for (const entry of start) {
+    if (entry.isFolder || (!audioFile(entry.name) && !/\.zip$/i.test(entry.name))) continue;
+    const { mark } = await fileMark(entry), last = beside().at(-1);
+    if (last && !beside().some((other) => other.files.has(entry.name))) last.files.set(entry.name, { mark });
+    files.set(entry.name, old?.files.get(entry.name)?.done === undefined && old?.files.has(entry.name) ? { ...old.files.get(entry.name) } : { mark, done: true });
+  }
+  // 起点必须在返回前建好：否则调用方刚写下的文件会被当成「早就存在」而永远不导入。
+  old?.stop();
+  const me = { folder: folder.nativePath, current, files, deadline: Date.now() + minutes * 60_000, stopped: false, fresh: true,
+    stop() {
+      me.stopped = true;
+      if (watchers.get(key) === me) watchers.delete(key);
+      if (![...watchers.keys()].some((other) => other.startsWith(statusId + '|'))) status.textContent = '';
+      paintFound();
+    } };
+  watchers.set(key, me);
+  const say = (text) => { if (!me.stopped) status.textContent = text; };
+  say(`正在等待${source}下载的文件出现在 ${folder.nativePath}（${minutes} 分钟内）…`);
   const home = projectOf(current.id);
   async function look() {
-    for (const entry of await folder.getEntries()) {
+    const entries = await folder.getEntries(), names = new Set(entries.map((entry) => entry.name));
+    const loading = (name) => [...names].some((other) => UNFINISHED.test(other) && other.replace(UNFINISHED, '') === name);
+    for (const entry of entries) {
       if (me.stopped) return;
-      if (!seen.has(entry.name) && source !== '网页' && /\.zip$/i.test(entry.name)) {
-        seen.add(entry.name);
-        notice(`「${entry.name}」是压缩包，请解压到同一个文件夹（直接放在里面），会自动导入。`, true);
+      const zip = /\.zip$/i.test(entry.name);
+      if (entry.isFolder || (zip ? source === '网页' : !audioFile(entry.name)) || ownFile(entry)) continue;
+      const { size, mark } = await fileMark(entry), file = files.get(entry.name);
+      if (size < 0) continue;   // 这次没读到大小，下一轮再看，不能当成换过内容
+      if (file?.done && !file.mark) file.mark = mark;
+      if (file?.done && file.mark === mark) continue;
+      if (!file || file.done) {
+        // 新文件，或同名但内容换过的
+        const others = beside().filter((other) => other !== me);
+        if (others.some((other) => other.files.has(entry.name) && !other.files.get(entry.name).done) || beside().at(-1) !== me) continue;
+        files.set(entry.name, { mark });
+        continue;
       }
-      if (seen.has(entry.name) || CUT_NAME.test(entry.name) || !/\.(mp3|wav|m4a|aiff?)$/i.test(entry.name)) continue;
-      const size = await sizeOf(entry);
-      if (!(size > 0) || sizes.get(entry.name) !== size) { sizes.set(entry.name, size); continue; }
+      if (!(size > 0) || file.mark !== mark) { Object.assign(file, { mark, waits: 0, partial: false, ask: false, yes: false }); paintFound(); continue; }
+      if (zip) {
+        file.done = true;
+        notice(`「${entry.name}」是压缩包，请解压到同一个文件夹（直接放在里面），会自动导入。`, true);
+        continue;
+      }
+      if (loading(entry.name) || file.partial) {
+        file.waits = (file.waits ?? 0) + 1;
+        say(`「${entry.name}」还没下完整，继续等…`);
+        if (file.waits === 20) notice(`「${entry.name}」一直没下完整。如果下载已经断了，请在浏览器里继续或重新下载。`, true);
+        continue;
+      }
       // 换到别的工程了：先不导，免得进错工程，切回来再导
-      if (!await inProject(home)) { status.textContent = `「${entry.name}」已下载好，切回原来的工程后会自动导入。`; continue; }
+      if (!await inProject(home)) { say(`「${entry.name}」已下载好，切回原来的工程后会自动导入。`); continue; }
+      if (ask && !file.yes) {
+        if (!file.ask) { file.ask = true; paintFound(); notice(`在公用下载文件夹里发现「${entry.name}」。是这一集的 UPM 音乐就点「导入这首」。`); say('发现新音频，请确认是不是要导入的。'); }
+        continue;
+      }
       try {
-        const result = await importToEpisode(ppro, [await keep(entry)], current.name);
-        seen.add(entry.name);
+        const bytes = new Uint8Array(await entry.read({ format: binary })), state = bytes.length === size ? audioState(bytes, entry.name) : 'partial';
+        if (state === 'partial') { file.partial = true; continue; }
+        if (state === 'bad') { file.done = true; notice(`「${entry.name}」不是完整的音频文件，没有导入。请重新下载。`, true); continue; }
+        if (me.stopped) return;
+        const path = await keep({ name: entry.name, nativePath: entry.nativePath, folderPath: folder.nativePath }, bytes);
+        const result = await importToEpisode(ppro, [path], current.name, undefined, undefined, home);
+        file.done = true;
         notice(`已自动导入${source}下载的「${entry.name}」到「04 音乐 / ${result.bin}」。`);
-        status.textContent = `已导入「${entry.name}」，继续等待下一首…`;
+        say(`已导入「${entry.name}」，继续等待下一首…`);
       } catch (error) {
+        if (error.away) { say(`「${entry.name}」已下载好，切回原来的工程后会自动导入。`); continue; }
         // PR 正忙时会失败，隔几秒再试；三次都不行才放弃
-        const n = (tries.get(entry.name) ?? 0) + 1;
-        tries.set(entry.name, n);
-        if (n >= 3) { seen.add(entry.name); notice(`「${entry.name}」自动导入失败：${friendly(error)} 文件在 ${folder.nativePath}，可以手动拖进素材箱。`, true); }
+        file.tries = (file.tries ?? 0) + 1;
+        if (file.tries >= 3) { file.done = true; notice(`「${entry.name}」自动导入失败：${friendly(error)} 文件在 ${folder.nativePath}，可以手动拖进素材箱。`, true); }
       }
     }
   }
@@ -4035,8 +4249,9 @@ async function startWatch(folder, current, statusId = 'watch-status', source = '
         return;
       }
     }
-    if (!me.stopped) { me.stop(); status.textContent = `已停止等待${source}下载（超过 ${minutes} 分钟）。`; }
+    if (!me.stopped) { me.stop(); if (!status.textContent) status.textContent = `已停止等待${source}下载（超过 ${minutes} 分钟）。`; }
   })();
+  return me;
 }
 
 on('lib-place', async () => {
@@ -4790,7 +5005,7 @@ void (async () => {
   } catch { /* 文件夹被移动后重新选择即可 */ }
   await refreshMusic().catch(() => {});
   // 在后台改了设置，回到面板几秒内就跟上
-  setInterval(() => { if (!scrollingNow()) refreshMusic().catch(() => {}); }, 5000);
+  setInterval(() => { if (!scrollingNow() && !resting()) refreshMusic().catch(() => {}); }, 5000);
   // 本地库：先加载本机缓存的索引（不等后台，后台离线也能马上用），再看后台在不在
   try {
     const restored = await loadLibrary();

@@ -166,7 +166,7 @@ test('候选导入只取所点版本，沿剧情段定位并归档，防双击',
  const clips=[{id:'A',part:1,completed:true},{id:'B',part:2,completed:true}];
  const job={sequence:'ep',duration:60,clips,parts:segmented?[{n:1,start:0,end:24},{n:2,start:24,end:60}]:undefined};
  const calls=[],at=segmented?24:0;
- const dep={trackManual:false,aimTrack:()=>'0',renderTakes(){},trackSequence:'ep',clock:String,busy:false,job,byId:()=>({value:'0'}),stopSound(){},useTake:c=>calls.push(c.id),currentEpisode:async()=>({id:'ep',duration:60}),
+ const dep={trackManual:false,trackChoices:[],libraryServer:{player:async()=>({})},aimTrack:()=>'0',renderTakes(){},trackSequence:'ep',clock:String,busy:false,job,byId:()=>({value:'0'}),stopSound(){},useTake:c=>calls.push(c.id),currentEpisode:async()=>({id:'ep',duration:60}),
    trackLabels:new Map([['0','MX 1']]),checkMusicSlot:async()=>false,ppro:{},notice(){},refresh(){},friendly:e=>{throw e;},
    finalAudio:async id=>{calls.push('get '+id);return {folder:{getEntry:async()=>({nativePath:id+'.mp3'})},name:id,kind:'mp3'}},
    placeSegments:async(_,idx,list)=>{calls.push(idx,...list);return {done:list,failed:[]}},

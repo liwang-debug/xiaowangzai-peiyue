@@ -133,6 +133,16 @@ async function matchingSequence(ppro, expected, allowExtension=false) {
   return fresh;
 }
 
+// ---------- 时间比较统一用这几条：自动选轨和写入前的检查必须一致 ----------
+// 对不齐 5 毫秒以上就算重叠；读不到的时间（NaN）一律算重叠，不冒险覆盖
+const EDGE = .005;
+const clashes = (start, end, from, to) => !(end <= from + EDGE || start >= to - EDGE);
+// 本任务自己放的上一首、下一首：PR 会把边界对到帧上，差一点不算冲突
+const adjoins = (record, from, to) => Boolean(record) && (Math.abs(record.at - to) <= EDGE || Math.abs(record.until - from) <= EDGE);
+const near = (a, b, gap = .05) => Math.abs(a - b) < gap;
+const flagged = (message, flags) => Object.assign(new Error(message), flags);
+const guidOf = (current) => String(current?.id ?? '').split('/')[0];
+
 async function trackName(track) {
   try {
     const name = typeof track.getName === 'function' ? await track.getName() : await track.name;
@@ -193,9 +203,11 @@ async function tracks(ppro, sequence, retained = {}) {
       for (const clip of items.clips) {
         const [start, end] = await span(clip);
         const path = await clipFile(ppro, clip);
-        const id = (retained[index] ?? []).find((r) => mediaPath(r.path) === path && Math.abs(r.seconds - start) < .05)?.id;
+        const kept = (retained[index] ?? []).find((r) => mediaPath(r.path) === path && near(r.seconds, start)), id = kept?.id;
+        // 起止都没动过的才算「自己放的」，挨着它放不算冲突
+        const own = kept && near(kept.seconds, start, EDGE) && near(kept.end, end, EDGE) ? { at: kept.at, until: kept.until } : undefined;
         // 读不到时间的按整条占满算
-        used.push(Number.isFinite(start) && Number.isFinite(end) ? { start, end, path, id } : { start: 0, end: Infinity, path, id });
+        used.push(Number.isFinite(start) && Number.isFinite(end) ? { start, end, path, id, ...(own ? { own } : {}) } : { start: 0, end: Infinity, path, id });
       }
       // 转场也算占用，和写入前的检查一致；否则会挑中一条写不进去的轨
       for (const item of items.transitions) {
@@ -211,18 +223,21 @@ async function tracks(ppro, sequence, retained = {}) {
 }
 
 // 从认出的音乐轨里挑一条：wants = [{ start, end, id? }] 是要放歌的时间段。
-// 冲突最少的优先，其次是已经放着这些歌的轨，再按 MX 1、2、3 的顺序。没认出音乐轨返回 null
+// want.reach 是整首歌会到哪一秒：后面空得下整首的轨优先，结尾才能拉长。
+// 冲突最少的优先，其次是已经放着这些歌的轨、放得下整首的轨，再按 MX 1、2、3 的顺序。没认出音乐轨返回 null
 function pickMusicTrack(choices, wants) {
   let best = null;
   for (const choice of choices.filter((item) => item.music)) {
-    let mine = 0;
+    let mine = 0, tight = 0;
     const blocked = wants.filter((want) => {
       const own = (clip) => want.id && Math.abs(clip.start - want.start) < .05
         && (clip.id === want.id || clip.path.split('/').pop().includes('-' + String(want.id).toLowerCase() + '-'));
       if (choice.used.some(own)) { mine++; return false; }
-      return choice.used.some((clip) => clip.end > want.start + .05 && clip.start < want.end - .05);
+      if (choice.used.some((clip) => clashes(clip.start, clip.end, want.start, want.end) && !adjoins(clip.own, want.start, want.end))) return true;
+      if (want.reach > want.end && choice.used.some((clip) => clashes(clip.start, clip.end, want.end, want.reach))) tight++;
+      return false;
     });
-    if (!best || blocked.length < best.blocked.length || (blocked.length === best.blocked.length && mine > best.mine)) best = { choice, blocked, mine };
+    if (!best || blocked.length < best.blocked.length || (blocked.length === best.blocked.length && (mine > best.mine || (mine === best.mine && tight < best.tight)))) best = { choice, blocked, mine, tight };
   }
   return best;
 }
@@ -240,9 +255,15 @@ async function folderNamed(ppro, parent, name) {
 
 // Premiere 的规矩：任何 executeTransaction / importFiles 之后，之前拿到的工程、素材箱、序列、轨道对象都可能失效
 // （报 "The script object is no longer valid"）。所以素材箱一律按名字从当前工程的根重新找，改动后不复用旧对象。
-async function resolveBin(ppro, names) {
+// home 是开始时的工程编号。中途切到别的工程就停下，不能建到、导到别人的工程里
+async function activeProject(ppro, home) {
   const project = await ppro.Project.getActiveProject();
   if (!project) throw new Error('请先打开 Premiere 工程。');
+  if (home && project.guid.toString() !== home) throw flagged('已经切到别的工程，先不导入。请切回原来的工程再试。', { away: true });
+  return project;
+}
+async function resolveBin(ppro, names, home) {
+  const project = await activeProject(ppro, home);
   let folder = await project.getRootItem();
   for (const name of names) {
     folder = await folderNamed(ppro, folder, name);
@@ -252,23 +273,24 @@ async function resolveBin(ppro, names) {
 }
 
 // 逐级确保素材箱存在，返回实际建好的那一段路径（建不了就停在上一级，最差是根目录 []）
-async function ensureBins(ppro, names) {
+async function ensureBins(ppro, names, home) {
   const made = [];
   for (const name of names) {
     // 每次都重新取对象再试。仍建不了就用上一级素材箱，绝不因为少一个子素材箱而放弃导入。
-    let ready = Boolean(await resolveBin(ppro, [...made, name]));
+    let ready = Boolean(await resolveBin(ppro, [...made, name], home));
     for (let attempt = 0; !ready && attempt < 3; attempt++) {
       if (attempt) await new Promise((resolve) => setTimeout(resolve, 120 * attempt));
-      const parent = await resolveBin(ppro, made);
+      const parent = await resolveBin(ppro, made, home);
       if (!parent) break;
       let failure;
       try {
-        const project = await ppro.Project.getActiveProject();
+        const project = await activeProject(ppro, home);
         await transact(project, (transaction) => {
           transaction.addAction(parent.createBinAction(name, true));
         }, `新建素材箱 ${name}`);
       } catch (error) { failure = error; }
-      ready = Boolean(await resolveBin(ppro, [...made, name]));   // 报错也先看一眼，免得建出两个
+      ready = Boolean(await resolveBin(ppro, [...made, name], home));   // 报错也先看一眼，免得建出两个
+      if (failure?.away) throw failure;
       if (failure && !invalidObject(failure)) break;              // 旧版 PR 没有 createBinAction
     }
     if (!ready) break;
@@ -367,24 +389,40 @@ async function putScore(ppro, expected, index, path, fittedDuration) {
 const binName = (name) => String(name).replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 80) || '未命名集';
 
 // 导入到本集素材箱，返回 [{path, item}]；已导入过的不重复导入。导入后可以从素材箱手动拖到时间线。
-async function importToEpisode(ppro, paths, episodeName, knownBins, expected) {
-  const names = knownBins || await ensureBins(ppro, [musicBin, binName(episodeName)]);
-  let bin = await resolveBin(ppro, names);
+// home：要导进哪个工程（编号）。不给就认开始这一刻的工程，途中换了工程就停。
+async function importToEpisode(ppro, paths, episodeName, knownBins, expected, home) {
+  home = home || guidOf(expected) || (await activeProject(ppro)).guid?.toString();
+  const names = knownBins || await ensureBins(ppro, [musicBin, binName(episodeName)], home);
+  let bin = await resolveBin(ppro, names, home);
   if (!bin) throw new Error('本集素材箱已变化。');
   const fresh = [];
   for (const path of new Set(paths)) if (!await findInBin(ppro, bin, mediaPath(path))) fresh.push(path);
   if (fresh.length) {
-    const project = expected ? (await matchingSequence(ppro,expected)).project : await ppro.Project.getActiveProject();
+    if (expected) await matchingSequence(ppro, expected);
+    bin = await resolveBin(ppro, names, home);
+    if (!bin) throw new Error('本集素材箱已变化。');
+    const project = await activeProject(ppro, home);
     if (!await project.importFiles(fresh, true, bin, false)) throw new Error('Premiere 拒绝导入音频。');
-    bin = await resolveBin(ppro, names); // 导入后旧素材箱对象可能失效
   }
-  const result = [];
-  for (const path of paths) result.push({ path, item: await findInBin(ppro, bin, mediaPath(path)) });
+  // 导入后旧素材箱对象可能失效，重新找；真的在这个工程的素材箱里才算成功
+  let result = [];
+  for (const ms of [0, 150, 350]) {
+    if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
+    bin = await resolveBin(ppro, names, home);
+    result = [];
+    for (const path of paths) result.push({ path, item: bin && await findInBin(ppro, bin, mediaPath(path)) });
+    if (result.every((entry) => entry.item)) break;
+  }
+  const lost = result.find((entry) => !entry.item);
+  if (lost) throw new Error(`素材没进「04 音乐」素材箱：${lost.path.split(/[\\/]/).pop()}。请检查项目面板，再试一次。`);
   return { bin: names.length ? names.join(' / ').replace(`${musicBin} / `, '') : '根目录', items: result, imported: fresh.length };
 }
 
 // 把已导入的音频从 seconds 秒放到一条空音轨（覆盖编辑，不推移其他素材）
-async function placeOnTrack(ppro, index, path, seconds = 0) {
+function placeOnTrack(ppro, index, path, seconds = 0) {
+  return withSource(path, () => putOnTrack(ppro, index, path, seconds));
+}
+async function putOnTrack(ppro, index, path, seconds) {
   const current = await readSequence(ppro);
   const { sequence } = current;
   if (!Number.isInteger(index) || index < 0 || index >= await sequence.getAudioTrackCount()) throw new Error('请选择一条存在的音轨。');
@@ -393,7 +431,7 @@ async function placeOnTrack(ppro, index, path, seconds = 0) {
   const prior = await trackItems(ppro, track);
   if (await placedClip(ppro, prior.clips, target)) return { alreadyPlaced: true };
   if (prior.occupied) throw new Error('目标音轨已有素材，请选另一条空轨，或从素材箱手动拖。');
-  const { items } = await importToEpisode(ppro, [path], current.name);
+  const { items } = await importToEpisode(ppro, [path], current.name, undefined, undefined, guidOf(current));
   const item = items[0]?.item;
   if (!item) throw new Error('音频已导入但没找到，请在「04 音乐」素材箱里手动拖。');
   const latest = await readSequence(ppro); // 导入后重新取序列和工程，旧对象可能失效
@@ -415,7 +453,9 @@ async function span(item) {
   try { return [await seconds(item,'getStartTime') ?? NaN, await seconds(item,'getEndTime') ?? NaN]; }
   catch (error) { if (invalidObject(error)) throw error; return [NaN, NaN]; }
 }
-// slot.reach = 整首歌放下去会到哪一秒。这之内、本段之后有素材时，只有确认过 PR 遵守入出点才能放整首，否则抛 useCut。
+// 返回 false：没放过，可以写；true：已经完整放好；'edited'：放过，但在 PR 里改过，要原样保留。
+// slot.reach = 整首歌放下去会到哪一秒。本段之后、这之内有任何素材或转场，都抛 useCut，改放裁好的：
+// PR 不保证覆盖编辑遵守素材入出点，万一放成整首，被盖住的素材裁尾也救不回来。
 async function checkMusicSlot(ppro, sequence, index, slot, expected) {
   if (expected) return recoverObject('检查音乐轨',async()=>{
     const current=await matchingSequence(ppro,expected);
@@ -426,72 +466,110 @@ async function checkMusicSlot(ppro, sequence, index, slot, expected) {
   const name=await trackName(track);
   if ((name ? name+'（A'+(index+1)+'）' : 'A'+(index+1))!==slot.label) throw new Error('音乐轨已变化，请刷新后重新选择。');
   const {clips,transitions}=await trackItems(ppro,track);
-  // 只检查要写入的这一段。别处的片段、手动挪过的片段、别的电脑放的片段都不动它们。
-  let found=false;
-  slot.crowded=false;
-  const behind=start=>{ if (slot.reach && start>=slot.end-.005 && start<slot.reach) slot.crowded=true; };
+  const range=stamp(slot.start)+'–'+stamp(slot.end);
+  // MP3 不知道准确长度，后面必须全空
+  const far=slot.reach || (slot.raw ? Infinity : slot.end);
+  let state=false, problem, crowded=false;
+  const look=(start,end,message)=>{
+    if (message && clashes(start,end,slot.start,slot.end)) problem??=message;
+    else if (far>slot.end && clashes(start,end,slot.end,far)) crowded=true;
+  };
   for (const clip of clips) {
     const path=await clipPath(ppro,await clip.getProjectItem());
     const [start,end]=await span(clip);
-    behind(start);
-    const known=slot.records.find(r=>path===mediaPath(r.path) && Math.abs(start-r.seconds)<.005 && Math.abs(end-r.end)<.005);
-    if (!known) {
-      // 换了电脑或重新载入后没有记录，但文件名里带着歌曲编号，仍认得出是同一版
-      if (slot.id && path.split('/').pop().includes('-'+String(slot.id).toLowerCase()+'-') && Math.abs(start-slot.start)<.05) {found=true;continue;}
-      if (!(end<=slot.start+.005 || start>=slot.end-.005))
-        throw new Error('这段时间（'+stamp(slot.start)+'–'+stamp(slot.end)+'）已有其他素材，请先移开，或选其他音乐轨。');
-      if (slot.raw && start>=slot.end-.005) throw new Error('后面已有素材，无法安全裁短 MP3。请换用 WAV 或空轨。');
+    const kept=slot.records.filter(r=>path===mediaPath(r.path));
+    const known=kept.find(r=>near(start,r.seconds,EDGE) && near(end,r.end,EDGE));
+    // 换了电脑或重新载入后没有记录，但文件名里带着歌曲编号，仍认得出是同一版
+    const mine=slot.id && (kept.some(r=>r.id===slot.id) || path.split('/').pop().includes('-'+String(slot.id).toLowerCase()+'-'));
+    if (mine && Math.min(end,slot.end)-Math.max(start,slot.start)>.05) {
+      const same=near(start,slot.start) && (known?.id===slot.id && near(known.at,slot.start,EDGE) || near(end,slot.end));
+      state=state===false && same ? true : 'edited';
       continue;
     }
-    if (known.id===slot.id && Math.abs(known.at-slot.start)<.005) {found=true;continue;}
-    if (end>slot.start+.005 && start<slot.end-.005 && Math.abs(known.at-slot.end)>.005 && Math.abs(known.until-slot.start)>.005)
-      throw new Error('这段已有配乐。请先在 PR 撤销原版，或选择其他空轨。');
-    if (slot.raw && start>=slot.end-.005) throw new Error('后面已有配乐，无法安全裁短 MP3。请换用 WAV 或空轨。');
+    // 只看要写入的这一段。别处的片段、手动挪过的片段、别的电脑放的片段都不动它们。
+    look(start,end,known ? (adjoins(known,slot.start,slot.end) ? '' : '这段已有配乐。请先在 PR 撤销原版，或选择其他空轨。')
+      : '这段时间（'+range+'）已有其他素材，请先移开，或选其他音乐轨。');
   }
-  // 这一版已经放好、又加了淡入淡出的，不用再写，也就不算冲突
-  if (!found) for (const item of transitions) {
-    const [start,end]=await span(item);
-    if (!(end<=slot.start+.005 || start>=slot.end-.005))
-      throw new Error('这段时间（'+stamp(slot.start)+'–'+stamp(slot.end)+'）里有转场，请先移开，或选其他音乐轨。');
-    behind(start);
-  }
-  if (!found && slot.crowded && !slot.trusted) throw Object.assign(new Error('后面离得太近，先放裁好的。'),{useCut:true});
-  return found;
+  // 已经放好、又加了淡入淡出的，不用再写，也就不算冲突
+  if (state) return state;
+  for (const item of transitions) look(...await span(item),'这段时间（'+range+'）里有转场，请先移开，或选其他音乐轨。');
+  if (problem) throw new Error(problem);
+  if (crowded) throw slot.raw ? new Error('后面已有素材，无法安全裁短 MP3。请换用 WAV 或空轨。') : flagged('后面离得太近，先放裁好的。',{useCut:true});
+  return false;
 }
 
+// 一条轨上全部片段和转场的位置。写入前后各记一次，确认别的素材没被碰到
+async function trackMarks(ppro, track) {
+  const {clips,transitions}=await trackItems(ppro,track);
+  const list=[];
+  for (const clip of clips) { const [start,end]=await span(clip); list.push({path:await clipPath(ppro,await clip.getProjectItem()),start,end}); }
+  for (const item of transitions) { const [start,end]=await span(item); list.push({path:'',start,end}); }
+  return list;
+}
+// before 里有几个在 after 里找不到了。allow：自己放的相邻两首，边界差一帧以内是 PR 对帧，不算
+const changedMarks=(before,after,allow=()=>false)=>before.filter(a=>{
+  const gap=allow(a) ? .05 : EDGE;
+  return !after.some(b=>b.path===a.path && !(Math.abs(b.start-a.start)>=gap) && !(Math.abs(b.end-a.end)>=gap));
+}).length;
+const damageText=n=>`同轨有 ${n} 处别的素材或转场跟着变了，已停止后面的导入。请马上在 PR 按 Ctrl+Z 撤销，再检查时间线。`;
+
+// 同一个文件一次只做一件事：正在用它的入出点时，别的写入要等
+const sourceTurns = new Map();
+function withSource(path, work) {
+  const key = mediaPath(path);
+  const turn = (sourceTurns.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
+  sourceTurns.set(key, turn);
+  turn.catch(() => {}).then(() => { if (sourceTurns.get(key) === turn) sourceTurns.delete(key); });
+  return turn;
+}
+// 没能还原入出点的素材：下次用之前先补还原，还不行就不再用它写时间线
+const stuckSources = new Map();
+
 // 素材自己的入出点：读、设、还原。每次都重新找素材，避免拿着失效的对象
-function sourcePoints(ppro, names, target, first) {
-  const time = (value) => ppro.TickTime.createWithSeconds(value);
+function sourcePoints(ppro, names, target, home) {
+  const noPoints = (message) => flagged(message, { useCut: true });
   async function source() {
-    const bin = await resolveBin(ppro, names), item = bin && await findInBin(ppro, bin, target);
+    const bin = await resolveBin(ppro, names, home), item = bin && await findInBin(ppro, bin, target);
     if (!item) throw new Error('音频已导入但没找到，请在「04 音乐」素材箱里手动拖。');
     const clip = ppro.ClipProjectItem?.cast(item);
-    if (typeof clip?.createSetInOutPointsAction !== 'function' || typeof clip.createClearInOutPointsAction !== 'function' || typeof clip.getInPoint !== 'function') throw Object.assign(new Error('这个版本的 PR 不能设素材入出点。'), { useCut: true });
+    if (['createSetInOutPointsAction', 'createClearInOutPointsAction', 'getInPoint', 'getOutPoint'].some((name) => typeof clip?.[name] !== 'function')) throw noPoints('这个版本的 PR 不能设素材入出点。');
     return { item, clip };
   }
   const points = async () => {
     const { clip } = await source(), kind = ppro.Constants.MediaType?.AUDIO;
     return [(await clip.getInPoint(kind))?.seconds, (await clip.getOutPoint(kind))?.seconds];
   };
-  const mark = async (a, b) => {
+  const same = (a, b, gap = .02) => near(a[0], b[0], gap) && near(a[1], b[1], gap);
+  const mark = async (range) => {
     const { clip } = await source();
-    const { project } = await matchingSequence(ppro, first, true);
-    return transact(project, (transaction) => transaction.addAction(a === undefined ? clip.createClearInOutPointsAction() : clip.createSetInOutPointsAction(time(a), time(b))), a === undefined ? '还原素材入出点' : '设素材入出点');
+    const project = await activeProject(ppro, home);
+    return transact(project, (transaction) => transaction.addAction(range
+      ? clip.createSetInOutPointsAction(...range.map((value) => ppro.TickTime.createWithSeconds(value))) : clip.createClearInOutPointsAction()), range ? '设素材入出点' : '还原素材入出点');
   };
+  // 还原后读回来对，对不上换一种办法再试；都不行就明说，并记下来
+  async function restore({ before, whole }) {
+    let why;
+    for (const range of whole ? [null, before] : [before, before]) {
+      try {
+        await recoverObject('还原素材入出点', () => mark(range));
+        if (same(await recoverObject('核对素材入出点', points), before)) { stuckSources.delete(target); return; }
+      } catch (error) { why = error; }
+    }
+    stuckSources.set(target, { before, whole });
+    throw flagged(`素材「${target.split('/').pop()}」的入出点没能还原${why?.away ? '（中途切到了别的工程）' : ''}，已停止后面的导入。请在项目面板双击它，清除入点和出点。`, { halt: true });
+  }
   // 设好并读回核对，返回还原用的函数
   async function use(from, to, total) {
+    if (stuckSources.has(target)) await restore(stuckSources.get(target));
     const before = await recoverObject('读素材入出点', points);
-    // 素材自己的入出点要还原，否则以后从素材箱拖整首只会出来这一段
-    const whole = !(before[0] > .05) && !(before[1] < total - .5);
-    const restore = async () => {
-      try { await recoverObject('还原素材入出点', () => whole ? mark() : mark(...before)); } catch { /* 不影响已放好的片段 */ }
-    };
+    // 原来的入出点读不准就不碰，改用切好的文件
+    if (!(before[0] >= 0 && before[1] > before[0] && before[1] <= total + .1)) throw noPoints('读不到素材原来的入出点。');
+    const kept = { before, whole: before[0] < EDGE && near(before[1], total) };
     try {
-      await recoverObject('设素材入出点', () => mark(from, to));
-      const now = await recoverObject('核对入出点', points);
-      if (!(Math.abs(now[0] - from) < .05 && Math.abs(now[1] - to) < .05)) throw Object.assign(new Error('PR 没有接受入出点。'), { useCut: true });
-    } catch (error) { await restore(); throw error; }
-    return restore;
+      await recoverObject('设素材入出点', () => mark([from, to]));
+      if (!same(await recoverObject('核对入出点', points), [from, to], .05)) throw noPoints('PR 没有接受入出点。');
+    } catch (error) { await restore(kept); throw error; }
+    return () => restore(kept);
   }
   return { source, use };
 }
@@ -506,6 +584,7 @@ async function placeSegments(ppro, index, placements, expected, slot) {
   // 每个阶段单独恢复。先核对素材箱，绝不因时间线回读失败而从准备音频重新开始。
   const progress=slot?.progress;
   const current=await recoverObject('核对序列',()=>matchingSequence(ppro,expected),progress);
+  const home=guidOf(current);
   const plan = sorted.map((item, i) => {
     const end = Math.min(item.end ?? current.duration, sorted[i + 1]?.seconds ?? current.duration, current.duration);
     if (!item.path.trim() || !Number.isFinite(end) || end <= item.seconds) throw new Error('配乐时间超出序列或重复，请重新匹配。');
@@ -544,23 +623,15 @@ async function placeSegments(ppro, index, placements, expected, slot) {
   progress?.('正在导入本集素材箱');
   const imported=await recoverObject('导入素材箱',async()=>{
     await requireSafe((await matchingSequence(ppro,current)).sequence);
-    names=await ensureBins(ppro,[musicBin,binName(current.name)]);
+    names=await ensureBins(ppro,[musicBin,binName(current.name)],home);
     return importToEpisode(ppro,sorted.map(item=>item.path),current.name,names,current);
   },progress);
   await recoverObject('复核目标轨',async()=>requireSafe((await matchingSequence(ppro,current)).sequence),progress);
 
   for (const item of plan) {
     let stage='写入 '+trackLabel;
-    // 写入前后各记一次这条轨上的其他片段，确认没被碰到
-    const others=async()=>{
-      const track=await targetTrack((await matchingSequence(ppro,current,true)).sequence);
-      const list=[];
-      for (const clip of (await trackItems(ppro,track)).clips) {
-        const [start,end]=await span(clip);
-        list.push({path:await clipPath(ppro,await clip.getProjectItem()),start,end});
-      }
-      return list;
-    };
+    const marks=async()=>trackMarks(ppro,await targetTrack((await matchingSequence(ppro,current,true)).sequence));
+    const beside=a=>Boolean(slot?.records.some(r=>mediaPath(r.path)===a.path && near(r.seconds,a.start) && adjoins(r,slot.start,slot.end)));
     const target=mediaPath(item.path);
     // 不依赖失效的 ProjectItem。重复使用同一个文件时也必须同时匹配本段起点。
     async function readPlaced() {
@@ -586,18 +657,12 @@ async function placeSegments(ppro, index, placements, expected, slot) {
       }
       throw new Error('PR 尚未确认写入，已停止自动重写。请检查目标轨后刷新。');
     }
-    let restore, honoured;
+    let submitted=false;
     try {
-      const before=slot ? await recoverObject('核对其他片段',others,progress) : [];
-      if (slot?.reach) {
-        // 整首素材只放本段长度。后面空着时设不上也没关系，放完再裁尾；后面有素材就必须设上
-        try { restore=await sourcePoints(ppro,names,target,current).use(0,item.end-item.seconds,slot.reach-item.seconds); }
-        catch (error) { if (slot.crowded) throw Object.assign(new Error(error.message),{useCut:true}); }
-      }
-      let submitted=false;
+      const before=await recoverObject('核对其他片段',marks,progress);
       await recoverObject(stage,async()=>{
         if (submitted) return; // 事务可能已提交，只能回读，不能再次覆盖。
-        const bin=await resolveBin(ppro,names);
+        const bin=await resolveBin(ppro,names,home);
         const projectItem=bin && await findInBin(ppro,bin,target);
         if (!projectItem) throw new Error('素材没进「04 音乐」素材箱');
         const latest=await matchingSequence(ppro,current);
@@ -614,7 +679,6 @@ async function placeSegments(ppro, index, placements, expected, slot) {
       stage='核对落轨及裁短';
       const placed=await recoverObject(stage,async()=>{
         const hit=await confirmPlaced();
-        if (restore) honoured??=hit.end<=item.end+.05;
         if (hit.end<=item.end+.005) return hit;
         const trimmed=await transact(hit.project,transaction=>{
           transaction.addAction(hit.clip.createSetEndAction(ppro.TickTime.createWithSeconds(item.end)));
@@ -624,19 +688,23 @@ async function placeSegments(ppro, index, placements, expected, slot) {
       },progress);
       if (!Number.isFinite(placed.end) || placed.end <= item.seconds || placed.end > item.end + 0.05)
         throw new Error('音乐已写入但结束时间异常，请检查时间线。');
-      const after=slot ? await recoverObject('复核其他片段',others,progress) : [];
-      const touched=before.filter(a=>!after.some(b=>b.path===a.path && Math.abs(b.start-a.start)<.005 && Math.abs(b.end-a.end)<.005)).length;
-      done.push({path:item.path,seconds:placed.start,end:placed.end,short:placed.end<item.end-.05,...(touched?{touched}:{}),...(honoured===undefined?{}:{honoured})});
+      const after=await recoverObject('复核其他片段',marks,progress);
+      const changed=changedMarks(before,after,beside);
+      if (changed) throw new Error(damageText(changed));
+      done.push({path:item.path,seconds:placed.start,end:placed.end,short:placed.end<item.end-.05});
     } catch (error) {
-      failed.push({path:item.path,seconds:item.seconds,message:stage+' · '+error.message,...(error.useCut?{useCut:true}:{})});
+      failed.push({path:item.path,seconds:item.seconds,message:stage+' · '+error.message,...(error.useCut && !submitted?{useCut:true}:{}),...(submitted?{written:true}:{})});
       break;
-    } finally { await restore?.(); }
+    }
   }
   return { bin: imported.bin, placed: done.length, done, failed, items: imported.items };
 }
 
 // 老版本 PR 不能从面板拖歌，用这个代替：把原曲放到播放头。只在目标时间段是空的时候写入，不覆盖任何素材。
-async function placeAtPlayhead(ppro, index, path, length, label) {
+function placeAtPlayhead(ppro, index, path, length, label) {
+  return withSource(path, () => putAtPlayhead(ppro, index, path, length, label));
+}
+async function putAtPlayhead(ppro, index, path, length, label) {
   const target = mediaPath(path);
   const span_ = Number.isFinite(length) && length > 0 ? length + .5 : Infinity; // 不知道多长就要求后面全空
   async function look(expected) {
@@ -650,7 +718,7 @@ async function placeAtPlayhead(ppro, index, path, length, label) {
   async function requireFree(items, at) {
     for (const item of [...items.clips, ...items.transitions]) {
       const [start, end] = await span(item);
-      if (!(end <= at + .005 || start >= at + span_)) throw new Error('播放头后面这段已有素材，放不下整首。请移动播放头或换一条轨。');
+      if (!(end <= at + .005 || start >= at + span_)) throw flagged('播放头后面这段已有素材，放不下整首。请移动播放头或换一条轨。', { full: true });
     }
   }
   const first = await recoverObject('检查音乐轨', () => look());
@@ -658,12 +726,15 @@ async function placeAtPlayhead(ppro, index, path, length, label) {
   const at = (await first.sequence.getPlayerPosition()).seconds;
   if (!Number.isFinite(at) || at < 0) throw new Error('没有读到播放头位置，请点一下时间线再试。');
   await requireFree(first.items, at);
-  const names = await ensureBins(ppro, [musicBin, binName(first.name)]);
+  const home = guidOf(first);
+  if (stuckSources.has(target)) throw new Error('这首素材的入出点上次没能还原，请先在项目面板双击它，清除入点和出点。');
+  const names = await ensureBins(ppro, [musicBin, binName(first.name)], home);
   await recoverObject('导入素材箱', () => importToEpisode(ppro, [path], first.name, names, first));
+  const before = await recoverObject('核对其他片段', async () => trackMarks(ppro, await (await matchingSequence(ppro, first, true)).sequence.getAudioTrack(index)));
   let submitted = false;
   await recoverObject('写入时间线', async () => {
     if (submitted) return;
-    const bin = await resolveBin(ppro, names);
+    const bin = await resolveBin(ppro, names, home);
     const item = bin && await findInBin(ppro, bin, target);
     if (!item) throw new Error('音频已导入但没找到，请在「04 音乐」素材箱里手动拖。');
     const now = await look(first);
@@ -680,18 +751,24 @@ async function placeAtPlayhead(ppro, index, path, length, label) {
     if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
     const { items } = await recoverObject('核对落轨', () => look(first));
     for (const clip of items.clips) {
-      if (Math.abs((await span(clip))[0] - at) < .05 && await clipPath(ppro, await clip.getProjectItem()) === target) return { at, bin: names.at(-1) ?? '根目录' };
+      if (Math.abs((await span(clip))[0] - at) < .05 && await clipPath(ppro, await clip.getProjectItem()) === target) {
+        const changed = changedMarks(before, await recoverObject('复核其他片段', async () => trackMarks(ppro, await (await matchingSequence(ppro, first, true)).sequence.getAudioTrack(index))));
+        if (changed) throw flagged(damageText(changed), { halt: true, written: true });
+        return { at, bin: names.at(-1) ?? '根目录' };
+      }
     }
   }
   throw new Error('PR 还没确认写入，请检查目标轨，不要重复点。');
 }
 
 // 放整首歌里的一段 [from, to]：素材仍是整首，前后都能拉长。
-// opt = { index, label, path, from, to, total, trusted, swap }。swap = { at, end, path }：换掉刚拖上去的那段切好的文件，不给就放到播放头。
-// 官方没写「覆盖编辑」是否遵守素材入出点：trusted 不为真时，后面要空得下整首才放，放完读回核对。
-// 放不了（接口没有、位置不够稳妥）抛 useCut；PR 没按入出点放抛 ignored。
-async function placeRange(ppro, { index, label, path, from, to, total, trusted, swap }) {
-  const giveUp = (message, flag) => Object.assign(new Error(message), { [flag]: true });
+// opt = { index, label, path, from, to, total, swap }。swap = { at, end, path }：换掉刚拖上去的那段切好的文件，不给就放到播放头。
+// 官方没写「覆盖编辑」是否遵守素材入出点，所以每次都要求后面空得下整首；放完读回核对，不靠以前的结果放行。
+// 还没写就放不了抛 useCut；PR 没按入出点放抛 ignored。返回的 verified 为假表示 PR 没给出素材入点，没法确认是不是这一段。
+function placeRange(ppro, options) {
+  return withSource(options.path, () => putRangeOnTrack(ppro, options));
+}
+async function putRangeOnTrack(ppro, { index, label, path, from, to, total, swap }) {
   const target = mediaPath(path), length = to - from;
   if (!(from >= 0 && length > 0 && total >= to - .05)) throw new Error('选段时间不对，请重新打 I/O 点。');
   async function look(expected) {
@@ -699,30 +776,37 @@ async function placeRange(ppro, { index, label, path, from, to, total, trusted, 
     if (!Number.isInteger(index) || index < 0 || index >= await now.sequence.getAudioTrackCount()) throw new Error('请重新选择音乐轨。');
     const track = await now.sequence.getAudioTrack(index), name = await trackName(track);
     if (label && (name ? `${name}（A${index + 1}）` : `A${index + 1}`) !== label) throw new Error('音乐轨已变化，请刷新后重新选择。');
-    return { ...now, items: await trackItems(ppro, track) };
+    return { ...now, track, items: await trackItems(ppro, track) };
   }
+  const isSwap = (path, start, end) => Boolean(swap) && path === mediaPath(swap.path) && near(start, swap.at, EDGE) && near(end, swap.end, EDGE);
   async function requireFree(items, at) {
-    let old = !swap;
-    for (const item of [...items.clips, ...items.transitions]) {
+    let old = 0, full, tight;
+    for (const item of items.clips) {
       const [start, end] = await span(item);
-      if (swap && !old && items.clips.includes(item) && Math.abs(start - swap.at) < .005 && Math.abs(end - swap.end) < .005
-        && await clipPath(ppro, await item.getProjectItem()) === mediaPath(swap.path)) { old = true; continue; }
-      if (end <= at + .005) continue;
-      if (!(start >= at + length - .005)) throw new Error('播放头后面这段已有素材，放不下选段。请移动播放头或换一条轨。');
-      if (!trusted && !(start >= at + total + .5)) throw giveUp('后面离得太近，先用切好的选段。', 'useCut');
+      if (swap && isSwap(await clipPath(ppro, await item.getProjectItem()), start, end)) { old++; continue; }
+      if (clashes(start, end, at, at + length)) full = true; else if (clashes(start, end, at, at + total + .5)) tight = true;
     }
-    if (!old) throw new Error('刚拖上去的选段已经动过，没有替换。');
+    for (const item of items.transitions) {
+      const [start, end] = await span(item);
+      if (clashes(start, end, at, at + length)) full = true; else if (clashes(start, end, at, at + total + .5)) tight = true;
+    }
+    if (swap && old !== 1) throw flagged('刚拖上去的选段已经动过，没有替换。', { moved: true });
+    if (full) throw flagged('播放头后面这段已有素材，放不下选段。请移动播放头或换一条轨。', { full: true });
+    if (tight) throw flagged('后面离得太近，先用切好的选段。', { useCut: true });
   }
-  const first = await recoverObject('检查音乐轨', () => look());
+  const first = await recoverObject('检查音乐轨', () => look()), home = guidOf(first);
+  if (swap?.id && swap.id !== first.id) throw flagged('当前序列已变化，没有替换。', { moved: true });
   if (!swap && typeof first.sequence.getPlayerPosition !== 'function') throw new Error('这个版本的 PR 读不到播放头，请从「04 音乐」素材箱拖到时间线。');
   const at = swap ? swap.at : (await first.sequence.getPlayerPosition()).seconds;
   if (!Number.isFinite(at) || at < 0) throw new Error('没有读到播放头位置，请点一下时间线再试。');
   await requireFree(first.items, at);
-  const names = await ensureBins(ppro, [musicBin, binName(first.name)]);
-  await recoverObject('导入素材箱', () => importToEpisode(ppro, [path], first.name, names, first));
-  const { source, use } = sourcePoints(ppro, names, target, first);
+  const names = await ensureBins(ppro, [musicBin, binName(first.name)], home);
+  await recoverObject('导入素材箱', () => importToEpisode(ppro, [path], first.name, names, undefined, home));
+  const { source, use } = sourcePoints(ppro, names, target, home);
+  const marks = () => recoverObject('核对其他片段', async () => trackMarks(ppro, (await look(first)).track));
+  const before = (await marks()).filter((item) => !isSwap(item.path, item.start, item.end));
   const restore = await use(from, to, total);
-  let submitted = false;
+  let submitted = false, failure, stuck;
   try {
     await recoverObject('写入时间线', async () => {
       if (submitted) return;
@@ -737,25 +821,37 @@ async function placeRange(ppro, { index, label, path, from, to, total, trusted, 
       }, '放入选段');
       if (!ok) throw new Error('Premiere 没有把音频放入目标轨，请检查音轨是否锁定。');
     });
-  } finally { await restore(); }
+  } catch (error) { failure = error; } finally {
+    try { await restore(); } catch (error) { stuck = error; }
+  }
+  if (failure) throw stuck ? flagged(`${failure.message} ${stuck.message}`, { halt: true, written: submitted }) : submitted ? flagged(failure.message, { written: true }) : failure;
+  let placed;
   for (const ms of [0, 150, 350]) {
     if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
-    const { items } = await recoverObject('核对落轨', () => look(first));
-    for (const clip of items.clips) {
-      const [start, end] = await span(clip);
-      if (Math.abs(start - at) >= .05 || await clipPath(ppro, await clip.getProjectItem()) !== target) continue;
-      const head = typeof clip.getInPoint === 'function' ? (await clip.getInPoint())?.seconds : from;
-      if (Math.abs(end - start - length) < .1 && Math.abs(head - from) < .1) return { at, end };
-      throw giveUp('PR 没有按选段放，放进去的是整首。请在 PR 里撤销，再点一次会改用切好的选段。', 'ignored');
-    }
+    placed = await recoverObject('核对落轨', async () => {
+      for (const clip of (await look(first)).items.clips) {
+        const [start, end] = await span(clip);
+        if (!near(start, at) || await clipPath(ppro, await clip.getProjectItem()) !== target) continue;
+        return { at, end, head: typeof clip.getInPoint === 'function' ? (await clip.getInPoint())?.seconds : undefined };
+      }
+    });
+    if (placed) break;
   }
-  throw new Error('PR 还没确认写入，请检查目标轨，不要重复点。');
+  if (!placed) throw flagged('PR 还没确认写入，请检查目标轨，不要重复点。' + (stuck ? ' ' + stuck.message : ''), { written: true, halt: true });
+  const changed = changedMarks(before, await marks());
+  if (changed) throw flagged(damageText(changed), { written: true, halt: true });
+  const verified = Number.isFinite(placed.head);
+  if (!near(placed.end - at, length, .1) || (verified && !near(placed.head, from, .1)))
+    throw flagged('PR 没有按选段放，放进去的是整首。请在 PR 里撤销，再点一次会改用切好的选段。' + (stuck ? ' ' + stuck.message : ''), { ignored: true, written: true, halt: Boolean(stuck) });
+  if (stuck) throw flagged('选段已放好，但' + stuck.message, { written: true, halt: true });
+  return { at, end: placed.end, verified };
 }
 
-// 找刚拖到时间线上的那个文件，没找到返回 null
-async function findOnTimeline(ppro, path) {
-  const { sequence } = await readSequence(ppro);
-  const target = mediaPath(path), file = target.split('/').pop(), stem = file.replace(/\.[^.]+$/, '');
+// 时间线上用到这个文件的全部片段：{ id, clips: [{ index, label, at, end, from, altered }] }。id 是序列编号
+async function clipsOnTimeline(ppro, path) {
+  const { sequence, id } = await readSequence(ppro);
+  const target = mediaPath(path), file = target.split('/').pop(), stem = file.replace(/\.[^.]+$/, ''), clips = [];
+  const ask = async (clip, name) => { try { return typeof clip[name] === 'function' ? await clip[name]() : undefined; } catch { return undefined; } };
   for (let index = 0; index < await sequence.getAudioTrackCount(); index++) {
     const track = await sequence.getAudioTrack(index);
     for (const clip of await track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false)) {
@@ -763,11 +859,14 @@ async function findOnTimeline(ppro, path) {
       const item = await clip.getProjectItem();
       if (item?.name && ![file, stem].includes(String(item.name).toLowerCase().split(/[\\/]/).pop())) continue;
       if (await clipPath(ppro, item) !== target) continue;
-      const [at, end] = await span(clip), name = await trackName(track);
-      if (Number.isFinite(at) && Number.isFinite(end)) return { index, at, end, path, label: name ? `${name}（A${index + 1}）` : `A${index + 1}` };
+      const [at, end] = await span(clip), name = await trackName(track), speed = await ask(clip, 'getSpeed');
+      if (!Number.isFinite(at) || !Number.isFinite(end)) throw new Error('读不到片段的时间。');
+      clips.push({ index, at, end, path, id, from: (await ask(clip, 'getInPoint'))?.seconds,
+        altered: (typeof speed === 'number' && !near(Math.abs(speed), 1, .001) && !near(Math.abs(speed), 100, .1)) || await ask(clip, 'isDisabled') === true || await ask(clip, 'isSpeedReversed') === true,
+        label: name ? `${name}（A${index + 1}）` : `A${index + 1}` });
     }
   }
-  return null;
+  return { id, clips };
 }
 
 // 音效、对白等轨道不看；其余轨道里挑音乐
@@ -822,4 +921,4 @@ async function timelineMusic(ppro) {
   return [...found.values()];
 }
 
-module.exports = { checkMusicSlot, readCut, timelineMark, timelineMusic, readSequence, tracks, pickMusicTrack, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, placeRange, findOnTimeline, binName };
+module.exports = { checkMusicSlot, readCut, timelineMark, timelineMusic, readSequence, tracks, pickMusicTrack, putScore, exportPreview, playScore, importToEpisode, placeOnTrack, placeSegments, placeAtPlayhead, placeRange, clipsOnTimeline, binName };

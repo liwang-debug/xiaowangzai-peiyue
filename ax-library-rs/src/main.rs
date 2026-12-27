@@ -18,6 +18,7 @@ mod prompts;
 mod store;
 mod suno;
 mod update;
+mod wav;
 
 use std::sync::atomic::AtomicI64;
 use std::sync::Arc;

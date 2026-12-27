@@ -1,6 +1,6 @@
-# 当前状态：1.5.74 / 后台 2.6.21（选段和候选落轨都用整首素材，前后可拉长，待实机验证；修导入选轨遇转场、UPM 下载漏导；UPM 检索词按声音导演 skill、可复制；换新配乐 skill；含本机 Claude 登录、波形歌曲库、打开后台、失联修复）已出包在 dist，未发布；S 盘是 1.5.59 / 2.6.17
+# 当前状态：1.5.75 / 后台 2.6.22（时间线安全、拖拽替换、素材入出点还原、UPM 下载、工程切换、超时、大文件交后台处理）已出包在 dist，未发布、未推送、未在真实 PR 验证；S 盘是 1.5.59 / 2.6.17
 
-先读 Claude交接-小旺仔配乐-1.5.74.md，改界面先读 DESIGN.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。下一步：在那台卡顿的电脑上实测 1.5.59 是否变流畅；S 盘「源码」文件夹里还是 1.5.58。
+先读 Claude交接-小旺仔配乐-1.5.75.md，改界面先读 DESIGN.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。下一步：在真实 PR 的副本工程里试 1.5.75 的落轨、选段拖拽和 UPM 导入；S 盘「源码」文件夹里还是 1.5.58。
 
 # AX Suno 配乐 · 1.5.47 / 后台 2.6.10 · 2026-12-22
 

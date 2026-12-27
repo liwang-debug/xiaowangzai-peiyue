@@ -11,11 +11,11 @@ function fixture(){
   const deps={episode,byId,textOf:id=>byId(id).value,chosen:()=>undefined,season:null,
     cueMarks:{},pieces:[{start:0,end:65,prompt:'draft'}],srtText:'',autoSrt:false,trackManual:false,
     job:{sequence:'P/A',clips:[{id:'take2'}],picks:{1:'take2'}},fitJob:()=>{},
-    showScript:v=>byId('synopsis').value=v,
+    setOptions(){},showScript:v=>byId('synopsis').value=v,
     localStorage:{setItem:(k,v)=>local.set(k,v),getItem:k=>local.get(k)},
     fs:{getDataFolder:async()=>({createFile:async k=>({write:v=>disk.set(k,v)}),getEntry:async k=>({read:()=>disk.get(k)})})},
     storage:{formats:{utf8:'utf8'}}};
-  const start=()=>run(part('let draftReady =',"on('save-progress'")+';draftReady=true;return {persistDraft,readDraft,applyDraft,snapshot};',deps);
+  const start=()=>run(part('const wholeJob =','// 整套方案合不合格')+';'+part('let draftReady =',"on('save-progress'")+';draftReady=true;return {persistDraft,readDraft,applyDraft,snapshot};',deps);
   return {byId,episode,local,disk,deps,start};
 }
 test('手动保存后重开从文件恢复分段、选择和未生成的文字',async()=>{
