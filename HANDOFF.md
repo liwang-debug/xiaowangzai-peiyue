@@ -1,6 +1,6 @@
-# 当前状态：1.5.78 / 后台 2.6.25（Windows 功能同 1.5.77，加了 Mac 版代码）已在本机 dist 出包；S 盘只留 1.5.76 / 2.6.23 和教程 PDF（更早的安装包 2026-12-28 经用户确认删除，本机 dist 有备份）；GitHub 已推到 462e4b9；Mac 两个安装包已在 GitHub 编译通过（运行号 52227091527），还没在真实 Mac + PR 上试
+# 当前状态：1.5.79 / 后台 2.6.26（AI 模型加了豆包和 GLM）已在本机 dist 出包，未发 S 盘、未推 GitHub；S 盘只留 1.5.76 / 2.6.23 和教程 PDF（更早的安装包 2026-12-28 经用户确认删除，本机 dist 有备份）；GitHub 已推到 462e4b9；Mac 1.5.78 两个安装包已在 GitHub 编译通过（运行号 52227091527），还没在真实 Mac + PR 上试
 
-先读 Claude交接-小旺仔配乐-1.5.78.md，改界面先读 DESIGN.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。Mac 1.5.78 两个 dmg（测试版）已在本机 dist 和 S 盘。下一步：在一台真实 Mac 上试；用两台真实电脑核对设备监控；在真实 PR 的副本工程里试 1.5.75 的落轨、选段拖拽和 UPM 导入；S 盘「源码」文件夹里还是 1.5.58。
+先读 Claude交接-小旺仔配乐-1.5.79.md，改界面先读 DESIGN.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。Mac 1.5.78 两个 dmg（测试版）已在本机 dist 和 S 盘。下一步：在一台真实 Mac 上试；用两台真实电脑核对设备监控；在真实 PR 的副本工程里试 1.5.75 的落轨、选段拖拽和 UPM 导入；S 盘「源码」文件夹里还是 1.5.58。
 
 # AX Suno 配乐 · 1.5.47 / 后台 2.6.10 · 2026-12-22
 

@@ -1,6 +1,16 @@
-# 小旺仔配乐 1.5.78 / 后台 2.6.25 交接
+# 小旺仔配乐 1.5.79 / 后台 2.6.26 交接
 
 2026-12-28。源码唯一基线：根目录 ax157/AX Suno 1.5.7（面板）和 ax-library-rs（后台）。library/rust-src 是后台源码副本，发版时自动核对一致。build-local 只剩历史，不再当源码用。
+
+## 1.5.79 改动（豆包和 GLM，后台 2.6.26；面板只升配套版本号）
+- `doubao-api`：火山方舟 `https://ark.cn-beijing.volces.com/api/v3/chat/completions`，默认 `doubao-seed-2-2-turbo-261215`，关掉思考，不传温度（官方文档没写）。环境变量 `ARK_API_KEY` 会认。没开通模型时返回 404 `ModelNotOpen`，有单独提示。
+- `doubao`：官方命令行 `@bytedance/doubao-cli`，原生程序在 `%LOCALAPPDATA%\\doubao_cli\\app\\current\\doubao.exe`（Mac 是 `~/Library/Application Support/doubao_cli/app/current/doubao`）。查登录 `auth status`，提问 `-p`，`--permission-mode ask_always --output-format stream-json`。参数和输出格式来自第三方对 2.41.1 的记录，官方帮助页没读到。
+- 只能从参数收问题，Windows 上超过约 3 万字符会直接提示太长。它没有关掉工具的参数，会话记录也关不掉。
+- 豆包桌面版没有对外接口，登录不共用。`doubao_app` 只用来给对提示。
+- 第三方资料说命令行只对团队版、企业版开放，没有官方确认。
+- `glm`：智谱 `open.bigmodel.cn/api/paas/v4`，401 再试国际站 `api.z.ai`，默认 `glm-5.3-flash`。5.3 起关不掉思考（传 disabled 会报错），所以等 180 秒；5.2 及更早不认 `response_format`，不传。官方规定 Coding Plan 额度只能用在指定工具，没接。环境变量认 `ZHIPUAI_API_KEY`（官方文档没写这个名字）。
+- Drama CLI（studio.dramaly.com/cli，npm `drama-cli`）只有生图、生视频和剧本评估，不能自由提问，没接。
+- 验证：假的豆包命令行走通全流程（build-local/dev-1550/ai79.py）；假 Key 连到火山方舟和智谱并返回 401。**未执行：真的豆包命令行、真 Key 出结果、Mac 编译。**
 
 ## 1.5.78 改动（Mac 版，后台 2.6.25；Windows 功能不变）
 - 后台：`src/mac.rs` 是 Windows 专用部分的 Mac 对应实现，其余文件用 `cfg(windows)` / `cfg(not(windows))` 分开。网页播放器和主窗口在 Mac 上共用主线程。Suno 授权存钥匙串。

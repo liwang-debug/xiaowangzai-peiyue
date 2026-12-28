@@ -12,7 +12,7 @@ pub fn run(exe: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(exe).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
-fn home() -> PathBuf { PathBuf::from(std::env::var_os("HOME").unwrap_or_default()) }
+pub fn home() -> PathBuf { PathBuf::from(std::env::var_os("HOME").unwrap_or_default()) }
 
 // ---------- 进程 ----------
 /// 从 pid 往下的整棵进程树。table 每行是「进程 父进程」
