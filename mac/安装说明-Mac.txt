@@ -1,4 +1,4 @@
-小旺仔配乐 {VERSION} · Mac 测试版（{CHIP}，配套后台 {BACKEND}）
+DramaBox 配乐 {VERSION} · Mac 测试版（{CHIP}，配套后台 {BACKEND}）
 
 需要
 - macOS 12 或更新，Premiere Pro 25.6 或更新，Adobe Creative Cloud 桌面应用

@@ -1,6 +1,10 @@
-# 小旺仔配乐 1.5.79 / 后台 2.6.26 交接
+# DramaBox 配乐 1.5.80 / 后台 2.6.27 交接（原名小旺仔配乐、AX Suno）
 
 2026-12-28。源码唯一基线：根目录 ax157/AX Suno 1.5.7（面板）和 ax-library-rs（后台）。library/rust-src 是后台源码副本，发版时自动核对一致。build-local 只剩历史，不再当源码用。
+
+## 1.5.80 改动（改名和换头像，2026-12-28 用户确认）
+- 面板标题、后台侧栏、Mac 说明和 dmg 名改成「DramaBox 配乐」（`dramabox-peiyue-…dmg`）。头像换成「开盒有戏」，源文件在 `D:\李旺\DramaBox头像\定稿-开盒有戏`。后台页面里的头像也是 Mac 应用图标的来源。
+- 故意没改：manifest 的名字和 id（改了要重装外壳）、包文件名前缀 `AX-Suno-Premiere-`/`AX曲库后台-`（更新靠它识别）、S 盘文件夹 `小旺仔配乐`（更新源和设备监控都用它）、GitHub 仓库名。
 
 ## 1.5.79 改动（豆包和 GLM，后台 2.6.26；面板只升配套版本号）
 - `doubao-api`：火山方舟 `https://ark.cn-beijing.volces.com/api/v3/chat/completions`，默认 `doubao-seed-2-2-turbo-261215`，关掉思考，不传温度（官方文档没写）。环境变量 `ARK_API_KEY` 会认。没开通模型时返回 404 `ModelNotOpen`，有单独提示。

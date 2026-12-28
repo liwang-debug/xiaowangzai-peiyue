@@ -1,6 +1,6 @@
 # 组装 Mac 安装包，只在 Mac 上跑（先 make_runtime.py，再 cargo build）：
 #   python3 mac/package.py arm64|x64 <编译好的 ax-library>
-# 出 mac/out/小旺仔配乐-<版本>-Mac-<芯片>.dmg：曲库后台 App + 面板 ccx + 安装说明
+# 出 mac/out/dramabox-peiyue-<版本>-Mac-<芯片>.dmg：曲库后台 App + 面板 ccx + 安装说明
 import base64
 import plistlib
 import re
@@ -88,8 +88,8 @@ def main():
     (disk / "应用程序").symlink_to("/Applications")
     out = HERE / "out"
     out.mkdir(exist_ok=True)
-    dmg = out / f"xiaowangzai-peiyue-{version}-Mac-{arch}.dmg"
-    sh("hdiutil", "create", "-ov", "-volname", f"小旺仔配乐 {version}", "-srcfolder", disk, "-format", "UDZO", dmg)
+    dmg = out / f"dramabox-peiyue-{version}-Mac-{arch}.dmg"
+    sh("hdiutil", "create", "-ov", "-volname", f"DramaBox 配乐 {version}", "-srcfolder", disk, "-format", "UDZO", dmg)
     print(f"[OK] {dmg.name}  {dmg.stat().st_size >> 20} MB")
 
 

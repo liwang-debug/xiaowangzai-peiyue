@@ -1,4 +1,4 @@
-/* 小旺仔配乐界面：和「小旺仔导出」同一套颜色、卡片和按钮。规则见项目根目录 DESIGN.md。
+/* DramaBox 配乐界面：和「小旺仔导出」同一套颜色、卡片和按钮。规则见项目根目录 DESIGN.md。
    PR 自带的 button 不接受底色和字体，所以按钮都是自绘的 div.btn；输入框写成 #axPanel 开头，压过自带样式。
    按钮不用 <button>，见「按钮」一节。带圆角的块不用渐变、图片不靠 border-radius 裁：PR 都会露出直角。不用 flex gap、伪元素、CSS 变量、inset 简写和 sticky（PR 25.6 的 UXP 不支持）；间距用 margin。 */
 * { box-sizing: border-box; }
