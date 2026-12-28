@@ -56,6 +56,7 @@ mod tests {
         assert_eq!((got["found"].as_bool(), got["episode"].as_str(), got["lines"].as_array().unwrap().len()), (Some(true), Some("39"), 1));
         assert_eq!((got["captions"][0]["who"].as_str(), got["extra"][0]["text"].as_str(), got["cuts"]["a.mp4"][0].as_f64()), (Some("WAYNE"), Some("fine"), Some(1.5)));
         assert_eq!(pick(&data, "other")["found"], json!(false));
-        assert!(read(r"C:\x\a.txt", "s").is_err() && read(r"C:\没有这个\a.prproj", "s").ok().unwrap()["found"] == json!(false));
+        let disk = if cfg!(windows) { r"C:\" } else { "/" };
+        assert!(read(&format!("{disk}x/a.txt"), "s").is_err() && read(&format!("{disk}没有这个/a.prproj"), "s").ok().unwrap()["found"] == json!(false));
     }
 }
