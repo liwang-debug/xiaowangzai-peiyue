@@ -1,6 +1,6 @@
 [package]
 name = "ax-library"
-version = "2.6.23"
+version = "2.6.24"
 edition = "2021"
 description = "AX Suno 配乐 本地音乐库后台（Rust 版）"
 

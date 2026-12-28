@@ -1,6 +1,14 @@
-# 小旺仔配乐 1.5.76 / 后台 2.6.23 交接
+# 小旺仔配乐 1.5.77 / 后台 2.6.24 交接
 
 2026-12-28。源码唯一基线：根目录 ax157/AX Suno 1.5.7（面板）和 ax-library-rs（后台）。library/rust-src 是后台源码副本，发版时自动核对一致。build-local 只剩历史，不再当源码用。
+
+## 1.5.77 改动（AI 模型，后台 2.6.24；面板只升配套版本号）
+- 新增平台 `kimi`（本机 Kimi Code 登录）和 `kimi-api`（Moonshot Key）。`llm.rs`：`kimi_exe`、`ask_kimi`、`APIS`、`key_of`、`save_choice`、`request`。
+- Kimi Code 没有查登录的命令，只有点「重新检测」才真的问一句；`-p --stdin --output-format stream-json`，用 `tools: []` 的 agent 文件关掉工具。它会在自己的目录留会话记录，关不掉。
+- Kimi 桌面版没有公开命令行；DeepSeek Harness 0.3.0-rc.4 的 headless 停用了账号登录，只认 API Key，而且是开发者预览版，所以没接。
+- `deepseek-chat` / `deepseek-reasoner` 官方 2026-07-24 停用，换成 `deepseek-flash`（关 / 开思考）。
+- Key 按平台存在 `apiKeys`；旧的 `apiKey` 保留，`apiKeyOf` 记它属于谁。环境变量 `DEEPSEEK_API_KEY`、`MOONSHOT_API_KEY` 会认。KIMI 先试国内站，401 再试国际站。
+- 验证：假的 Kimi 命令行走通全流程；用假 Key 确认三个地址能连上并返回 401。真的 Kimi 登录、真 Key 出结果都未执行。
 
 ## 1.5.76 改动（设备监控，后台 2.6.23；面板只升配套版本号）
 按用户给的「二、核心使用场景」「四、设备唯一身份识别」做，文档其余章节还没收到。

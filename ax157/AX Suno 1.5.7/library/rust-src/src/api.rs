@@ -152,12 +152,10 @@ impl App {
             "/export" => Ok(json!({"ok": true, "root": self.store.root()?, "tracks": self.store.all_tracks()?})),
             "/config" => {
                 let cfg = self.store.load_config();
-                let key = cfg.get("apiKey").and_then(Value::as_str).unwrap_or("");
-                let tail: String = key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
                 Ok(json!({"ok": true, "root": cfg.get("root").and_then(Value::as_str).unwrap_or(""),
                           "apiProvider": cfg.get("apiProvider").and_then(Value::as_str).unwrap_or("deepseek"),
                           "apiModel": cfg.get("apiModel").and_then(Value::as_str).unwrap_or(""),
-                          "hasKey": !key.is_empty(), "apiKeyTail": tail, "dataDir": self.store.data_path()}))
+                          "keys": crate::llm::keys_view(&cfg), "dataDir": self.store.data_path()}))
             }
             "/bridge" => Ok(self.bridge.status()),
             "/suno" => Ok(self.suno.status()),
@@ -212,7 +210,7 @@ impl App {
                 crate::llm::submit(self.store.clone(), messages.clone(), body["temperature"].as_f64().unwrap_or(0.3))
             }
             "/llm/result" => crate::llm::result(body["id"].as_str().unwrap_or("")),
-            "/llm/login" => crate::llm::sign_in_claude(),
+            "/llm/login" => crate::llm::sign_in(body["provider"].as_str().unwrap_or("claude")),
             "/llm/check" => Ok(self.store.llm_status(true)),
             "/script" => crate::script::read(body["path"].as_str().unwrap_or("")),
             "/speech" => crate::speech::read(body["project"].as_str().unwrap_or(""), body["sequence"].as_str().unwrap_or("")),
@@ -251,14 +249,8 @@ impl App {
             }
             "/config" => {
                 let mut cfg = self.store.load_config();
-                for key in ["root", "apiProvider", "apiModel"] {
-                    if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
-                        cfg.insert(key.into(), json!(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
-                    }
-                }
-                if let Some(k) = body["apiKey"].as_str().map(str::trim).filter(|k| !k.is_empty()) {
-                    cfg.insert("apiKey".into(), json!(k));
-                }
+                if let Some(v) = body["root"].as_str() { cfg.insert("root".into(), json!(v)); }
+                crate::llm::save_choice(&mut cfg, body);
                 self.store.save_config(&cfg);
                 Ok(json!({"ok": true}))
             }

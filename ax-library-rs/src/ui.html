@@ -352,8 +352,8 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
           <div class="field"><label>音乐文件夹</label>
             <div class="inrow"><input class="in" id="cfg-root" placeholder="例如 D:\配乐素材"><button class="btn" id="btn-pick2">浏览…</button></div></div>
           <div class="inrow">
-            <div class="field" style="flex:1"><label>AI 模型（剧情分析、补标签）</label><select class="in" id="cfg-provider"><option value="codex">GPT · 用本机已登录的账号（免 Key）</option><option value="claude">Claude · 用本机已登录的账号（免 Key）</option><option value="deepseek">DeepSeek</option><option value="openai">GPT · 用 OpenAI API Key</option></select></div>
-            <div class="field" style="flex:1"><label>模型（留空用默认）</label><input class="in" id="cfg-model" placeholder="deepseek-chat"></div>
+            <div class="field" style="flex:1"><label>AI 模型（剧情分析、补标签）</label><select class="in" id="cfg-provider"><option value="codex">GPT · 用本机已登录的账号（免 Key）</option><option value="claude">Claude · 用本机已登录的账号（免 Key）</option><option value="kimi">KIMI · 用本机已登录的 Kimi Code（免 Key）</option><option value="deepseek">DeepSeek · 用 API Key</option><option value="kimi-api">KIMI · 用 API Key</option><option value="openai">GPT · 用 OpenAI API Key</option></select></div>
+            <div class="field" style="flex:1"><label>模型（留空用默认）</label><input class="in" id="cfg-model" placeholder="deepseek-flash"></div>
           </div>
           <div class="inrow" style="margin-bottom:12px"><span class="dot" id="llm-dot"></span><span class="sub" id="llm-info" style="flex:1">正在检查…</span><button class="btn pri" id="btn-llm-login" style="display:none">登录 Claude</button><button class="btn" id="btn-llm-check">重新检测</button></div>
           <div class="field" id="cfg-key-field"><label>API Key <span id="cfg-keytail" class="sub"></span></label><input class="in" id="cfg-key" type="password" placeholder="留空不改" autocomplete="off"></div>
@@ -553,9 +553,10 @@ async function loadTracks() {
 async function reloadAll() { stats = await api('/stats'); renderStats(); await loadTracks(); }
 async function loadConfig() {
   const c = await api('/config');
-  $('cfg-root').value = c.root || ''; $('cfg-provider').value = c.hasKey || c.apiProvider === 'claude' ? c.apiProvider : 'codex'; $('cfg-model').value = c.apiModel || '';
+  $('cfg-root').value = c.root || ''; llmKeys = c.keys || {};
+  // DeepSeek 和 GPT 没填 Key 时，后台实际用的是本机登录
+  $('cfg-provider').value = ['claude', 'kimi', 'kimi-api', 'codex'].includes(c.apiProvider) || llmKeys[c.apiProvider]?.has ? c.apiProvider : 'codex'; $('cfg-model').value = c.apiModel || '';
   showProvider();
-  $('cfg-keytail').textContent = c.hasKey ? `（已保存，尾号 ${c.apiKeyTail}）` : '（未填写）';
   $('cfg-data').textContent = '数据保存在 ' + (c.dataDir || '');
   return c;
 }
@@ -882,12 +883,16 @@ $('btn-llm').onclick = () => busy($('btn-llm'), 'AI 打标中…', async () => {
   if (!llm.ready) { showView('settings'); toast(llm.message, { err: true }); return; }
   const r = await api('/tag', {}); toast(r.tagged ? `AI 补了 ${r.tagged} 首的标签` : '没有需要 AI 补标签的曲目'); await reloadAll();
 });
-let claudeReady = false;
+let claudeReady = false, llmKeys = {};
+const LOCAL_AI = { claude: 'Claude', kimi: 'KIMI' };
 function showProvider() {
   const name = $('cfg-provider').value;
-  $('cfg-model').placeholder = { codex: '默认模型', claude: 'sonnet', openai: 'gpt-4.1-mini', deepseek: 'deepseek-chat' }[name];
-  $('cfg-key-field').style.display = name === 'codex' || name === 'claude' ? 'none' : 'block';
-  $('btn-llm-login').style.display = name === 'claude' && !claudeReady ? '' : 'none';
+  $('cfg-model').placeholder = { codex: '默认模型', claude: 'sonnet', openai: 'gpt-4.1-mini', deepseek: 'deepseek-flash', kimi: '默认模型', 'kimi-api': 'kimi-k3.1-pro' }[name];
+  const key = llmKeys[name];
+  $('cfg-keytail').textContent = !key?.has ? '（未填写）' : key.env ? '（已从电脑的环境变量认出，不用填）' : `（已保存，尾号 ${key.tail}）`;
+  $('cfg-key-field').style.display = name === 'codex' || LOCAL_AI[name] ? 'none' : 'block';
+  $('btn-llm-login').style.display = name === 'kimi' || (name === 'claude' && !claudeReady) ? '' : 'none';
+  if (LOCAL_AI[name]) $('btn-llm-login').textContent = '登录 ' + LOCAL_AI[name];
 }
 async function loadLlm(fresh) {
   const s = await (fresh ? api('/llm/check', {}) : api('/llm'));
@@ -898,19 +903,26 @@ async function loadLlm(fresh) {
   return s;
 }
 // 换平台时清掉上一个平台的模型名
-$('cfg-provider').onchange = () => { $('cfg-model').value = ''; showProvider(); };
-// 登录在 Claude 自己的窗口和浏览器里完成，这里只等结果
+$('cfg-provider').onchange = () => { $('cfg-model').value = ''; $('cfg-key').value = ''; showProvider(); };
+// 登录在各家自己的窗口和浏览器里完成，这里只等结果
 $('btn-llm-login').onclick = () => busy($('btn-llm-login'), '等待登录…', async () => {
-  await api('/config', { apiProvider: 'claude', apiModel: $('cfg-model').value.trim() });
-  await api('/llm/login', {});
-  toast('已打开 Claude 登录窗口，请在浏览器里登录。');
+  const provider = $('cfg-provider').value, name = LOCAL_AI[provider];
+  await api('/config', { apiProvider: provider, apiModel: $('cfg-model').value.trim() });
+  await api('/llm/login', { provider });
+  toast(`已打开 ${name} 登录窗口，请按提示在浏览器里登录。`);
+  // KIMI 查登录要真的问一句，不反复问，登录好后由用户点「重新检测」
+  if (provider === 'kimi') return;
   for (let i = 0; i < 60 && $('cfg-provider').value === 'claude'; i++) {
     await new Promise((r) => setTimeout(r, 4000));
     if ((await loadLlm(true)).ready) { toast('Claude 已登录'); return; }
   }
   toast('还没有检测到登录。登录好后点「重新检测」。', { err: true });
 });
-$('btn-llm-check').onclick = () => busy($('btn-llm-check'), '检测中…', () => loadLlm(true));
+$('btn-llm-check').onclick = () => busy($('btn-llm-check'), '检测中…', async () => {
+  // 先按现在选的平台存一次，不然检测的还是上次保存的
+  await api('/config', { apiProvider: $('cfg-provider').value, apiModel: $('cfg-model').value.trim(), apiKey: $('cfg-key').value.trim() });
+  $('cfg-key').value = ''; await loadConfig(); await loadLlm(true);
+});
 $('btn-save').onclick = () => busy($('btn-save'), '保存中…', async () => {
   await api('/config', { root: $('cfg-root').value.trim(), apiProvider: $('cfg-provider').value, apiModel: $('cfg-model').value.trim(), apiKey: $('cfg-key').value.trim() });
   $('cfg-key').value = ''; await loadConfig(); const llm = await loadLlm(true); toast(llm.ready ? '设置已保存' : llm.message, { err: !llm.ready });
