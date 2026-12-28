@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod api;
 mod clip;
+mod device;
 mod fleet;
 mod bridge;
 mod llm;
@@ -63,6 +64,7 @@ pub fn quit_soon(app: Arc<api::App>) {
 /// 收尾后立刻结束进程，不等任何网页组件。内置桥接跟着进程一起退
 fn leave(app: &api::App) -> ! {
     online::stop();
+    fleet::leaving();
     // 正在写曲库的等它写完，最多两秒
     let until = Instant::now() + Duration::from_secs(2);
     let _guard = loop {

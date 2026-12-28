@@ -318,7 +318,7 @@ impl Bridge {
         let message = if state == "error" && inner.message.is_empty() { "桥接没有响应，点「重启」试试。".to_string() } else { inner.message.clone() };
         let h = health.unwrap_or(json!({}));
         // 只挑界面要用的字段，登录信息（打码的也算）不往外给
-        json!({"ok": true, "state": state, "mode": mode, "port": self.port, "auto": auto, "message": message,
+        json!({"ok": true, "state": state, "mode": mode, "port": self.port, "auto": auto, "message": message, "version": h["version"],
                "ffmpeg": h["ffmpeg"], "chrome": h["chrome"], "loggedIn": h["cookieConfigured"], "loginLeft": h["loginLeft"],
                "renewable": h["renewable"], "legacyAutostart": h["autostart"]})
     }

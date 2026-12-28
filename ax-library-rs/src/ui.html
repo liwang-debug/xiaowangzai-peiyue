@@ -116,6 +116,17 @@ select.sort{margin-left:auto;height:28px;border-radius:8px;border:1px solid var(
 .src{font-size:10.5px;padding:1px 6px;border-radius:6px;text-align:center}
 .src.rule{color:var(--tx2);background:var(--panel2)}.src.llm{color:var(--go);background:var(--go-soft)}.src.custom{color:#8ff0c4;background:#14302a}
 .energy{height:5px;border-radius:5px;background:var(--line);overflow:hidden}.energy i{display:block;height:100%;border-radius:5px;background:linear-gradient(90deg,#5ac8fa,var(--brand),#ff7a90)}
+/* 设备监控 */
+.fl-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:10px;margin:14px 0}
+.fl-tiles .tile{text-align:left}.fl-tiles .tile:hover{border-color:var(--line3)}
+.fl-row{padding:12px 15px;margin-bottom:8px}
+.fl-head{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1.2fr) 150px;gap:12px;align-items:center;cursor:pointer}
+.fl-name b{margin-right:6px;overflow-wrap:anywhere}.fl-state{text-align:right}
+.fl-more{border-top:1px solid var(--line2);margin-top:12px;padding-top:12px;user-select:text}
+.fl-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px 14px;margin-bottom:12px}
+.fl-grid div{overflow-wrap:anywhere}.fl-grid span,.fl-form label{display:block;font-size:12px;color:var(--tx3)}
+.fl-log{margin:6px 0 12px}.fl-log div{padding:3px 0}.fl-log span{color:var(--tx3);margin-right:12px;font-size:12px}
+.fl-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:8px}.fl-form .in{margin-top:4px;color:var(--tx)}
 .empty{color:var(--tx3);text-align:center;padding:30px 0}
 .more{margin:10px auto 0;display:block}
 /* 弹出标签选择 */
@@ -316,17 +327,23 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
 
       <div class="view" id="view-fleet">
 <h1>设备管理与故障监控</h1>
+<div id="fleet-admin" hidden>
+<p class="sub" id="fleet-read"></p>
+<div class="fl-tiles" id="fleet-tiles"></div>
+<div class="tools" id="fleet-tools">
+<label class="search" style="max-width:280px"><input id="fleet-find" placeholder="搜名称、人员、部门、编号" autocomplete="off"></label>
+<select class="sort" id="fleet-group" style="margin-left:0"><option value="">全部部门和分组</option></select>
+<span id="fleet-chips" class="tools" style="margin:0"></span>
+</div>
+<div id="fleet-count" class="sub" style="margin-bottom:10px"></div>
+<div id="fleet-list"></div>
+<p class="sub">超过 2 分钟没有上报算失联，关机、断网或程序意外结束都会这样；正常退出后台的显示「已退出」。故障按最近 24 小时判断，每台保留最近 12 条记录。</p>
+</div>
 <div class="card" id="fleet-card" style="margin-top:14px">
 <div class="cardhead"><b id="fleet-id" style="user-select:text">正在读取本机编号…</b><label><input type="checkbox" disabled id="fleet-enable"> 自动上报</label></div>
-<label style="display:flex;gap:8px;align-items:center;margin:8px 0">这台电脑的备注名 <input id="fleet-name" type="text" maxlength="20" placeholder="例如：剪辑一号" style="flex:1;max-width:240px;background:var(--inset);color:var(--tx);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit"><button id="fleet-save" class="btn">保存</button></label>
-<div id="fleet-msg" role="status"></div>
-<p class="sub">后台运行时约每 30 秒向团队 S 盘写入随机编号、你填的备注名、版本、运行状态和最近故障分类。关闭后停止后续上报，已有记录保留。不会发送账号、音频或工程内容。</p>
-</div>
-<div id="fleet-admin" hidden>
-<div class="cardhead"><b id="fleet-count"></b><label><input id="fleet-filter" type="checkbox"> 只看异常和失联</label></div>
-<div class="sub" id="fleet-read"></div>
-<p class="sub">超过 2 分钟没有上报即标为失联，关机、退出后台或网络中断都可能导致失联。故障按最近 24 小时显示。</p>
-<div id="fleet-list"></div>
+<div class="fl-form" id="fleet-own"></div>
+<div class="inrow" style="margin-top:10px"><span id="fleet-msg" role="status" class="sub" style="flex:1"></span><button id="fleet-rebind" class="btn ghost">重新生成编号</button><button id="fleet-save" class="btn">保存资料</button></div>
+<p class="sub" style="margin-bottom:0">后台运行时约每 30 秒向团队 S 盘写入：随机设备编号、计算机名称、系统版本、上面填的资料、软件版本、运行状态、登录是否有效、最近的故障分类，以及一个还原不了的指纹（只用来发现克隆的电脑）。不会发送账号、密码、音频、工程内容和硬件序列号。关闭后停止上报，已有记录保留。</p>
 </div>
 </div>
       <div class="view" id="view-settings">
@@ -562,65 +579,127 @@ async function poll() {
 
 // ---------- 导航 ----------
 // 设备状态仅使用后台过滤后的版本、编号及故障码。
-function fleetRow(r,now,newest){
- const faults=[],notes=[],lost=now-r.at>120;
- const time=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false});
- if(!r.bridge) faults.push('桥接未运行或无响应');
- else{
-  if(!r.ffmpeg)faults.push('未检测到 FFmpeg');
-  if(!r.chrome)faults.push('未检测到浏览器');
-  if(r.expired)faults.push('下载登录已到期');
- }
- const older=(a,b)=>{const x=String(a).split('.').map(Number),y=String(b).split('.').map(Number);for(let i=0;i<3;i++)if((x[i]||0)!==(y[i]||0))return (x[i]||0)<(y[i]||0);return false};
- if(newest&&r.panel&&older(r.panel,newest.panel))notes.push('插件不是最新（'+newest.panel+'）');
- if(newest&&older(r.backend,newest.backend))notes.push('后台不是最新（'+newest.backend+'）');
- if(r.pr && parseInt(r.pr,10)<27)notes.push('PR 低于 27，不能从插件直接拖出，请用「导入时间线」「放到播放头」或从素材箱拖动');
- const causes=['','网页未回报','音源无数据','网络错误','播放器创建失败','音源或解码异常','播放脚本异常','未取得音源','播放失败或超时','连接 Suno 超时','连不上 Suno 网站','网站证书异常','网站拒绝访问或跳转','播放组件没有响应','网页加载太慢','网页没有播放按钮'];
- const places=['','目标时间已有素材','目标位置有转场','序列或音轨已变化','素材箱导入失败','PR 对象失效','音轨锁定或裁短失败','PR 未确认写入','音频没取到','其他原因'];
- function event(t,ok,label){
-  if(t && now-t<86400)(ok?notes:faults).push(label+' · '+time(t)+(ok?' · 后续已成功':''));
- }
- event(r.preview_at,r.played,'试听 · '+(causes[r.preview]||'其他原因'));
- event(r.import_at,r.imported,'导入时间线失败'+(places[r.import_error]?' · '+places[r.import_error]:''));
- return {r,faults,notes,lost,rank:lost?1:faults.length?2:0,stamp:time(r.at)};
+const FLEET_FIELDS=[['name','显示名称',20,'例如：剪辑一号'],['user','使用人员',20,''],['dept','所属部门',20,''],['group','所属分组',20,''],['note','备注',60,'']];
+const FLEET_PREVIEW=['','网页未回报','音源无数据','网络错误','播放器创建失败','音源或解码异常','播放脚本异常','未取得音源','播放失败或超时','连接 Suno 超时','连不上 Suno 网站','网站证书异常','网站拒绝访问或跳转','播放组件没有响应','网页加载太慢','网页没有播放按钮'];
+const FLEET_IMPORT=['','目标时间已有素材','目标位置有转场','序列或音轨已变化','素材箱导入失败','PR 对象失效','音轨锁定或裁短失败','PR 未确认写入','音频没取到','其他原因'];
+const olderVersion=(a,b)=>{const x=String(a).split('.').map(Number),y=String(b).split('.').map(Number);for(let i=0;i<3;i++)if((x[i]||0)!==(y[i]||0))return (x[i]||0)<(y[i]||0);return false};
+const fleetTime=t=>t?new Date(t*1000).toLocaleString('zh-CN',{hour12:false}):'没有记录';
+function fleetEvent(kind,why){
+ return kind===1?'试听 · '+(FLEET_PREVIEW[why]||'其他原因'):kind===2?'导入时间线失败'+(FLEET_IMPORT[why]?' · '+FLEET_IMPORT[why]:''):['','','','桥接没有响应','下载登录到期','没检测到 FFmpeg','没检测到浏览器'][kind]||'其他故障';
 }
-let fleetCache,fleetMoved=false;
+function fleetRow(r,now,newest){
+ // plugin、server、link、login、old、pr：对应上面的筛选，一台可以同时占几项
+ const faults=[],notes=[],tags=new Set(),silent=now-r.at>120,lost=silent&&!r.closed,off=silent||!!r.closed;
+ const fault=(tag,text)=>{faults.push(text);tags.add(tag)};
+ // 2.6.22 及更早的后台没有报桥接是没开还是出错
+ const link=r.bridge_state||(r.bridge?1:0);
+ if(link===0)fault('link','桥接未运行或无响应');
+ else if(link===4)fault('link','桥接没有响应');
+ else if(link===2)notes.push('桥接没开（在「Suno 桥接」页可以启动）');
+ else if(link===3)notes.push('桥接正在启动');
+ if(r.bridge){
+  if(!r.ffmpeg)fault('server','未检测到 FFmpeg');
+  if(!r.chrome)fault('server','未检测到浏览器');
+  if(r.expired)fault('login','下载登录已到期');
+  else if(r.login===3){notes.push('没有保存下载登录');tags.add('login')}
+ }
+ if(r.suno===2){notes.push('Suno 账号未登录');tags.add('login')}
+ if(newest&&r.panel&&newest.panel&&olderVersion(r.panel,newest.panel)){notes.push('插件不是最新（'+newest.panel+'）');tags.add('old')}
+ if(newest&&newest.backend&&olderVersion(r.backend,newest.backend)){notes.push('后台不是最新（'+newest.backend+'）');tags.add('old')}
+ if(r.pr&&olderVersion(r.pr,'25.6'))fault('pr','PR '+r.pr+' 不兼容，需要 25.6 以上');
+ else if(r.pr&&parseInt(r.pr,10)<27)notes.push('PR 低于 27，不能从插件直接拖出，请用「导入时间线」「放到播放头」或从素材箱拖动');
+ if(r.pr_open&&!r.active)notes.push('PR 开着，插件面板没打开');
+ if(r.rebound&&now-r.rebound<7*86400)notes.push('换过新编号 · '+fleetTime(r.rebound));
+ function event(t,ok,label){
+  if(!t||now-t>=86400)return;
+  if(ok)notes.push(label+' · '+fleetTime(t)+' · 后续已成功');else fault('plugin',label+' · '+fleetTime(t));
+ }
+ event(r.preview_at,r.played,fleetEvent(1,r.preview));
+ event(r.import_at,r.imported,fleetEvent(2,r.import_error));
+ return {r,faults,notes,tags,lost,off,rank:off?1:faults.length?2:0,state:r.closed?'已退出':lost?'失联':faults.length?'异常':'在线',stamp:fleetTime(r.at)};
+}
+const FLEET_FILTERS=[['','全部',()=>true],['todo','需要处理',x=>x.rank===2||x.lost],['on','在线',x=>!x.off],['bad','异常',x=>x.rank===2],['off','离线',x=>x.off],
+ ['plugin','插件异常',x=>x.tags.has('plugin')],['server','后台异常',x=>x.tags.has('server')],['link','桥接异常',x=>x.tags.has('link')],['login','登录失效',x=>x.tags.has('login')],['old','需要更新',x=>x.tags.has('old')],['pr','PR 不兼容',x=>x.tags.has('pr')]];
+let fleetCache,fleetMoved=false,fleetPick='',fleetOpen='',fleetEdit='';
+function fleetForm(values){
+ return FLEET_FIELDS.map(([k,label,max,hint])=>'<label>'+label+'<input class="in" data-k="'+k+'" maxlength="'+max+'" placeholder="'+hint+'" value="'+esc(values[k]||'')+'"></label>').join('');
+}
+const fleetValues=box=>Object.fromEntries([...box.querySelectorAll('[data-k]')].map(i=>[i.dataset.k,i.value]));
+function fleetDetail({r,notes},own){
+ const line=(k,v)=>'<div><span>'+k+'</span>'+esc(v||'未知')+'</div>';
+ const link=['','正常','没开','启动中','没有响应'][r.bridge_state||0]||(r.bridge?'正常':'没有响应');
+ return '<div class="fl-more"><div class="fl-grid">'+line('设备编号',r.id.slice(0,10).toUpperCase())+line('计算机名称',r.host)+line('操作系统',r.os)+line('系统版本',r.build)+
+  line('Premiere Pro',r.pr)+line('插件版本',r.panel||'未连接')+line('后台版本',r.backend)+line('桥接',link+(r.bridge_ver?' · '+r.bridge_ver:''))+
+  line('Suno 账号',['','已登录','未登录'][r.suno||0])+line('下载登录',r.expired?'已到期':['','正常','已到期','没登录过'][r.login||0])+
+  line('首次注册',r.first?fleetTime(r.first):'')+line('最后在线（心跳）',fleetTime(r.at))+line('最近正常运行',r.ok_at?fleetTime(r.ok_at):'')+line('备注',r.note||'无')+'</div>'+
+  (notes.length?'<p class="sub">'+esc(notes.join(' / '))+'</p>':'')+
+  '<b>最近故障</b>'+((r.log||[]).length?'<div class="fl-log">'+[...r.log].reverse().map(([t,k,w])=>'<div><span>'+fleetTime(t)+'</span>'+esc(fleetEvent(k,w))+'</div>').join('')+'</div>':'<p class="sub">没有记录</p>')+
+  (own?'<p class="sub">本机的资料在下面的卡片里改。</p>':fleetEdit===r.id?'<div class="fl-form" id="fleet-edit">'+fleetForm(r)+'</div><div class="inrow" style="margin-top:10px"><button class="btn" data-fl="save">保存资料</button><button class="btn ghost" data-fl="cancel">取消</button></div>':'<button class="btn sm" data-fl="edit">填写资料</button>')+'</div>';
+}
 function renderFleet(d){
  fleetCache=d;
  const nav=$('nav-fleet');
  if(d.initError){$('fleet-msg').textContent='无法初始化本机编号，请检查本机应用数据目录权限';nav.textContent='异常';return}
  $('fleet-id').textContent=(d.admin?'本机 ':'状态上报 · 本机 ')+d.id.slice(0,10).toUpperCase()+(d.admin?' · 管理员':'');
  const box=$('fleet-enable');box.disabled=false;box.checked=d.enabled;
- if(globalThis.document?.activeElement!==$('fleet-name'))$('fleet-name').value=d.name||'';
+ // 编号变了才重画，正在填的字不会被刷掉
+ if(d.own&&$('fleet-own').dataset.id!==d.id){$('fleet-own').dataset.id=d.id;$('fleet-own').innerHTML=fleetForm(d.own)}
  const bad=d.enabled&&(d.error||(d.sent&&d.now-d.sent>120)),unread=d.admin&&(d.readError||(d.read&&d.now-d.read>120));
  $('fleet-msg').textContent=!d.enabled?'已暂停上报':bad?(d.why?'没有上报成功：'+d.why:'上报失败或超时，请检查 S 盘映射和设备状态目录写入权限'):d.sent?'最近上报 '+new Date(d.sent*1000).toLocaleTimeString():'等待首次上报';
  nav.textContent=bad||unread?'异常':!d.enabled?'暂停':d.sent?'正常':'等待';
  nav.className=bad||unread?'alert':'';
  $('fleet-admin').hidden=!d.admin;
- // 只有管理员电脑有「设备监控」页。其他电脑把上报说明、开关和备注名放在「设置与日志」
+ // 只有管理员电脑有「设备监控」页。其他电脑把上报说明、开关和资料放在「设置与日志」
  $('nav-fleet-item').style.display=d.admin?'':'none';
  if(!d.admin&&!fleetMoved){fleetMoved=true;$('view-settings').append($('fleet-card'))}
  if(!d.admin)return;
- const top=k=>d.rows.map(r=>r[k]).filter(Boolean).sort((a,b)=>a.localeCompare(b,'en',{numeric:true})).pop()||'';
+ const top=k=>[...d.rows.map(r=>r[k]),d.released?.[k]].filter(Boolean).sort((a,b)=>a.localeCompare(b,'en',{numeric:true})).pop()||'';
  const newest={panel:top('panel'),backend:top('backend')};
- const rows=d.rows.map(r=>fleetRow(r,d.now,newest)).sort((a,b)=>b.rank-a.rank||b.r.at-a.r.at);
- const lost=rows.filter(x=>x.lost).length, failed=rows.filter(x=>x.rank===2).length;
+ const rows=d.rows.map(r=>fleetRow(r,d.now,newest)).sort((a,b)=>b.rank-a.rank||b.lost-a.lost||b.r.at-a.r.at);
+ const has=f=>rows.filter(FLEET_FILTERS.find(x=>x[0]===f)[2]).length;
+ const lost=rows.filter(x=>x.lost).length,failed=has('bad');
  if(!unread&&!bad&&failed+lost){nav.textContent=String(failed+lost);nav.className='alert'}
- $('fleet-read').textContent=unread?'共享目录读取失败或超时，以下为上次快照':d.read?'最近读取 '+new Date(d.read*1000).toLocaleTimeString():'正在读取共享目录…';
- $('fleet-count').textContent='共 '+rows.length+' 台 · 在线 '+(rows.length-lost)+' · 异常 '+failed+' · 失联 '+lost;
- $('fleet-list').innerHTML=rows.filter(x=>x.rank||!$('fleet-filter').checked).map(({r,rank,lost,faults,notes,stamp})=>
- '<div class="card"><div class="cardhead"><b style="user-select:text">'+(r.name?esc(r.name)+' · ':'')+esc(r.id.slice(0,10).toUpperCase())+(r.id===d.id?' · 本机':'')+'</b><span style="color:'+['var(--ok)','var(--tx2)','var(--warn)'][rank]+'">'+['在线','失联','异常'][rank]+'</span></div>'+
- '<div>PR '+esc(r.pr||'未知')+'　插件 '+esc(r.panel||'未连接')+(r.panel&&!r.active?'（上次）':'')+'　后台 '+esc(r.backend)+'</div>'+
- (faults.length?'<div style="color:var(--warn)">'+(lost?'上次状态 · ':'')+esc(faults.join(' / '))+'</div>':'')+
- '<div>'+esc(notes.join(' / '))+'</div><div class="sub">'+esc(stamp)+'</div></div>').join('')||'<p class="sub">'+(rows.length?'当前筛选无设备':'尚未收到设备记录')+'</p>';
+ $('fleet-read').textContent=unread?'共享目录读取失败或超时，以下为上次快照':d.read?'最近读取 '+new Date(d.read*1000).toLocaleTimeString()+' · 最新版本：插件 '+(newest.panel||'未知')+'，后台 '+(newest.backend||'未知'):'正在读取共享目录…';
+ $('fleet-tiles').innerHTML=[['','设备总数',rows.length,''],['','7 天内用过',rows.filter(x=>d.now-x.r.at<7*86400).length,''],['on','在线',has('on'),'ok'],['bad','异常',failed,'warn'],['off','离线',has('off'),''],['old','需要更新',has('old'),'']].map(([f,label,n,c])=>
+  '<button class="tile" data-f="'+f+'"><b'+(c&&n?' style="color:var(--'+c+')"':'')+'>'+n+'</b><span>'+label+'</span></button>').join('');
+ $('fleet-chips').innerHTML=FLEET_FILTERS.map(([f,label])=>'<button class="chip'+(f===fleetPick?' on':'')+'" data-f="'+f+'">'+label+' '+has(f)+'</button>').join('');
+ const sets=[...new Set(rows.flatMap(x=>[x.r.dept,x.r.group]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh')),group=$('fleet-group'),picked=sets.includes(group.value)?group.value:'';
+ if(group.dataset.sets!==sets.join('\n')){group.dataset.sets=sets.join('\n');group.innerHTML='<option value="">全部部门和分组</option>'+sets.map(s=>'<option>'+esc(s)+'</option>').join('');group.value=picked}
+ const word=($('fleet-find').value||'').trim().toLowerCase(),keep=FLEET_FILTERS.find(x=>x[0]===fleetPick)[2];
+ const shown=rows.filter(x=>keep(x)&&(!picked||x.r.dept===picked||x.r.group===picked)&&(!word||[x.r.id,x.r.name,x.r.host,x.r.user,x.r.dept,x.r.group,x.r.note].join(' ').toLowerCase().includes(word)));
+ $('fleet-count').textContent='共 '+rows.length+' 台 · 在线 '+has('on')+' · 异常 '+failed+' · 失联 '+lost+' · 已退出 '+rows.filter(x=>x.r.closed).length+(shown.length<rows.length?' · 当前显示 '+shown.length+' 台':'');
+ // 正在给别的电脑填资料时不重画列表
+ if(fleetEdit&&globalThis.document?.getElementById('fleet-edit'))return;
+ $('fleet-list').innerHTML=shown.map(x=>{const {r,rank,faults,notes,off,state}=x,own=r.id===d.id,open=fleetOpen===r.id;
+  const who=[r.user,r.dept,r.group].filter(Boolean).join(' · ');
+  return '<div class="card fl-row" data-id="'+esc(r.id)+'"><div class="fl-head" role="button" tabindex="0" aria-expanded="'+open+'"><div class="fl-name"><b>'+esc(r.name||r.host||r.id.slice(0,10).toUpperCase())+'</b>'+(own?'<span class="pill">本机</span>':'')+'<div class="sub">'+esc(r.id.slice(0,10).toUpperCase()+(who?' · '+who:''))+'</div></div>'+
+  '<div class="fl-ver sub">PR '+esc(r.pr||'未知')+'<br>插件 '+esc(r.panel||'未连接')+(r.panel&&!r.active?'（上次）':'')+' · 后台 '+esc(r.backend)+'</div>'+
+  '<div class="fl-state" style="color:'+(off?'var(--tx2)':['var(--ok)','','var(--warn)'][rank])+'">'+state+'<div class="sub">'+esc(x.stamp)+'</div></div></div>'+
+  (faults.length?'<div style="color:var(--warn);margin-top:8px">'+(off?'上次状态 · ':'')+esc(faults.join(' / '))+'</div>':'')+
+  (open?fleetDetail(x,own):notes.length?'<div class="sub" style="margin-top:6px">'+esc(notes.join(' / '))+'</div>':'')+'</div>'}).join('')||'<p class="empty">'+(rows.length?'当前筛选无设备':'尚未收到设备记录')+'</p>';
 }
 async function refreshFleet(body={}){
- try{renderFleet(await api('/fleet',body))}
- catch(e){$('fleet-msg').textContent='无法读取监控状态，请检查后台版本与连接';$('nav-fleet').textContent='异常';$('fleet-enable').disabled=true;}
+ try{renderFleet(await api('/fleet',body));return true}
+ catch(e){$('fleet-msg').textContent=Object.keys(body).length?e.message:'无法读取监控状态，请检查后台版本与连接';if(!Object.keys(body).length){$('nav-fleet').textContent='异常';$('fleet-enable').disabled=true}}
 }
-$('fleet-filter').onchange=()=>fleetCache&&renderFleet(fleetCache);
+const fleetAgain=()=>fleetCache&&renderFleet(fleetCache);
+const fleetFilter=e=>{const b=e.target.closest('[data-f]');if(b){fleetPick=b.dataset.f;fleetEdit='';fleetAgain()}};
+$('fleet-tiles').onclick=fleetFilter;$('fleet-chips').onclick=fleetFilter;
+$('fleet-find').oninput=$('fleet-group').onchange=()=>{fleetEdit='';fleetAgain()};
+$('fleet-list').onclick=async e=>{
+ const row=e.target.closest('.fl-row'),act=e.target.closest('[data-fl]')?.dataset.fl;if(!row)return;
+ if(act==='edit'){fleetEdit=row.dataset.id;const x=fleetCache.rows.find(r=>r.id===fleetEdit);e.target.outerHTML='<div class="fl-form" id="fleet-edit">'+fleetForm(x)+'</div><div class="inrow" style="margin-top:10px"><button class="btn" data-fl="save">保存资料</button><button class="btn ghost" data-fl="cancel">取消</button></div>'}
+ else if(act==='cancel'){fleetEdit='';fleetAgain()}
+ else if(act==='save'){
+  const label={id:row.dataset.id,...fleetValues($('fleet-edit'))};
+  try{const d=await api('/fleet',{label});fleetEdit='';renderFleet(d);toast('资料已保存')}catch(err){toast(err.message,{err:true})}
+ }
+ else if(e.target.closest('.fl-head')){fleetEdit='';fleetOpen=fleetOpen===row.dataset.id?'':row.dataset.id;fleetAgain()}
+};
+$('fleet-list').onkeydown=e=>{if((e.key==='Enter'||e.key===' ')&&e.target.matches('.fl-head')){e.preventDefault();e.target.click()}};
 $('fleet-enable').onchange=e=>refreshFleet({enabled:e.target.checked});
-$('fleet-save').onclick=()=>{$('fleet-name').blur();refreshFleet({name:$('fleet-name').value}).then(()=>{$('fleet-msg').textContent='备注名已保存，下次上报时生效'})};
+$('fleet-save').onclick=async()=>{if(await refreshFleet({profile:fleetValues($('fleet-own'))}))$('fleet-msg').textContent='资料已保存，下次上报时生效'};
+$('fleet-rebind').onclick=async()=>{if(confirm('只有两台电脑编号重复时才需要换。换了以后，这台会作为新设备出现，旧编号的记录留在列表里显示离线。继续吗？')&&await refreshFleet({rebind:true}))$('fleet-msg').textContent='已换新编号，下次上报时生效'};
 refreshFleet();setInterval(()=>refreshFleet(),10000);
 
 function currentView() { return document.querySelector('.view.on')?.id.replace('view-', ''); }
