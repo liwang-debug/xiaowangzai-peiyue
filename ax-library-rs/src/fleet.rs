@@ -10,6 +10,10 @@ use std::{
     time::Duration,
 };
 // S 盘没映射或换了盘符时，用同一个共享的网络地址
+// Mac 上用访达连上这个共享后，会出现在 /Volumes 里
+#[cfg(not(windows))]
+const ROOTS: [&str; 2] = ["/Volumes/Dramabox_HZ/Editor_Materials/LW/APP/小旺仔配乐", "/Volumes/Editor_Materials/LW/APP/小旺仔配乐"];
+#[cfg(windows)]
 const ROOTS: [&str; 2] = [r"S:\Editor_Materials\LW\APP\小旺仔配乐", r"\\DZ-HWZX\Dramabox_HZ\Editor_Materials\LW\APP\小旺仔配乐"];
 /// 上报失败的原因，显示在本机页面
 const REASONS: [&str; 4] = ["", "这台电脑连不上团队 S 盘，请检查盘符映射和网络", "S 盘上没有「小旺仔配乐」文件夹", "对「设备状态」文件夹没有写入权限"];
@@ -181,7 +185,7 @@ fn registered(dir: &Path) -> i64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or_else(now, |d| d.as_secs() as i64)
 }
 fn folder() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("AX-Suno-Bridge")
+    if cfg!(windows) { PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("AX-Suno-Bridge") } else { crate::store::data_dir() }
 }
 /// 备注名：去掉控制字符，最多 20 个字
 fn alias(s: &str) -> String { short(s, 20) }
@@ -246,6 +250,7 @@ fn skew(dir: &Path, id: &str) -> Option<i64> {
 }
 /// skew：本机时钟减服务器时钟。所有电脑的时间都换算成本机时钟，才能和「现在」比
 fn scan(dir: &Path, skew: i64) -> io::Result<Vec<Report>> {
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
     let mut rows = vec![];
     for e in fs::read_dir(dir)?.take(4096) {
@@ -262,7 +267,9 @@ fn scan(dir: &Path, skew: i64) -> io::Result<Vec<Report>> {
             continue;
         };
         let Ok(m) = e.metadata() else { continue };
-        if !m.is_file() || m.file_attributes() & 0x400 != 0 || m.len() > LIMIT {
+        #[cfg(windows)]
+        if m.file_attributes() & 0x400 != 0 { continue; }
+        if !m.is_file() || m.len() > LIMIT {
             continue;
         }
         let Ok(f) = fs::File::open(p.as_path()) else {

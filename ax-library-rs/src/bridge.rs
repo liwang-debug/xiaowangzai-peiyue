@@ -3,14 +3,21 @@
 use crate::store::{bad, data_dir, ApiError, ApiResult, Store};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
+#[cfg(not(windows))]
+use crate::mac::{listening_pid, CommandExt};
+#[cfg(windows)]
+use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 const RUNTIME: &[u8] = include_bytes!("../assets/bridge-runtime.zip");
+/// Mac 的运行包在编译时现做（mac/make_runtime.py），不进源码库
+#[cfg(not(windows))]
+const RUNTIME: &[u8] = include_bytes!("../assets/bridge-runtime-mac.zip");
+const PYTHON: &str = if cfg!(windows) { "python/python.exe" } else { "python/bin/python3" };
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_RESTARTS: u32 = 3;
 const WAKE: &str = include_str!("../assets/wake_login.py");
@@ -42,8 +49,13 @@ pub struct Bridge {
 }
 
 // ---------- Windows 作业对象 ----------
+#[cfg(not(windows))]
+pub use crate::mac::Job;
+#[cfg(windows)]
 pub struct Job(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
 unsafe impl Send for Job {}
+#[cfg(windows)]
 impl Job {
     pub fn holding(child: &Child) -> Result<Job, String> {
         use windows_sys::Win32::System::JobObjects::*;
@@ -62,6 +74,7 @@ impl Job {
         }
     }
 }
+#[cfg(windows)]
 impl Drop for Job {
     fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } }
 }
@@ -119,11 +132,18 @@ impl Bridge {
 
     fn python(runtime: &Path, script: &Path) -> Command {
         let home = runtime.join("python");
-        let mut cmd = Command::new(home.join("python.exe"));
+        let mut cmd = Command::new(runtime.join(PYTHON));
         // 后台目录和 winget 的快捷目录也算进 PATH，方便找到 ffmpeg
         let mut paths: Vec<PathBuf> = Vec::new();
         if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) { paths.push(dir); }
         if let Ok(local) = std::env::var("LOCALAPPDATA") { paths.push(Path::new(&local).join("Microsoft/WinGet/Links")); }
+        #[cfg(not(windows))]
+        {
+            paths.extend(crate::mac::paths());
+            // 桥接脚本认这两个变量：用哪个浏览器、系统的根证书在哪
+            if let Some(exe) = crate::mac::browser() { cmd.env("SUNO_DL_BROWSER", exe); }
+            cmd.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+        }
         paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
         if let Ok(joined) = std::env::join_paths(paths) { cmd.env("PATH", joined); }
         cmd.arg("-u").arg(script)
@@ -211,15 +231,25 @@ impl Bridge {
         }
     }
 
+    /// 后台退出时收掉内置桥接
+    #[cfg(not(windows))]
+    pub fn end(&self) { drop(self.lock().running.take()); }
+
     /// 结束单独启动的旧桥接，换成内置的（界面上确认过才会调）
     fn takeover(&self) -> ApiResult<()> {
         if self.lock().running.is_some() { return Ok(()); }
         // 只有应答自己是 AX 桥接的才结束，端口上是别的程序就不动
         if let Some(h) = self.health() {
             let Some(pid) = listening_pid(self.port) else { return bad("找不到旧桥接的进程，请重启电脑后再试。"); };
+            #[cfg(not(windows))]
+            crate::mac::end_tree(pid);
+            #[cfg(windows)]
             run_quiet("taskkill.exe", &["/PID", &pid.to_string(), "/T", "/F"]).map_err(ApiError::Internal)?;
             self.store.log("已结束旧版 Suno 桥接。");
             // 旧版开机自启固定用默认端口；撤掉它，免得下次开机又抢端口
+            #[cfg(not(windows))]
+            let _ = h;
+            #[cfg(windows)]
             if self.port == 17832 && h["autostart"].as_bool() == Some(true) {
                 match run_quiet("reg.exe", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "AXSunoBridge", "/f"]) {
                     Ok(_) => self.store.log("已撤掉旧版桥接的开机自启。"),
@@ -362,6 +392,7 @@ impl Bridge {
     }
 }
 
+#[cfg(windows)]
 fn run_quiet(exe: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if !out.status.success() { return Err(format!("{exe} 执行失败（{}）", out.status)); }
@@ -369,8 +400,10 @@ fn run_quiet(exe: &str, args: &[&str]) -> Result<String, String> {
 }
 
 /// 本机哪个进程在监听这个端口
+#[cfg(windows)]
 fn listening_pid(port: u16) -> Option<u32> { find_pid(&run_quiet("netstat.exe", &["-ano", "-p", "TCP"]).ok()?, port) }
 
+#[cfg(windows)]
 fn find_pid(table: &str, port: u16) -> Option<u32> {
     let local = format!("127.0.0.1:{port}");
     table.lines().map(|l| l.split_whitespace().collect::<Vec<_>>())
@@ -383,6 +416,7 @@ fn find_pid(table: &str, port: u16) -> Option<u32> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn finds_only_the_listener() {
         let table = "  TCP    127.0.0.1:50000    127.0.0.1:17832    ESTABLISHED    11\r\n  TCP    127.0.0.1:17832    127.0.0.1:50000    ESTABLISHED    12\r\n  TCP    127.0.0.1:17832    0.0.0.0:0    LISTENING    27576\r\n";
@@ -395,7 +429,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ax-bridge-test-{}", std::process::id()));
         std::fs::create_dir_all(root.join("old-version")).unwrap();
         let dir = unpack_to(&root, RUNTIME).unwrap();
-        for f in ["python/python.exe", "python/python312.zip", "bridge/bridge_server.py", "bridge/suno_dl.py", "bridge/cdp_cookie.py"] {
+        for f in [PYTHON, "bridge/bridge_server.py", "bridge/suno_dl.py", "bridge/cdp_cookie.py"] {
             assert!(dir.join(f).is_file(), "缺 {f}");
         }
         assert!(!root.join("old-version").exists());

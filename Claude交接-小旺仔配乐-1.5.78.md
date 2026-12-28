@@ -1,6 +1,13 @@
-# 小旺仔配乐 1.5.77 / 后台 2.6.24 交接
+# 小旺仔配乐 1.5.78 / 后台 2.6.25 交接
 
 2026-12-28。源码唯一基线：根目录 ax157/AX Suno 1.5.7（面板）和 ax-library-rs（后台）。library/rust-src 是后台源码副本，发版时自动核对一致。build-local 只剩历史，不再当源码用。
+
+## 1.5.78 改动（Mac 版，后台 2.6.25；Windows 功能不变）
+- 后台：`src/mac.rs` 是 Windows 专用部分的 Mac 对应实现，其余文件用 `cfg(windows)` / `cfg(not(windows))` 分开。网页播放器和主窗口在 Mac 上共用主线程。Suno 授权存钥匙串。
+- 面板：`ON_MAC` 为真时不写 `.cmd`、不换后台，只提示去「应用程序」打开。没改 manifest 和外壳。
+- 打包：`mac/make_runtime.py`（固定版本的 Python 和 FFmpeg，核对校验值）→ `cargo build` → `mac/package.py`（App + ccx + 说明，出 dmg）→ `mac/smoke.sh`（从 dmg 取出来跑一遍）。`.github/workflows/mac.yml` 手动运行，arm64 和 x64 各一个包。
+- 已知差别：在线歌曲没有波形；后台要自己打开、自己换新版；没有设备监控管理；没有苹果开发者证书，第一次打开要在系统设置里放行。
+- **未执行：Mac 代码还没有编译过，也没有在任何 Mac 上运行过。** 本机没有 Mac 编译环境，要推送后在 GitHub 上编译。
 
 ## 1.5.77 改动（AI 模型，后台 2.6.24；面板只升配套版本号）
 - 新增平台 `kimi`（本机 Kimi Code 登录）和 `kimi-api`（Moonshot Key）。`llm.rs`：`kimi_exe`、`ask_kimi`、`APIS`、`key_of`、`save_choice`、`request`。

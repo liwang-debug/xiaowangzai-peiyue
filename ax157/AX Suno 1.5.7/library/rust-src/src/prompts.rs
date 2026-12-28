@@ -128,12 +128,12 @@ impl Store {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.open()?;
         let root: String = conn.query_row("SELECT v FROM meta WHERE k='root'", [], |r| r.get(0)).optional()?.unwrap_or_default();
-        let clean = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_string();
+        let clean = |s: &str| native(s).trim_end_matches(SEP).to_string();
         let (root_clean, path) = (clean(&root), clean(path));
-        let prefix = format!("{}\\", root_clean.to_lowercase());
+        let prefix = format!("{}{SEP}", root_clean.to_lowercase());
         // 上级目录写法不认，免得把库外文件记进来
-        if root_clean.is_empty() || path.split('\\').any(|p| p == "..") || !path.to_lowercase().starts_with(&prefix) || !std::path::Path::new(&path).is_file() { return Ok(false); }
-        let rel: Vec<&str> = path.get(prefix.len()..).unwrap_or("").split('\\').collect();
+        if root_clean.is_empty() || path.split(SEP).any(|p| p == "..") || !path.to_lowercase().starts_with(&prefix) || !std::path::Path::new(&path).is_file() { return Ok(false); }
+        let rel: Vec<&str> = path.get(prefix.len()..).unwrap_or("").split(SEP).collect();
         let Some((name, folders)) = rel.split_last() else { return Ok(false) };
         let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
         if !crate::store::AUDIO_EXT.contains(&ext.as_str()) { return Ok(false); }
@@ -148,6 +148,7 @@ impl Store {
     }
 }
 
+use crate::store::{native, SEP};
 impl Store {
     /// 时间线上的音乐入库并分类，文件留在原处。items: [{ path, id? }]，id 是对应的 Suno 歌曲。
     /// 已在库里的不重复收；手动或 AI 打过的标签不动。返回新收的文件名、类型
@@ -156,21 +157,21 @@ impl Store {
         let mut conn = self.open()?;
         let songs = notes(&conn)?;
         let root: String = conn.query_row("SELECT v FROM meta WHERE k='root'", [], |r| r.get(0)).optional()?.unwrap_or_default();
-        let prefix = format!("{}\\", root.replace('/', "\\").trim_end_matches('\\').to_lowercase());
+        let prefix = format!("{}{SEP}", native(&root).trim_end_matches(SEP).to_lowercase());
         let tx = conn.transaction()?;
         let mut archived=0;
         let (mut added, mut updated, mut missing) = (Vec::new(), 0, 0);
         for item in items.iter().take(500) {
-            let path = item["path"].as_str().unwrap_or("").trim().replace('/', "\\");
+            let path = native(item["path"].as_str().unwrap_or("").trim());
             let file = std::path::Path::new(&path);
             let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
-            if !file.is_absolute() || path.split('\\').any(|p| p == "..") || !crate::store::AUDIO_EXT.contains(&ext.as_str()) { continue; }
+            if !file.is_absolute() || path.split(SEP).any(|p| p == "..") || !crate::store::AUDIO_EXT.contains(&ext.as_str()) { continue; }
             if !file.is_file() { missing += 1; continue; }
             let copying=item["archive"]==true;
             let path=if copying {
                 let saved=archive_source(&self.data_path(), file, &ext)?;
-                let placed=item["placed"].as_str().unwrap_or(&path).replace('/',"\\");
+                let placed=native(item["placed"].as_str().unwrap_or(&path));
                 tx.execute("INSERT INTO timeline_copies(placed,saved) VALUES(?1,?2) ON CONFLICT(placed) DO UPDATE SET saved=excluded.saved",params![placed,saved])?;
                 archived+=1;
                 saved
@@ -187,7 +188,7 @@ impl Store {
             // 曲库里的文件照常显示目录；别处的只标「时间线」，工程目录名（常含剧名）不参与分类
             let inside = prefix.len() > 1 && path.to_lowercase().starts_with(&prefix);
             let dirs = if copying { "时间线/原曲".to_string() } else if inside {
-                let rel: Vec<&str> = path.get(prefix.len()..).unwrap_or("").split('\\').collect();
+                let rel: Vec<&str> = path.get(prefix.len()..).unwrap_or("").split(SEP).collect();
                 let folders = &rel[..rel.len().saturating_sub(1)];
                 folders[folders.len().saturating_sub(3)..].join("/")
             } else { "时间线".to_string() };

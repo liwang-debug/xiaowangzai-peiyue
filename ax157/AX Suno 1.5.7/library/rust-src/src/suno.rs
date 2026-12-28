@@ -64,6 +64,13 @@ fn is_suno(url: &str) -> bool {
 
 /// ureq 不认 Windows 的系统代理，这里自己读（开着代理软件时面板能连、后台也要能连）
 fn system_proxy() -> Option<ureq::Proxy> {
+    #[cfg(not(windows))]
+    return crate::mac::proxy().and_then(|p| proxy_address(&p)).and_then(|a| ureq::Proxy::new(&a).ok());
+    #[cfg(windows)]
+    windows_proxy()
+}
+#[cfg(windows)]
+fn windows_proxy() -> Option<ureq::Proxy> {
     use windows_sys::Win32::System::Registry::*;
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
@@ -90,6 +97,9 @@ fn proxy_address(setting: &str) -> Option<String> {
 }
 
 // ---------- DPAPI ----------
+#[cfg(not(windows))]
+use crate::mac::keychain as dpapi;
+#[cfg(windows)]
 fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     use windows_sys::Win32::Security::Cryptography::*;
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
@@ -114,6 +124,9 @@ fn read_tokens(file: &Path) -> Option<Tokens> {
 }
 
 /// 找 Edge / Chrome，顺序和桥接的登录浏览器一致，才会用到同一份登录
+#[cfg(not(windows))]
+use crate::mac::browser as find_browser;
+#[cfg(windows)]
 fn find_browser() -> Option<PathBuf> {
     [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
      r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"]
@@ -183,7 +196,11 @@ impl Suno {
                 let saved = dpapi(raw.as_bytes(), true).map(|b| std::fs::write(&self.file, b));
                 if !matches!(saved, Some(Ok(()))) { self.store.log("Suno 登录没能保存到本机，关掉后台后要重新登录。"); }
             }
-            None => { let _ = std::fs::remove_file(&self.file); }
+            None => {
+                #[cfg(not(windows))]
+                crate::mac::keychain_clear();
+                let _ = std::fs::remove_file(&self.file);
+            }
         }
         lock(&self.state).tokens = tokens;
     }

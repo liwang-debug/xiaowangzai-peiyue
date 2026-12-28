@@ -179,7 +179,9 @@ async function showConnection() {
 // ---------- 热更新：不关 PR 换界面和脚本（外壳 boot.js 负责启动时挑版本，做法同小旺仔导出） ----------
 const hotFolderKey = 'ax-hot-folder';
 // 这一版面板配套的后台版本。发版时 release_ax.py 会核对它和后台源码一致
-const NEED_BACKEND = '2.6.24';
+const NEED_BACKEND = '2.6.25';
+// Mac 上后台是「应用程序」里的 App，PR 不准插件直接打开，只能提示
+const ON_MAC = (() => { try { return /^darwin/.test(require('os').platform()); } catch { return false; } })();
 let backendReady;   // 检查到的后台更新包：再点一次才换
 let backendSeen = '';
 const plainVersion = (v) => String(v || '').replace(/-rust$/, '');
@@ -210,6 +212,7 @@ function backendLauncher(exe) {
 }
 async function openBackend() {
   if (await libraryServer.health()) { await checkBackend(); notice('曲库后台已经打开了。'); return; }
+  if (ON_MAC) throw new Error('请在「应用程序」里打开「AX曲库后台」，打开后这里会自动连上。');
   let exe = '';
   try { exe = localStorage.getItem(backendExeKey) || ''; } catch { /* 用默认安装位置 */ }
   const file = await (await fs.getDataFolder()).createFile('open-backend.cmd', { overwrite: true });
@@ -233,11 +236,13 @@ const backendAction = () => (backendSeen ? updateBackend() : openBackend());
 
 // 更新文件夹里比正在运行的后台更新的那个包
 async function newerBackend(folder) {
+  if (ON_MAC) return null;
   const top = Hot.pickBackend((await folder.getEntries()).filter((entry) => entry.isFile).map((entry) => entry.name))[0];
   return top && backendSeen && Hot.compare(top.version, backendSeen) > 0 ? top : null;
 }
 
 async function updateBackend() {
+  if (ON_MAC) throw new Error(`Mac 版后台不能在这里更新。请退出后台，用新的 Mac 安装包把「AX曲库后台」拖进「应用程序」覆盖。`);
   const folder = await hotSourceFolder(false);
   if (!folder) return;
   const top = Hot.pickBackend((await folder.getEntries()).filter((entry) => entry.isFile).map((entry) => entry.name))[0];
@@ -347,7 +352,7 @@ async function checkHotUpdate(pickNew) {
   const entry = await folder.getEntry(top.name);
   const pack = Hot.checkBundle(Hot.readZip(await entry.read({ format: storage.formats.binary })), b.shell);
   if (pack.manifest.version !== top.version) throw new Error(`${top.name} 里的版本是 ${pack.manifest.version}，和文件名对不上，请重新打包。`);
-  if (pack.needsShell) throw new Error(`${top.version} 改了插件外壳，不能热更新。请关掉 PR，用 ${top.version} 的安装包（Install-Windows.cmd）重装。`);
+  if (pack.needsShell) throw new Error(`${top.version} 改了插件外壳，不能热更新。请关掉 PR，用 ${top.version} 的安装包${ON_MAC ? '' : '（Install-Windows.cmd）'}重装。`);
   await checkBackend();
   const server = await newerBackend(folder);
   if (!hotReady || hotReady.version !== top.version) {
@@ -4347,6 +4352,7 @@ function renderBackend() {
   element.className = backend.online ? 'description note ok' : 'description note warn';
   element.textContent = backend.online
     ? `后台已连接 · ${backend.tracks} 首${backend.root ? ` · ${backend.root}` : '（还没扫描）'}。扫描、打标签、匹配都走后台。`
+    : ON_MAC ? '后台没启动。在「应用程序」里打开「AX曲库后台」，再点「连接后台」；不开后台也能用下面的本机扫描。'
     : '后台没启动。双击插件目录里的 library\\AX曲库后台.exe（或 start-library-server.bat），再点「连接后台」；不开后台也能用下面的本机扫描。';
   const mini = byId('local-backend-mini');
   if (mini) {
@@ -4370,6 +4376,7 @@ async function checkBackend() {
   return backend;
 }
 
+if (ON_MAC) byId('backend-how').textContent = '在「应用程序」里打开「AX曲库后台」。Suno 登录和剧情分析模型都在后台设置。后台负责扫描、分类、改标签；「本地库」页优先用后台的标签。后台没开时本地库用面板自己的扫描。';
 on('hot-check', () => checkHotUpdate(false));
 on('hot-folder', () => checkHotUpdate(true));
 on('backend-update', backendAction);
@@ -4407,7 +4414,7 @@ on('local-backend-connect', async () => {
     return;
   }
   renderBackend();
-  throw new Error('连不上后台。先双击插件目录里的 library\\AX曲库后台.exe，看到窗口打开再点连接。');
+  throw new Error(ON_MAC ? '连不上后台。先在「应用程序」里打开「AX曲库后台」，看到窗口再点连接。' : '连不上后台。先双击插件目录里的 library\\AX曲库后台.exe，看到窗口打开再点连接。');
 });
 
 on('local-backend-open', async () => {

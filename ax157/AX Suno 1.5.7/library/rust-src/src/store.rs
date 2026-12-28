@@ -24,7 +24,15 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// 路径统一成系统自己的写法。Mac 的文件名里可以有反斜杠，不动它
+pub const SEP: char = std::path::MAIN_SEPARATOR;
+pub fn native(path: &str) -> String { if cfg!(windows) { path.replace('/', "\\") } else { path.to_string() } }
+
 pub fn data_dir() -> PathBuf {
+    // Mac 上和桥接脚本用同一个位置
+    #[cfg(not(windows))]
+    let base = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
+    #[cfg(windows)]
     let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| {
         std::env::var("USERPROFILE").map(|h| Path::new(&h).join("AppData").join("Roaming")).unwrap_or_else(|_| PathBuf::from("."))
     });

@@ -6,12 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+#[cfg(not(windows))]
+use crate::mac::mci;
+#[cfg(windows)]
 use windows_sys::Win32::Media::Multimedia::{mciGetErrorStringW, mciSendStringW};
 
 struct Order { action: String, path: String, at: f64, end: Option<f64>, reply: Sender<Result<Value, String>> }
 
+#[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain([0]).collect() }
 
+#[cfg(windows)]
 fn mci(command: &str) -> Result<String, String> {
     let mut out = [0u16; 256];
     let code = unsafe { mciSendStringW(wide(command).as_ptr(), out.as_mut_ptr(), out.len() as u32, std::ptr::null_mut()) };

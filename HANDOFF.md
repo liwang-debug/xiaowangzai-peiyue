@@ -1,6 +1,6 @@
-# 当前状态：1.5.77 / 后台 2.6.24（加 KIMI、修 DeepSeek 停用模型）已在本机 dist 出包；S 盘是 1.5.76 / 2.6.23；GitHub 未推送；正在做 Mac 版
+# 当前状态：1.5.78 / 后台 2.6.25（Windows 功能同 1.5.77，加了 Mac 版代码）已在本机 dist 出包；S 盘是 1.5.76 / 2.6.23；GitHub 未推送；Mac 版未编译、未测试
 
-先读 Claude交接-小旺仔配乐-1.5.77.md，改界面先读 DESIGN.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。下一步：用两台真实电脑核对设备监控；在真实 PR 的副本工程里试 1.5.75 的落轨、选段拖拽和 UPM 导入；S 盘「源码」文件夹里还是 1.5.58。
+先读 Claude交接-小旺仔配乐-1.5.78.md，改界面先读 DESIGN.md。源码以根目录 ax157 和 ax-library-rs 为准。源码已推到公开仓库 https://github.com/liwang-debug/xiaowangzai-peiyue （账号 liwang-debug，分支 master；不含 ffmpeg.exe，克隆后放回 ax157/AX Suno 1.5.7/library/；别写入账号、密钥，推送前先问用户）。下一步：经用户同意后推送，在 GitHub 上编译 Mac 版；用两台真实电脑核对设备监控；在真实 PR 的副本工程里试 1.5.75 的落轨、选段拖拽和 UPM 导入；S 盘「源码」文件夹里还是 1.5.58。
 
 # AX Suno 配乐 · 1.5.47 / 后台 2.6.10 · 2026-12-22
 

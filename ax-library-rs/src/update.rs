@@ -4,6 +4,9 @@ use crate::store::{bad, ApiError, ApiResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
+#[cfg(not(windows))]
+use crate::mac::CommandExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -73,6 +76,7 @@ fn trial(exe: &Path, want: &str) -> ApiResult<()> {
 }
 
 pub fn install(app: &Arc<crate::api::App>, body: &Value) -> ApiResult<Value> {
+    if !cfg!(windows) { return bad("Mac 版还不能自动更新。请下载新的安装包，把「AX曲库后台」拖进「应用程序」替换。"); }
     let Ok(_one) = WORKING.try_lock() else { return bad("正在更新，请稍等。") };
     let path = PathBuf::from(body["path"].as_str().unwrap_or(""));
     let Some(want) = package_version(&path).map(str::to_string) else { return bad("这不是曲库后台的更新包。") };
@@ -106,6 +110,9 @@ pub fn install(app: &Arc<crate::api::App>, body: &Value) -> ApiResult<Value> {
     Ok(json!({"ok": true, "version": want}))
 }
 
+#[cfg(not(windows))]
+fn gone(_: u32, _: Duration) -> bool { true }
+#[cfg(windows)]
 fn gone(pid: u32, wait: Duration) -> bool {
     use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
     unsafe {

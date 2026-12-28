@@ -4,8 +4,14 @@
 //       ax-library.exe --headless 只跑后台不开窗口（可配合开机启动）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod api;
+#[cfg(windows)]
 mod clip;
+#[cfg(windows)]
 mod device;
+#[cfg(not(windows))]
+mod mac;
+#[cfg(not(windows))]
+use mac::{clip, device};
 mod fleet;
 mod bridge;
 mod llm;
@@ -36,6 +42,7 @@ pub fn running_version(port: u16) -> Option<String> {
 /// 对已经开着的后台说一声：/show 叫出窗口，/quit 退出。旧版后台没有这两个接口，返回 false
 fn ask_running(port: u16, path: &str) -> bool {
     // 前台权限在刚被双击的这个进程手里，先让出去，对方的窗口才能到最前
+    #[cfg(windows)]
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); }
     local_agent().post(&format!("http://127.0.0.1:{port}{path}")).header("X-AX-Page", "1").send_json(serde_json::json!({}))
         .ok().and_then(|mut r| r.body_mut().read_json::<serde_json::Value>().ok()).is_some_and(|v| v["ok"] == true)
@@ -72,6 +79,10 @@ fn leave(app: &api::App) -> ! {
         if Instant::now() > until { break None; }
         std::thread::sleep(Duration::from_millis(30));
     };
+    // Mac 上桥接不会跟着后台自动结束，要先收掉
+    #[cfg(not(windows))]
+    app.bridge.end();
+    #[cfg(windows)]
     unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), 0); }
     std::process::exit(0)
 }
@@ -96,10 +107,19 @@ fn open_window(app: Arc<api::App>) -> Result<(), String> {
         .build(&window)
         .map_err(|e| format!("打不开界面（需要系统自带的 WebView2）：{e}"))?;
     *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(event_loop.create_proxy());
+    // Mac 的网页组件只能待在主线程，播放器和窗口共用一个循环
+    #[cfg(not(windows))]
+    let mut player = { mac::menu(); online::player_window(&event_loop, 0) };
+    let own = window.id();
     event_loop.run(move |event, _, control_flow| {
         let _keep = &webview;
         *control_flow = ControlFlow::Wait;
+        #[cfg(not(windows))]
+        player(&event, control_flow);
         match event {
+            Event::WindowEvent { window_id, .. } if window_id != own => {}
+            #[cfg(not(windows))]
+            Event::LoopDestroyed => leave(&app),
             Event::UserEvent(Ui::Show) => { window.set_minimized(false); window.set_visible(true); window.set_focus(); }
             Event::UserEvent(Ui::Quit) | Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 window.set_visible(false);

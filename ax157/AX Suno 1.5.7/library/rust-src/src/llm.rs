@@ -4,6 +4,9 @@ use crate::bridge::Job;
 use crate::store::{bad, data_dir, ApiError, ApiResult, Store};
 use serde_json::{json, Value};
 use std::io::Write;
+#[cfg(not(windows))]
+use crate::mac::CommandExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,16 +27,23 @@ static ASKING: Mutex<()> = Mutex::new(());
 /// 本机的 Codex：先找 Codex 应用自带的（取最新），再找 PATH 里的
 fn codex_exe() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("AX_CODEX") { return Some(PathBuf::from(p)).filter(|p| p.is_file()); }
+    #[cfg(not(windows))]
+    return crate::mac::tool("codex");
+    #[cfg(windows)]
+    {
     let bins = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("OpenAI/Codex/bin");
     let newest = std::fs::read_dir(bins).into_iter().flatten().flatten()
         .map(|d| d.path().join("codex.exe")).filter(|p| p.is_file())
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
     newest.or_else(|| std::env::split_paths(&std::env::var_os("PATH")?)
         .flat_map(|d| [d.join("codex.exe"), d.join("codex.cmd")]).find(|p| p.is_file()))
+    }
 }
 
 fn quiet(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
+    #[cfg(not(windows))]
+    if let Ok(path) = std::env::join_paths(crate::mac::paths()) { cmd.env("PATH", path); }
     cmd.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd
 }
@@ -41,6 +51,10 @@ fn quiet(exe: &Path) -> Command {
 /// 本机的 Claude Code：单独装的、npm 装的、Claude 桌面版自带的，用最新的一个。登录是共用的
 fn claude_exe() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("AX_CLAUDE") { return Some(PathBuf::from(p)).filter(|p| p.is_file()); }
+    #[cfg(not(windows))]
+    return crate::mac::tool("claude");
+    #[cfg(windows)]
+    {
     let dir = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let list = |p: PathBuf| std::fs::read_dir(p).into_iter().flatten().flatten().map(|d| d.path()).collect::<Vec<_>>();
     let mut found = Vec::new();
@@ -60,6 +74,7 @@ fn claude_exe() -> Option<PathBuf> {
     }
     if let Some(path) = std::env::var_os("PATH") { found.extend(std::env::split_paths(&path).map(|d| d.join("claude.exe"))); }
     found.into_iter().filter(|p| p.is_file()).max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+    }
 }
 
 /// 去掉会改变登录方式的环境变量，只认本机登录的账号
@@ -81,11 +96,16 @@ fn codex_login(fresh: bool) -> Option<PathBuf> {
 /// 本机的 Kimi Code 命令行。Kimi 桌面版不带可以借用的命令行，要单独装
 fn kimi_exe() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("AX_KIMI") { return Some(PathBuf::from(p)).filter(|p| p.is_file()); }
+    #[cfg(not(windows))]
+    return crate::mac::tool("kimi");
+    #[cfg(windows)]
+    {
     let home = std::env::var_os("KIMI_CODE_HOME").map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".kimi-code")));
     home.map(|h| h.join("bin")).into_iter()
         .chain(std::env::var_os("PATH").iter().flat_map(std::env::split_paths))
         .flat_map(|d| [d.join("kimi.exe"), d.join("kimi.cmd")]).find(|p| p.is_file())
+    }
 }
 /// Kimi Code 没有查登录的命令。平时装了就算，点「重新检测」时才真的问一句
 fn kimi_login(fresh: bool) -> Option<PathBuf> {
@@ -128,13 +148,18 @@ pub fn sign_in(provider: &str) -> ApiResult<Value> {
     if provider == "kimi" {
         let Some(exe) = kimi_exe() else { return bad(NO_KIMI) };
         *KIMI_LOGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(not(windows))]
+        crate::mac::terminal(&exe, &["login"]).map_err(|e| ApiError::Internal(format!("KIMI 登录窗口没有打开：{e}")))?;
+        #[cfg(windows)]
         Command::new(exe).arg("login").creation_flags(CREATE_NEW_CONSOLE).spawn()
             .map_err(|e| ApiError::Internal(format!("KIMI 登录窗口没有打开：{e}")))?;
         return Ok(json!({"ok": true}));
     }
     let Some(exe) = claude_exe() else { return bad(NO_CLAUDE) };
-    let mut cmd = Command::new(exe);
-    claude_env(&mut cmd).args(["auth", "login"]).creation_flags(CREATE_NEW_CONSOLE).spawn()
+    #[cfg(not(windows))]
+    crate::mac::terminal(&exe, &["auth", "login"]).map_err(|e| ApiError::Internal(format!("Claude 登录窗口没有打开：{e}")))?;
+    #[cfg(windows)]
+    claude_env(&mut Command::new(exe)).args(["auth", "login"]).creation_flags(CREATE_NEW_CONSOLE).spawn()
         .map_err(|e| ApiError::Internal(format!("Claude 登录窗口没有打开：{e}")))?;
     Ok(json!({"ok": true}))
 }

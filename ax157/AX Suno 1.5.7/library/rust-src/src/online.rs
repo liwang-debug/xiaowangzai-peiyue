@@ -7,8 +7,11 @@ use std::{
     sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
+#[cfg(windows)]
 use windows_core::Interface;
+#[cfg(windows)]
 use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 const LIMIT: usize = 10;
 // 预载的网页同时最多开几个（正在听的另算）
@@ -26,16 +29,25 @@ fn pages_allowed() -> usize {
         *CAP.get_or_init(|| {
             // 测试时指定档位
             if let Some(n) = std::env::var("AX_PLAYER_PAGES").ok().and_then(|n| n.parse::<usize>().ok()) { return n.clamp(1, PAGES); }
+            #[cfg(not(windows))]
+            let gb = crate::device::memory_gb();
+            #[cfg(windows)]
             use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            #[cfg(windows)]
             let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            #[cfg(windows)]
+            {
             m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            }
             // 系统会留一部分内存，16 GB 的机器读出来是 15.x，四舍五入
+            #[cfg(windows)]
             let gb = if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { (m.ullTotalPhys + (1 << 29)) >> 30 } else { 0 };
             page_cap(std::thread::available_parallelism().map_or(1, |n| n.get()), gb)
         })
     }
 }
 // 前两项是 wry 的默认参数。这些网页从不显示，不占显卡，把显存留给 PR
+#[cfg(windows)]
 const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-gpu";
 // 空着的网页组件留一个备用（重建有时会卡），多出来的过一会儿就关掉还内存
 const SPARE: Duration = Duration::from_secs(45);
@@ -59,6 +71,8 @@ fn hung(seconds: u64) -> bool {
 fn stuck() -> bool { hung(10) }
 // 创建网页卡死时没法取消，只能放弃那个线程，另开一个
 fn rescue(pool: &mut [State]) {
+    // Mac 的网页组件在主线程，换不了线程
+    if !cfg!(windows) { return; }
     let generation = GENERATION.load(Ordering::SeqCst);
     if !hung(HANG) || generation >= RESCUES {
         return;
@@ -444,6 +458,10 @@ pub fn control(action: &str, body: &Value) -> Option<ApiResult<Value>> {
     }
     result
 }
+/// Mac 的播放器跟着主窗口走（main.rs），不另开线程
+#[cfg(not(windows))]
+fn open() {}
+#[cfg(windows)]
 fn open() {
     use tao::{event_loop::EventLoopBuilder, platform::{run_return::EventLoopExtRunReturn, windows::EventLoopBuilderExtWindows}};
     let generation = GENERATION.load(Ordering::SeqCst);
@@ -460,6 +478,30 @@ fn open() {
     let mut pump = player_window(&event_loop, generation);
     event_loop.run_return(move |event, _, flow| pump(&event, flow));
 }
+/// 网页组件的公共设置
+#[cfg(windows)]
+fn tuned<'a>(web: wry::WebViewBuilder<'a>, _: Option<Tag>) -> wry::WebViewBuilder<'a> { web.with_additional_browser_args(BROWSER_ARGS) }
+#[cfg(not(windows))]
+fn tuned<'a>(web: wry::WebViewBuilder<'a>, tag: Option<Tag>) -> wry::WebViewBuilder<'a> {
+    // 窗口从不显示，不让系统把网页停掉
+    let web = web.with_background_throttling(wry::BackgroundThrottlingPolicy::Disabled);
+    let Some(tag) = tag else { return web };
+    web.with_initialization_script(MUTE_JS).with_on_page_load_handler(move |event, url| {
+        if matches!(event, wry::PageLoadEvent::Started) && url != "about:blank" && allowed(&url, &tag.id.borrow()) { host(tag.seq.get(), "page", false); }
+    })
+}
+/// Mac 的网页组件没有整页静音，每个网页一打开就先把所有声音关掉，轮到它放才打开
+#[cfg(not(windows))]
+const MUTE_JS: &str = "(()=>{let on=true;const all=()=>document.querySelectorAll('audio,video').forEach(a=>{a.muted=true});const play=HTMLMediaElement.prototype.play;HTMLMediaElement.prototype.play=function(){if(on)this.muted=true;return play.apply(this,arguments)};document.addEventListener('play',e=>{if(on&&e.target)e.target.muted=true},true);window.__axMute=v=>{on=v;if(v)all()}})()";
+#[cfg(not(windows))]
+fn mute(view: &wry::WebView, value: bool) -> Result<(), wry::Error> { view.evaluate_script(&format!("window.__axMute?.({value})")) }
+#[cfg(not(windows))]
+fn memory(_: &wry::WebView, _: bool) {}
+#[cfg(not(windows))]
+fn skip_pictures(_: &wry::WebView) -> Result<(), ()> { Ok(()) }
+#[cfg(not(windows))]
+fn listen(_: &wry::WebView, _: &Tag) -> Result<(), ()> { Ok(()) }
+#[cfg(windows)]
 fn mute(view: &wry::WebView, value: bool) -> windows_core::Result<()> {
     // 页面脚本开始前在宿主层静音，切版时先静音旧页，再允许新页出声。
     unsafe {
@@ -522,6 +564,7 @@ impl Page {
     }
 }
 // 空着时让系统收回内存，用之前再恢复。老版本组件没有这个接口，忽略
+#[cfg(windows)]
 fn memory(view: &wry::WebView, low: bool) {
     let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
     unsafe {
@@ -529,6 +572,7 @@ fn memory(view: &wry::WebView, low: bool) {
     }
 }
 // 播放器网页从不显示，封面图和字体不用下载解码。拦不住也不影响播放
+#[cfg(windows)]
 fn skip_pictures(view: &wry::WebView) -> windows_core::Result<()> {
     use webview2_com::WebResourceRequestedEventHandler;
     unsafe {
@@ -548,6 +592,7 @@ fn skip_pictures(view: &wry::WebView) -> windows_core::Result<()> {
     Ok(())
 }
 // 事件是不是这首歌自己的网页发的。上一首或空白页迟到的事件不算
+#[cfg(windows)]
 fn ours(view: &Option<ICoreWebView2>, tag: &Tag) -> bool {
     let Some(view) = view else { return false };
     let mut uri = windows_core::PWSTR::null();
@@ -555,6 +600,7 @@ fn ours(view: &Option<ICoreWebView2>, tag: &Tag) -> bool {
     let url = webview2_com::take_pwstr(uri);
     url != "about:blank" && allowed(&url, &tag.id.borrow())
 }
+#[cfg(windows)]
 fn listen(view: &wry::WebView, tag: &Tag) -> windows_core::Result<()> {
     use webview2_com::{ContentLoadingEventHandler, NavigationCompletedEventHandler, ProcessFailedEventHandler};
     let (loading, done, failed) = (tag.clone(), tag.clone(), tag.clone());
@@ -767,10 +813,10 @@ fn schedule_with(pool: &mut [State], cap: usize) {
         s.started = Some(Instant::now());
     }
 }
-fn player_window(
-    event_loop: &tao::event_loop::EventLoop<()>,
+pub fn player_window<T: 'static>(
+    event_loop: &tao::event_loop::EventLoop<T>,
     generation: u64,
-) -> impl FnMut(&tao::event::Event<()>, &mut tao::event_loop::ControlFlow) + 'static {
+) -> impl FnMut(&tao::event::Event<T>, &mut tao::event_loop::ControlFlow) + 'static {
     use tao::{event_loop::ControlFlow, window::WindowBuilder};
     let windows: Vec<_> = (0..PAGES + 3)
         .filter_map(|_| {
@@ -792,7 +838,7 @@ fn player_window(
         .ok();
     let mut login_view: Option<wry::WebView> = None;
     let mut next = Instant::now();
-    move |event: &tao::event::Event<()>, flow: &mut ControlFlow| {
+    move |event: &tao::event::Event<T>, flow: &mut ControlFlow| {
         if let (Some(w), tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::CloseRequested, .. }) = (&login, event) {
             if *window_id == w.id() && login_view.take().is_some() {
                 w.set_visible(false);
@@ -815,9 +861,8 @@ fn player_window(
             if let Some(w) = &login {
                 if login_view.is_none() {
                     *building() = Some((generation, Instant::now()));
-                    let made = wry::WebViewBuilder::new_with_web_context(&mut context)
-                        // 同一份网页资料的启动参数必须一致，否则打不开
-                        .with_additional_browser_args(BROWSER_ARGS)
+                    // 同一份网页资料的启动参数必须一致，否则打不开
+                    let made = tuned(wry::WebViewBuilder::new_with_web_context(&mut context), None)
                         .with_navigation_handler(|u| u.starts_with("https://") || u.starts_with("about:"))
                         .with_url("https://suno.com/")
                         .build(w);
@@ -900,10 +945,9 @@ fn player_window(
                 if tests::HANG_ONCE.swap(false, Ordering::SeqCst) { std::thread::sleep(Duration::from_secs(25)); }
                 let tag = Tag::default();
                 let (guard, inbox) = (tag.clone(), tag.clone());
-                let result = wry::WebViewBuilder::new_with_web_context(&mut context)
+                let result = tuned(wry::WebViewBuilder::new_with_web_context(&mut context), Some(tag.clone()))
                     // 播放器用自己的缓存目录（和后台界面、浏览器登录分开），重连时不用整页重新下载
                     .with_autoplay(true)
-                    .with_additional_browser_args(BROWSER_ARGS)
                     .with_navigation_handler(move |u| {
                         let ok = allowed(&u, &guard.id.borrow());
                         if !ok { host(guard.seq.get(), "redirect", true); }

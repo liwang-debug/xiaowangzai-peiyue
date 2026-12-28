@@ -179,8 +179,11 @@ fn beside(path: &Path) -> PathBuf {
     path.with_file_name(format!(".ax-{stamp}.part"))
 }
 fn decode(input: &Path, out: &Path) -> Result<(), String> {
+    #[cfg(not(windows))]
+    use crate::mac::CommandExt;
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
-    let own = std::env::current_exe().ok().map(|p| p.with_file_name("ffmpeg.exe")).filter(|p| p.is_file());
+    let own = std::env::current_exe().ok().map(|p| p.with_file_name(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })).filter(|p| p.is_file());
     let mut child = std::process::Command::new(own.unwrap_or_else(|| "ffmpeg".into()))
         .args(["-v", "error", "-nostdin", "-y", "-i"]).arg(input)
         .args(["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "wav"]).arg(out)

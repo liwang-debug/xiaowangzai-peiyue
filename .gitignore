@@ -6,3 +6,6 @@ build-local/
 __pycache__/
 ffmpeg.exe
 *.bak-*
+mac/build/
+mac/out/
+ax-library-rs/assets/bridge-runtime-mac.zip

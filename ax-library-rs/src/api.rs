@@ -231,7 +231,11 @@ impl App {
             "/reveal" => {
                 let path = body["path"].as_str().unwrap_or("");
                 if !self.store.contains(path)? { return bad("这条不在库里。"); }
-                std::process::Command::new("explorer.exe").arg(format!("/select,{path}")).spawn()
+                #[cfg(windows)]
+                let mut open = std::process::Command::new("explorer.exe");
+                #[cfg(not(windows))]
+                let mut open = std::process::Command::new("/usr/bin/open");
+                if cfg!(windows) { open.arg(format!("/select,{path}")) } else { open.arg("-R").arg(path) }.spawn()
                     .map_err(|e| ApiError::Internal(format!("打不开资源管理器：{e}")))?;
                 Ok(json!({"ok": true}))
             }
